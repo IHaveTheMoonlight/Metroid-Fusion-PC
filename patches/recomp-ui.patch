@@ -1,0 +1,1252 @@
+diff --git a/src/common/backends/imgui/launcher_imgui.cpp b/src/common/backends/imgui/launcher_imgui.cpp
+index b041502..9fe0e5f 100644
+--- a/src/common/backends/imgui/launcher_imgui.cpp
++++ b/src/common/backends/imgui/launcher_imgui.cpp
+@@ -381,6 +381,8 @@ int         g_pad_count = 0;
+ // generates no event, so it can never drive the menu or press the focused
+ // PLAY button. See the arming note in the event loop.
+ static bool s_pad_nav_armed = false;
++// One-shot: the frame pad nav arms, focus PLAY (see the CTA row).
++static bool s_pad_nav_just_armed = false;
+ 
+ char        g_pick_buf[512] = {};    // ROM picker result
+ 
+@@ -1909,8 +1911,9 @@ int settings_combo_row(const char* label, const LauncherTheme& th,
+ static const SettingsChoice kScaleChoices[LNG_WINDOW_SCALE_MAX] = {
+     {1, "1x"}, {2, "2x"}, {3, "3x"}, {4, "4x"}, {5, "5x"}, {6, "6x"}
+ };
++// Borderless-only (see recomp_runtime_settings.c).
+ static const SettingsChoice kFullscreenChoices[] = {
+-    {0, "Off"}, {1, "Borderless"}, {2, "Exclusive"}
++    {0, "Off"}, {1, "Borderless"}
+ };
+ static const SettingsChoice kRunAheadChoices[RECOMP_LAUNCHER_RUN_AHEAD_MAX + 1] = {
+     {0, "Off"}, {1, "1 frame"}, {2, "2 frames"}, {3, "3 frames"}, {4, "4 frames"}
+@@ -1928,7 +1931,7 @@ void row_window_scale(LauncherModel* m, const LauncherTheme& th) {
+ void row_fullscreen(LauncherModel* m, const LauncherTheme& th) {
+     launcher_model_set_fullscreen(
+         m, settings_combo_row("Fullscreen", th, "##fullscreen",
+-                              kFullscreenChoices, 3, m->s.fullscreen));
++                              kFullscreenChoices, 2, m->s.fullscreen > 1 ? 1 : m->s.fullscreen));
+ }
+ 
+ void row_run_ahead(LauncherModel* m, const LauncherTheme& th) {
+@@ -2186,10 +2189,13 @@ void draw_game_panel(LauncherModel* m, const LauncherTheme& th, bool fill_h = fa
+         char line[64];
+         if (!m->rom_present)   snprintf(line, sizeof(line), "No %s loaded", noun);
+         else if (verified)     snprintf(line, sizeof(line), "%s verified", noun);
++        else if (m->compatibility_rom)
++            snprintf(line, sizeof(line), "%s", m->compatibility_netplay_rom ?
++                "Randomizer ROM · Multiplayer available" : "Compatibility mode · Solo play");
+         else                   snprintf(line, sizeof(line), "%s not recognized", noun);
+         float w = ImGui::GetTextLineHeight() + px(6) + ImGui::CalcTextSize(line).x;
+         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (availw - w) * 0.5f);
+-        state_mark(verified, th);
++        state_mark(verified || m->compatibility_rom, th);
+         ImGui::SameLine(0, px(6));
+         ImGui::TextColored(verified ? col(th.good) : col(th.warn), "%s", line);
+     }
+@@ -2329,7 +2335,13 @@ void draw_game_panel(LauncherModel* m, const LauncherTheme& th, bool fill_h = fa
+     // Content lives in draw_save_row() (the Save module's shared row-drawer,
+     // also used standalone by panel_save's own card — see below); folding it
+     // in here, uncarded, is what preserves today's exact GAME-card layout.
+-    if (m->saves_supported || m->password_save_path || m->password_sram_path) {
++    if (m->compatibility_rom) {
++        ImGui::PushTextWrapPos(0);
++        ImGui::TextColored(col(th.text_muted), "%s", m->compatibility_netplay_rom ?
++            "Use the same ROM on both PCs. Each seed has its own campaign." :
++            "This ROM uses a separate save.");
++        ImGui::PopTextWrapPos();
++    } else if (m->saves_supported || m->password_save_path || m->password_sram_path) {
+         ImGui::Dummy(ImVec2(0, px(8)));
+         ImGui::PushStyleColor(ImGuiCol_Separator, col(th.border));
+         ImGui::Separator();
+@@ -2614,7 +2626,7 @@ int avail_save(const LauncherModel* m) {
+     const SystemProfile* prof = (const SystemProfile*)m->profile;
+     const SaveKind kind = prof ? prof->save.kind : SAVE_NONE;
+     if (kind == SAVE_MEMCARD) return 1;
+-    if (kind == SAVE_SRAM)    return m->saves_supported;
++    if (kind == SAVE_SRAM)    return m->saves_supported && !m->compatibility_rom;
+     return 0;
+ }
+ 
+@@ -3582,7 +3594,8 @@ static const char* elide_left(const char* s, float max_w, char* out, size_t cap)
+ 
+ static bool has_display_aspect_row(const LauncherModel* m) {
+     return m && ((m->aspect_labels && m->num_aspect_labels > 0) ||
+-                 m->aspect_mask != 0);
++                 m->aspect_mask != 0 || m->widescreen_supported ||
++                 m->adaptive_view_supported);
+ }
+ 
+ static void draw_aspect_row(LauncherModel* m, const LauncherTheme& th) {
+@@ -3603,8 +3616,8 @@ static void draw_aspect_row(LauncherModel* m, const LauncherTheme& th) {
+                         : "Aspect ratio",
+                     th, ctrl_w);
+     ImGui::PushID("aspect_ratio");
+-    if (ImGui::Button(launcher_model_aspect_label(m), ImVec2(px(180), px(30))))
+-        launcher_model_cycle_aspect(m);
++    if (ImGui::Button(launcher_model_view_mode_label(m), ImVec2(px(180), px(30))))
++        launcher_model_cycle_view_mode(m);
+     if (m->aspect_experimental) {
+         ImGui::SameLine(0, px(8));
+         ImGui::AlignTextToFramePadding();
+@@ -3899,7 +3912,7 @@ void draw_display_controls(LauncherModel* m, const LauncherTheme& th) {
+     }
+ 
+     if (m->has_supersampling) {
+-        row_label_right("Supersampling", th, px(SETTINGS_CTRL_W));
++        row_label_right("Internal resolution", th, px(SETTINGS_CTRL_W));
+         ImGui::PushID("supersampling");
+         if (ImGui::Button(ui_text(launcher_model_supersampling_label(m)), ImVec2(px(SETTINGS_CTRL_W), px(30))))
+             launcher_model_cycle_supersampling(m);
+@@ -3907,7 +3920,7 @@ void draw_display_controls(LauncherModel* m, const LauncherTheme& th) {
+         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+             ImGui::SetTooltip(
+                 "Internal-resolution SSAA.\n"
+-                "Offline: full software/GL supersampling.\n"
++                "Render the GBA at a higher internal resolution before it reaches the window.\n"
+                 "Netplay (OpenGL): present quality via GPU FBO;\n"
+                 "CPU VRAM authority stays at 1x for snaps/digests.");
+         }
+@@ -4058,7 +4071,7 @@ void draw_display_controls(LauncherModel* m, const LauncherTheme& th) {
+     // Frame interpolation is only meaningful under OpenGL (Software has no
+     // interpolation pass); Presentation target only matters once frame
+     // interpolation is actually on.
+-    if (m->has_frame_interp && m->s.renderer) {
++    if (m->has_frame_interp) {
+         row_label_right("Frame interpolation", th, cb);
+         bool fi = m->s.frame_interp != 0;
+         if (ImGui::Checkbox("##fi", &fi)) launcher_model_toggle_frame_interp(m);
+@@ -5193,6 +5206,7 @@ static void bind_row_label(const char* label, const ImVec4& colour,
+ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
+     const int p = m->cfg_player;
+     const SystemProfile* cfg_prof = (const SystemProfile*)m->profile;
++    const bool cfg_gba = cfg_prof && cfg_prof->id && !strcmp(cfg_prof->id, "gba");
+     const bool cfg_psx = cfg_prof && cfg_prof->id && !strcmp(cfg_prof->id, "psx");
+     const bool cfg_snes = cfg_prof && cfg_prof->id && !strcmp(cfg_prof->id, "snes");
+     const bool cfg_n64 = cfg_prof && cfg_prof->id && !strcmp(cfg_prof->id, "n64");
+@@ -5980,7 +5994,7 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
+         // controller changes every label on the page. Refreshing is a pure
+         // read of whatever is on disk, so it is correct for every console and
+         // there is no longer a case to special-case.
+-        launcher_binds_refresh(m);
++        if (!cfg_gba) launcher_binds_refresh(m);
+ 
+         // A pad-bind console (Genesis) offers a KEY chip AND a GAMEPAD chip per
+         // row — the legacy launcher's "Set key" / "Set pad" pair. Otherwise the
+@@ -6000,9 +6014,13 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
+         // Heading uses accent2 so each console's title tints in ITS logo colour
+         // (N64 blue; single-accent consoles set accent2 == accent).
+         ImGui::PushStyleColor(ImGuiCol_Text, col(th.accent2));
+-        if (has_pad) ImGui::Text("INPUT BINDINGS - PLAYER %d", p + 1);
++        if (cfg_gba && pad_src) ImGui::TextUnformatted("GAMEPAD BINDINGS");
++        else if (has_pad) ImGui::Text("INPUT BINDINGS - PLAYER %d", p + 1);
+         else         ImGui::Text("KEYBOARD BINDINGS - PLAYER %d", p + 1);
+         ImGui::PopStyleColor(); ImGui::Spacing();
++        if (cfg_gba && pad_src)
++            ImGui::TextColored(col(th.text_muted),
++                               "These bindings apply to all connected controllers.");
+ 
+         // Rows shown follow the player's ACTIVE pad mode (Genesis 3-Button hides
+         // X/Y/Z/Mode); non-mode systems get their full button_count.
+@@ -6300,6 +6318,11 @@ bool np_connected(LauncherModel* m) {
+     return np && np->connected && np->connected(np->ctx);
+ }
+ 
++bool np_server_relay_only(LauncherModel* m) {
++    const auto* np = np_cb(m);
++    return np && np->server_relay_only && np->server_relay_only(np->ctx);
++}
++
+ bool np_valid_port(const char* text) {
+     if (!text || !text[0]) return false;
+     unsigned value = 0;
+@@ -6311,7 +6334,12 @@ bool np_valid_port(const char* text) {
+     return value != 0;
+ }
+ 
+-bool np_prepare_guest_bind(char* out, size_t cap, char* status, size_t status_cap) {
++bool np_prepare_guest_bind(LauncherModel* m, char* out, size_t cap,
++                           char* status, size_t status_cap) {
++    if (np_server_relay_only(m)) {
++        std::snprintf(out, cap, "0.0.0.0:0");
++        return true;
++    }
+     if (launcher_udp_prepare_guest_bind(out, cap) != 0) {
+         if (status && status_cap)
+             std::snprintf(status, status_cap, "No free UDP port near 7778. Try again.");
+@@ -6569,9 +6597,9 @@ static bool np_name_refused(LauncherModel* m, const char* name) {
+ /* Signing in is optional, and this draws the whole of it.
+  *
+  * A build with no account callbacks, a lobby server whose operator never set
+- * Discord up, and a player who simply does not sign in are all ordinary cases:
++ * uwucammie up, and a player who simply does not sign in are all ordinary cases:
+  * the section is not drawn, the name field below is the locally-typed player
+- * name, and everything behaves as it did before Discord existed. Guest is not
++ * name, and everything behaves as it did before uwucammie existed. Guest is not
+  * a lesser state here -- it is the original one.
+  *
+  * Returns true when the player is signed in, which is what decides whether the
+@@ -6580,7 +6608,7 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
+     const auto* np = np_cb(m);
+     if (!np || !np->account_state || !np->account_available) return false;
+     /* The server answers 503 to a login start when its operator has not
+-     * configured Discord. Offering a button that cannot work is worse than
++     * configured uwucammie. Offering a button that cannot work is worse than
+      * offering none. */
+     if (!np->account_available(np->ctx)) return false;
+ 
+@@ -6596,7 +6624,7 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
+         ImGui::SameLine(0, px(6));
+         ImGui::TextColored(col(th.good), "%s", disp);
+         if (uname && uname[0]) {
+-            /* Discord display names are NOT unique, so the @handle is what
++            /* uwucammie display names are NOT unique, so the @handle is what
+              * tells two players with the same name apart. */
+             ImGui::SameLine(0, px(6));
+             ImGui::TextColored(col(th.text_muted), "@%s", uname);
+@@ -6606,7 +6634,7 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
+             m->netplay_name_error[0] = '\0';
+         }
+     } else if (st == RECOMP_LAUNCHER_ACCOUNT_WAITING) {
+-        ImGui::TextColored(col(th.accent2), "Waiting for Discord…");
++        ImGui::TextColored(col(th.accent2), "Waiting for uwucammie…");
+         ImGui::PushTextWrapPos(px(360));
+         ImGui::TextColored(col(th.text_muted),
+                            "Finish signing in on the page that opened in your "
+@@ -6615,10 +6643,10 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
+     } else {
+         ImGui::PushTextWrapPos(px(360));
+         ImGui::TextColored(col(th.text_muted),
+-                           "Sign in with Discord so your name is yours across "
++                           "Sign in with uwucammie so your name is yours across "
+                            "sessions. Optional — you can play as a guest.");
+         ImGui::PopTextWrapPos();
+-        if (ImGui::Button("Sign in with Discord", ImVec2(px(200), 0)) &&
++        if (ImGui::Button("Sign in with uwucammie", ImVec2(px(200), 0)) &&
+             np->account_login_begin) {
+             if (np->account_login_begin(np->ctx) != 0) {
+                 const char* e = np->account_error ? np->account_error(np->ctx) : nullptr;
+@@ -6825,22 +6853,10 @@ static int np_lobby_max_peer_rtt_ms(LauncherModel* m,
+     return max_rtt;
+ }
+ 
+-static int np_game_max_players(const LauncherModel* m) {
+-    int n = (m && m->player_count > 0) ? m->player_count : 2;
+-    if (n < 2) n = 2;
+-    if (n > RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS)
+-        n = RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS;
+-    return n;
+-}
+-
+ static int np_clamp_host_max_players(LauncherModel* m) {
+-    const int game_max = np_game_max_players(m);
+-    /* Lobby/delay-sync ceiling: RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS / RNET_MAX_SLOTS. */
+-    const int sync_max = game_max < RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS
+-                             ? game_max : RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS;
+     int n = m->netplay_host_max_players;
+     if (n < 2) n = 2;
+-    if (n > sync_max) n = sync_max;
++    if (n > m->netplay_max_players) n = m->netplay_max_players;
+     m->netplay_host_max_players = n;
+     return n;
+ }
+@@ -6938,7 +6954,7 @@ void draw_netplay_automatch_modal(LauncherModel* m, const LauncherTheme& th) {
+         if (have) {
+             np_draw_country_flag(th, f.country);
+             ImGui::TextUnformatted(f.handle[0] ? f.handle : "Opponent");
+-            /* Discord display names are not unique. The @handle is the
++            /* uwucammie display names are not unique. The @handle is the
+              * disambiguator, which is the whole reason it is carried. */
+             if (f.username[0])
+                 ImGui::TextColored(col(th.text_muted), "@%s", f.username);
+@@ -7195,14 +7211,14 @@ void draw_netplay_direct_modal(LauncherModel* m, const LauncherTheme& th) {
+                 std::snprintf(lobby_id, sizeof(lobby_id), "lan:%s:%s",
+                               m->netplay_direct_ip[0] ? m->netplay_direct_ip : "127.0.0.1",
+                               m->netplay_direct_port[0] ? m->netplay_direct_port : "7777");
+-                if (np_prepare_guest_bind(guest_bind, sizeof(guest_bind),
++                if (np_prepare_guest_bind(m, guest_bind, sizeof(guest_bind),
+                                           m->netplay_status, sizeof(m->netplay_status))) {
+                 const int rc = np->join(np->ctx, lobby_id, m->netplay_password, guest_bind);
+                 if (rc == 0) {
+                     m->netplay_local_room = true;
+                     std::snprintf(m->netplay_host_endpoint, sizeof(m->netplay_host_endpoint),
+                                   "%s", lobby_id + 4);
+-                    m->netplay_lobby_max_slots = np_game_max_players(m);
++                    m->netplay_lobby_max_slots = m->netplay_max_players;
+                     m->netplay_status[0] = '\0';
+                     m->netplay_direct_modal_open = false;
+                     ImGui::CloseCurrentPopup();
+@@ -7286,6 +7302,7 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+         }
+         ImGui::Spacing();
+         const RecompLauncherCNetplayCallbacks* np_cb_host = np_cb(m);
++        const bool server_relay = np_server_relay_only(m);
+         const bool link_supported =
+             np_cb_host && np_cb_host->link_lobby_supported &&
+             np_cb_host->link_lobby_supported(np_cb_host->ctx);
+@@ -7327,9 +7344,7 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+             ImGui::Spacing();
+         }
+         {
+-            const int game_max = np_game_max_players(m);
+-            const int sync_max = game_max < RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS
+-                                     ? game_max : RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS;
++            const int sync_max = m->netplay_max_players;
+             const bool game_locked = sync_max <= 2 || link_supported;
+             const int max_players = np_clamp_host_max_players(m);
+             ImGui::TextColored(col(th.text_muted), "Max Players");
+@@ -7393,7 +7408,10 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+         /* Advertised IP/Port: which NIC + port peers should use for LAN RTT /
+          * Direct IP. Online still STUNs for a public endpoint; this pick is the
+          * preferred LAN advertise / bind address. */
+-        if (ImGui::BeginTable("##host_lan_conn", 2, ImGuiTableFlags_SizingFixedFit)) {
++        if (server_relay) {
++            ImGui::TextColored(col(th.text_muted),
++                               "Hosted on the uwucammie relay.");
++        } else if (ImGui::BeginTable("##host_lan_conn", 2, ImGuiTableFlags_SizingFixedFit)) {
+             ImGui::TableSetupColumn("ip", ImGuiTableColumnFlags_WidthFixed, px(300));
+             ImGui::TableSetupColumn("port", ImGuiTableColumnFlags_WidthFixed, px(120));
+             ImGui::TableNextRow();
+@@ -7448,11 +7466,13 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+                 np_save_network_settings(m);
+             ImGui::EndTable();
+         }
+-        ImGui::Spacing();
+-        ImGui::TextColored(col(th.text_muted), "Password (optional)");
+-        ImGui::SetNextItemWidth(px(430));
+-        ImGui::InputText("##host_password", m->netplay_host_password,
+-                         sizeof(m->netplay_host_password), ImGuiInputTextFlags_Password);
++        if (!server_relay) {
++            ImGui::Spacing();
++            ImGui::TextColored(col(th.text_muted), "Password (optional)");
++            ImGui::SetNextItemWidth(px(430));
++            ImGui::InputText("##host_password", m->netplay_host_password,
++                             sizeof(m->netplay_host_password), ImGuiInputTextFlags_Password);
++        }
+         ImGui::Spacing();
+         if (ImGui::Button("Cancel", ImVec2(px(120), 0))) {
+             host_create_status[0] = '\0';
+@@ -7461,10 +7481,10 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+         }
+         ImGui::SameLine();
+         const bool can_create =
+-            np_valid_port(m->netplay_host_port) &&
+-            m->netplay_host_ip[0] &&
+-            std::strcmp(m->netplay_host_ip, "Unavailable") != 0 &&
+-            std::strcmp(m->netplay_host_ip, "Detecting...") != 0 &&
++            (server_relay || (np_valid_port(m->netplay_host_port) &&
++             m->netplay_host_ip[0] &&
++             std::strcmp(m->netplay_host_ip, "Unavailable") != 0 &&
++             std::strcmp(m->netplay_host_ip, "Detecting...") != 0)) &&
+             launcher_model_netplay_disc_ok(m);
+         ImGui::BeginDisabled(!can_create);
+         if (ImGui::Button("Create Lobby", ImVec2(px(150), 0))) {
+@@ -7488,7 +7508,7 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+                 /* Online create needs the lobby WebSocket. LAN/Direct IP only
+                  * publishes the local registry — do not connect or advertise
+                  * there, or the same room would appear twice in the list. */
+-                if (!m->netplay_lan_only)
++                if (!m->netplay_lan_only && !server_relay)
+                     np_connect_and_list(m);
+                 /* Selected NIC:port is the advertised / preferred bind address
+                  * for both LAN-only and online (online may bump the port). */
+@@ -7502,7 +7522,9 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+                  * the preferred port is busy. */
+                 const int want_port = launcher_endpoint_port(endpoint);
+                 bool port_ok = true;
+-                if (m->netplay_lan_only) {
++                if (server_relay) {
++                    std::snprintf(endpoint, sizeof(endpoint), "0.0.0.0:0");
++                } else if (m->netplay_lan_only) {
+                     if (!launcher_udp_port_available(want_port)) {
+                         std::snprintf(host_create_status, sizeof(host_create_status),
+                                       "Port %s is already in use. Choose a "
+@@ -7549,21 +7571,24 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+                                           : "No free UDP port near %s. Try again.",
+                                       port_label);
+                     } else if (rc != 0) {
+-                        std::snprintf(host_create_status, sizeof(host_create_status),
+-                                      "Could not create lobby.");
++                        const char* error = np->last_error ? np->last_error(np->ctx) : nullptr;
++                        std::snprintf(host_create_status, sizeof(host_create_status), "%s",
++                                      error && *error ? error : "Could not create lobby.");
+                     } else {
+-                        if (const char* colon = std::strrchr(endpoint, ':')) {
+-                            std::snprintf(m->netplay_host_port,
+-                                          sizeof(m->netplay_host_port), "%s",
+-                                          colon + 1);
++                        if (!server_relay) {
++                            if (const char* colon = std::strrchr(endpoint, ':')) {
++                                std::snprintf(m->netplay_host_port,
++                                              sizeof(m->netplay_host_port), "%s",
++                                              colon + 1);
++                            }
++                            std::snprintf(m->netplay_host_local_ip,
++                                          sizeof(m->netplay_host_local_ip), "%s",
++                                          m->netplay_host_ip);
++                            np_save_network_settings(m);
+                         }
+                         std::snprintf(m->netplay_host_endpoint,
+                                       sizeof(m->netplay_host_endpoint), "%s",
+                                       endpoint);
+-                        std::snprintf(m->netplay_host_local_ip,
+-                                      sizeof(m->netplay_host_local_ip), "%s",
+-                                      m->netplay_host_ip);
+-                        np_save_network_settings(m);
+                         m->netplay_lobby_max_slots = max_slots;
+                         host_create_status[0] = '\0';
+                         /* LAN/Direct IP is a local room (file registry). Online
+@@ -7613,7 +7638,7 @@ void draw_netplay_password_modal(LauncherModel* m, const LauncherTheme& th) {
+             if (np && np->list_get && np->join &&
+                 np->list_get(np->ctx, m->netplay_selected_lobby, &row)) {
+                 char guest_bind[64];
+-                if (np_prepare_guest_bind(guest_bind, sizeof(guest_bind),
++                if (np_prepare_guest_bind(m, guest_bind, sizeof(guest_bind),
+                                           m->netplay_status, sizeof(m->netplay_status))) {
+                 int rc = np->join(np->ctx, row.lobby_id, m->netplay_password, guest_bind);
+                 if (rc == 0) {
+@@ -7628,7 +7653,7 @@ void draw_netplay_password_modal(LauncherModel* m, const LauncherTheme& th) {
+                         m->netplay_host_endpoint[0] = '\0';
+                     }
+                     m->netplay_lobby_max_slots =
+-                        row.max_slots >= 2 ? row.max_slots : np_game_max_players(m);
++                        row.max_slots >= 2 ? row.max_slots : m->netplay_max_players;
+                     m->netplay_password_modal_open = false;
+                     m->netplay_status[0] = '\0';
+                     ImGui::CloseCurrentPopup();
+@@ -8285,7 +8310,7 @@ static void np_lobby_snapshot(LauncherModel* m,
+     if (max_slots < 2)
+         max_slots = m->netplay_lobby_max_slots > 0
+                         ? m->netplay_lobby_max_slots
+-                        : np_game_max_players(m);
++                        : m->netplay_max_players;
+     if (max_slots < 2) max_slots = 2;
+     if (max_slots > RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS)
+         max_slots = RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS;
+@@ -9701,8 +9726,9 @@ static void draw_lobby_footer(LauncherModel* m, const LauncherTheme& th,
+             s.seated_players < 2
+                 ? "Waiting for another player to join"
+                 : (s.peers_not_ready > 0
+-                       ? "Waiting for every player to install this "
+-                         "lobby's mods"
++                       ? (np->lobby_mods_count && np->lobby_mods_count(np->ctx) > 0
++                              ? "Waiting for every player to install this lobby's mods"
++                              : "Waiting for the other player to finish joining")
+                        : nullptr);
+         ImGui::SetCursorScreenPos(ImVec2(origin.x + fullw - play_w, cta_y));
+         if (neon_cta("##lobby_play", ui_text("PLAY"), ImVec2(play_w, play_h),
+@@ -9740,7 +9766,7 @@ void np_join_selected(LauncherModel* m) {
+         m->netplay_password_modal_open = true;
+     } else if (np->join) {
+         char guest_bind[64];
+-        if (!np_prepare_guest_bind(guest_bind, sizeof(guest_bind),
++        if (!np_prepare_guest_bind(m, guest_bind, sizeof(guest_bind),
+                                    m->netplay_status, sizeof(m->netplay_status)))
+             return;
+         const int rc = np->join(np->ctx, row.lobby_id, "", guest_bind);
+@@ -9754,7 +9780,7 @@ void np_join_selected(LauncherModel* m) {
+                 m->netplay_host_endpoint[0] = '\0';
+             }
+             m->netplay_lobby_max_slots =
+-                row.max_slots >= 2 ? row.max_slots : np_game_max_players(m);
++                row.max_slots >= 2 ? row.max_slots : m->netplay_max_players;
+         } else if (rc == -3) {
+             std::snprintf(m->netplay_status, sizeof(m->netplay_status),
+                           "No LAN/Direct IP lobby at that address. If the host "
+@@ -9848,14 +9874,14 @@ static void draw_netplay_online_panel(LauncherModel* m, const LauncherTheme& th,
+  * page used to show both to everyone and let them work it out.
+  *
+  * Signing in belongs on THIS side of the fork: it is only needed for online
+- * play, so a LAN player is never asked for a Discord account, and neither is
++ * play, so a LAN player is never asked for a uwucammie account, and neither is
+  * anyone whose server offers no logins. */
+ 
+ /* The name other players actually see for THIS client -- and it is not one
+  * value.
+  *
+- * Online it is the handle the SERVER owns, tied to the Discord account and
+- * defaulted from the Discord name; that is what appears in the seat table,
++ * Online it is the handle the SERVER owns, tied to the uwucammie account and
++ * defaulted from the uwucammie name; that is what appears in the seat table,
+  * the players-online panel and every chat line, because the server publishes
+  * it rather than trusting whatever the client sent. On LAN there is no
+  * account and no server, so it is the locally typed player name.
+@@ -9975,14 +10001,16 @@ void draw_netplay_mode_page(LauncherModel* m, const LauncherTheme& th) {
+     ImGui::Dummy(ImVec2(0, px(18)));
+ 
+     const ImVec2 row = ImGui::GetCursorScreenPos();
+-    if (np_mode_card(th, "lan", "LAN / Direct IP",
++    const bool server_relay = np_server_relay_only(m);
++    if (!server_relay && np_mode_card(th, "lan", "LAN / Direct IP",
+                      "Play with someone on your network, or connect straight to "
+                      "an address they give you. No account, no lobby server.",
+                      card_w, false)) {
+         np_enter_netplay(m, 1);
+     }
+ 
+-    ImGui::SetCursorScreenPos(ImVec2(row.x + card_w + px(24), row.y));
++    if (!server_relay)
++        ImGui::SetCursorScreenPos(ImVec2(row.x + card_w + px(24), row.y));
+     const bool offered = np_account_offered(m);
+     const auto* npa = np_cb(m);
+     const int acct = (npa && npa->account_state) ? npa->account_state(npa->ctx)
+@@ -9992,7 +10020,7 @@ void draw_netplay_mode_page(LauncherModel* m, const LauncherTheme& th) {
+      *
+      * The pump above redeems a stored netplay_secret in the background, and
+      * that takes a round-trip. Clicking during it read as "not signed in" and
+-     * sent the player to the Discord sign-in page -- to sign in again, on a
++     * sent the player to the uwucammie sign-in page -- to sign in again, on a
+      * machine that already had a valid credential and was a moment away from
+      * using it. WAITING is exactly "an answer is coming"; GUEST after the
+      * pump means there was no secret to redeem, and that needs no wait.
+@@ -10015,7 +10043,7 @@ void draw_netplay_mode_page(LauncherModel* m, const LauncherTheme& th) {
+         !offered ? "Find players on the lobby server. This server does not "
+                    "offer sign-in, so you will play as a guest."
+         : hold_online ? "Checking your saved sign-in\u2026"
+-        : "Find players on the lobby server. Sign in with Discord "
++        : "Find players on the lobby server. Sign in with uwucammie "
+           "so your name is yours across sessions.";
+ 
+     ImGui::BeginDisabled(hold_online);
+@@ -10062,7 +10090,7 @@ void draw_netplay_mode_page(LauncherModel* m, const LauncherTheme& th) {
+ }
+ 
+ /* The sign-in page. Only ever reached on the way to online play. */
+-/* When the current "waiting for Discord" began, so the page can offer a way
++/* When the current "waiting for uwucammie" began, so the page can offer a way
+  * out if it drags. Zero means "not waiting". */
+ static double s_signin_waiting_since = 0.0;
+ 
+@@ -10087,7 +10115,7 @@ void draw_netplay_signin_page(LauncherModel* m, const LauncherTheme& th) {
+     ImGui::Spacing();
+     ImGui::PushTextWrapPos(wrap);
+     ImGui::TextColored(col(th.text),
+-                       "Signing in with Discord gives you a name that is yours "
++                       "Signing in with uwucammie gives you a name that is yours "
+                        "across sessions and devices, on this server and any "
+                        "other that uses it.");
+     ImGui::Spacing();
+@@ -10106,7 +10134,7 @@ void draw_netplay_signin_page(LauncherModel* m, const LauncherTheme& th) {
+         if (s_signin_waiting_since <= 0.0) s_signin_waiting_since = now;
+         const bool stalled = now - s_signin_waiting_since > 10.0;
+ 
+-        ImGui::TextColored(col(th.accent2), "Waiting for Discord…");
++        ImGui::TextColored(col(th.accent2), "Waiting for uwucammie…");
+         ImGui::PushTextWrapPos(wrap);
+         ImGui::TextColored(col(th.text_muted),
+                            "Finish signing in on the page that opened in your "
+@@ -10120,7 +10148,7 @@ void draw_netplay_signin_page(LauncherModel* m, const LauncherTheme& th) {
+         ImGui::PopTextWrapPos();
+         if (stalled) {
+             ImGui::Spacing();
+-            if (ImGui::Button("Retry Discord Sign In", ImVec2(px(240), px(36))) &&
++            if (ImGui::Button("Retry uwucammie Sign In", ImVec2(px(240), px(36))) &&
+                 np && np->account_login_begin) {
+                 s_signin_waiting_since = now; /* the new attempt gets its own clock */
+                 np->account_login_begin(np->ctx);
+@@ -10129,7 +10157,7 @@ void draw_netplay_signin_page(LauncherModel* m, const LauncherTheme& th) {
+     } else {
+         /* Not waiting: reset the clock so the next attempt starts fresh. */
+         s_signin_waiting_since = 0.0;
+-        if (ImGui::Button("Sign in with Discord", ImVec2(px(240), px(40))) &&
++        if (ImGui::Button("Sign in with uwucammie", ImVec2(px(240), px(40))) &&
+             np && np->account_login_begin) {
+             np->account_login_begin(np->ctx);
+         }
+@@ -10146,7 +10174,7 @@ void draw_netplay_signin_page(LauncherModel* m, const LauncherTheme& th) {
+ 
+     ImGui::Dummy(ImVec2(0, px(20)));
+     /* No "continue as guest". Online play means signing in, when this server
+-     * offers sign-in at all -- a server with no Discord configured never
++     * offers sign-in at all -- a server with no uwucammie configured never
+      * reaches this page, because the chooser sends it straight through. Back
+      * is the way out, and it leads to LAN, which needs no account. */
+     if (ImGui::Button("Back", ImVec2(px(120), px(34))))
+@@ -11719,8 +11747,10 @@ void draw_footer(LauncherModel* m, const LauncherTheme& th, float footer_h) {
+              * lobby server would advertise the same room twice, once in the
+              * file registry and once on the server. */
+             m->netplay_lan_only = (m->netplay_mode == 1);
+-            if (!m->netplay_lan_only) np_connect_and_list(m);
+-            np_refresh_host_ip(m);
++            if (!np_server_relay_only(m)) {
++                if (!m->netplay_lan_only) np_connect_and_list(m);
++                np_refresh_host_ip(m);
++            }
+             if (!m->netplay_host_name[0]) {
+                 std::snprintf(m->netplay_host_name, sizeof(m->netplay_host_name),
+                               "%s's Lobby", np_effective_name(m));
+@@ -11841,8 +11871,19 @@ void draw_footer(LauncherModel* m, const LauncherTheme& th, float footer_h) {
+     // submitted item — PLAY's button.
+     // Not while the player is typing, and not over an open modal --
+     // rui_nav_rehome_to_play() carries the why.
+-    if (rui_nav_rehome_to_play())
+-        ImGui::SetKeyboardFocusHere();
++    // Evaluated here but APPLIED immediately before PLAY below: the NETPLAY /
++    // QUIT GAME buttons are submitted in between, and SetKeyboardFocusHere()
++    // focuses the very next item -- which used to make Start focus NETPLAY.
++    // The first real pad press also lands focus on PLAY, so "any button,
++    // then A" starts the game; a press still never launches by itself.
++    bool focus_play = rui_nav_rehome_to_play();
++    if (s_pad_nav_just_armed) {
++        s_pad_nav_just_armed = false;
++        if (!ImGui::GetIO().WantTextInput && !ImGui::IsAnyItemActive() &&
++            !ImGui::IsPopupOpen(NULL, ImGuiPopupFlags_AnyPopupId |
++                                      ImGuiPopupFlags_AnyPopupLevel))
++            focus_play = true;
++    }
+     float play_x = origin.x + fullw - play_w;
+     if (m->in_session) {
+         /* Opened from a running game: closing the window resumes it, so
+@@ -11857,12 +11898,17 @@ void draw_footer(LauncherModel* m, const LauncherTheme& th, float footer_h) {
+          m->view == LNG_VIEW_CONTROLLER)) {
+         const float net_w = px(170.0f);
+         ImGui::SetCursorScreenPos(ImVec2(play_x - net_w - px(12.0f), cta_y));
++        const bool blocked_rom = m->compatibility_rom && !m->compatibility_netplay_rom;
++        ImGui::BeginDisabled(blocked_rom);
+         if (ImGui::Button(ui_text("NETPLAY"), ImVec2(net_w, play_h))) {
+             /* The fork first. Connecting used to start here, which meant a LAN
+              * player dialled a lobby server they were never going to use --
+              * np_enter_netplay does it now, and only for online. */
+             launcher_model_set_view(m, LNG_VIEW_NETPLAY_MODE);
+         }
++        ImGui::EndDisabled();
++        if (blocked_rom && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
++            ImGui::SetTooltip("Select a ROM supported by this game's multiplayer.");
+     }
+     /* The netplay MODE picker is a fork in the road, not a launch screen: the
+      * player is answering "LAN or online?", and a PLAY button there offers to
+@@ -11874,6 +11920,13 @@ void draw_footer(LauncherModel* m, const LauncherTheme& th, float footer_h) {
+     const bool can_play = launcher_model_can_launch(m);
+     const bool bios_block = launcher_model_bios_blocks_play(m);
+     const bool play_enabled = can_play || bios_block;
++    if (focus_play) {
++        ImGui::SetKeyboardFocusHere();
++        // ImGui only activates a nav-focused item while the nav cursor is
++        // shown; focus set from code leaves it hidden, so A/Cross on the
++        // freshly focused PLAY would otherwise do nothing.
++        ImGui::SetNavCursorVisible(true);
++    }
+     if (neon_cta("##play", ui_text(m->in_session ? "RESUME" : "PLAY"),
+                  ImVec2(play_w, play_h), play_enabled)) {
+         /* Prefer mismatch prompt over launch even if can_play races true. */
+@@ -13019,6 +13072,98 @@ void draw_skip_modal(LauncherModel* m) {
+     }
+ }
+ 
++// ---- self-update (GameInfo.updater) ----------------------------------------
++// The host owns every network/file step; this only mirrors its snapshot.
++static RecompLauncherCUpdateStatus s_update{};
++static bool s_update_modal_open = false;
++
++static void update_refresh(LauncherModel* m) {
++    if (!m->updater || !m->updater->poll) return;
++    m->updater->poll(m->updater->ctx, &s_update);
++}
++
++static bool update_offer_visible() {
++    return s_update.state == RECOMP_LAUNCHER_UPDATE_AVAILABLE ||
++           s_update.state == RECOMP_LAUNCHER_UPDATE_DOWNLOADING ||
++           s_update.state == RECOMP_LAUNCHER_UPDATE_READY ||
++           (s_update.state == RECOMP_LAUNCHER_UPDATE_FAILED &&
++            s_update.latest_version[0]);
++}
++
++void draw_update_modal(LauncherModel* m, const LauncherTheme& th) {
++    if (!m->updater) return;
++    if (s_update_modal_open) {
++        ImGui::OpenPopup("Update");
++        s_update_modal_open = false;
++    }
++    ImVec2 center = ImGui::GetMainViewport()->GetCenter();
++    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
++    ImGui::SetNextWindowSize(ImVec2(px(560), 0), ImGuiCond_Appearing);
++    if (!ImGui::BeginPopupModal("Update", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
++        return;
++    const RecompLauncherCUpdateStatus& u = s_update;
++    ImGui::SetWindowFontScale(1.25f);
++    ImGui::Text("Version %s", u.latest_version[0] ? u.latest_version : "?");
++    ImGui::SetWindowFontScale(1.0f);
++    ImGui::PushStyleColor(ImGuiCol_Text, col(th.text_muted));
++    ImGui::Text("You have %s", u.current_version);
++    ImGui::PopStyleColor();
++    ImGui::Spacing();
++    if (u.notes[0]) {
++        ImGui::TextUnformatted("What's new");
++        ImGui::BeginChild("##update_notes", ImVec2(px(520), px(220)), true);
++        // One entry per line; draw each as a wrapped bullet.
++        const char* line = u.notes;
++        while (*line) {
++            const char* end = std::strchr(line, '\n');
++            std::string entry = end ? std::string(line, end) : std::string(line);
++            if (!entry.empty()) {
++                ImGui::Bullet();
++                ImGui::SameLine();
++                ImGui::TextWrapped("%s", entry.c_str());
++            }
++            if (!end) break;
++            line = end + 1;
++        }
++        ImGui::EndChild();
++    }
++    ImGui::Spacing();
++    if (u.state == RECOMP_LAUNCHER_UPDATE_DOWNLOADING) {
++        ImGui::ProgressBar(u.progress, ImVec2(px(520), 0));
++        if (u.message[0]) ImGui::TextUnformatted(u.message);
++    } else if (u.message[0]) {
++        ImGui::PushStyleColor(ImGuiCol_Text,
++            col(u.state == RECOMP_LAUNCHER_UPDATE_FAILED ? th.warn : th.text_muted));
++        ImGui::TextWrapped("%s", u.message);
++        ImGui::PopStyleColor();
++    }
++    ImGui::Spacing();
++    if (u.state == RECOMP_LAUNCHER_UPDATE_AVAILABLE) {
++        if (ImGui::Button("Update now", ImVec2(px(160), 0)) && m->updater->start)
++            m->updater->start(m->updater->ctx);
++        ImGui::SetItemDefaultFocus();
++        ImGui::SameLine();
++        if (ImGui::Button("Later", ImVec2(px(120), 0))) ImGui::CloseCurrentPopup();
++    } else if (u.state == RECOMP_LAUNCHER_UPDATE_READY) {
++        if (ImGui::Button("Restart now", ImVec2(px(160), 0)) && m->updater->restart)
++            m->updater->restart(m->updater->ctx);
++        ImGui::SetItemDefaultFocus();
++        ImGui::SameLine();
++        if (ImGui::Button("Later", ImVec2(px(120), 0))) ImGui::CloseCurrentPopup();
++    } else if (u.state == RECOMP_LAUNCHER_UPDATE_FAILED) {
++        if (ImGui::Button("Try again", ImVec2(px(140), 0)) && m->updater->start)
++            m->updater->start(m->updater->ctx);
++        ImGui::SameLine();
++        if (ImGui::Button("Open download page", ImVec2(px(200), 0)) && m->updater->open_page)
++            m->updater->open_page(m->updater->ctx);
++        ImGui::SameLine();
++        if (ImGui::Button("Close", ImVec2(px(110), 0))) ImGui::CloseCurrentPopup();
++    } else if (u.state != RECOMP_LAUNCHER_UPDATE_DOWNLOADING) {
++        if (ImGui::Button("Close", ImVec2(px(120), 0))) ImGui::CloseCurrentPopup();
++    }
++    ImGui::EndPopup();
++}
++
+ void draw_restore_defaults_modal(LauncherModel* m) {
+     if (m->defaults_modal_open) ImGui::OpenPopup("Restore default settings?");
+     ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+@@ -13043,6 +13188,7 @@ void draw_restore_defaults_modal(LauncherModel* m) {
+ }
+ 
+ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logical_h) {
++    update_refresh(m);   // self-update snapshot (no-op without GameInfo.updater)
+     ImGuiViewport* vp = ImGui::GetMainViewport();
+     ImGui::SetNextWindowPos(vp->Pos);
+     ImGui::SetNextWindowSize(vp->Size);
+@@ -13126,6 +13272,10 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+         } else if (m->platform && m->platform[0]) {
+             ImGui::PushStyleColor(ImGuiCol_Text, col(th.text_muted));
+             ImGui::TextUnformatted(m->platform);
++            if (m->updater && s_update.current_version[0]) {
++                ImGui::SameLine(0, px(10));
++                ImGui::Text("v%s", s_update.current_version);
++            }
+             ImGui::PopStyleColor();
+         }
+     ImGui::EndGroup();
+@@ -13141,6 +13291,24 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+                               ((m->credits_text && m->credits_text[0]) ? 1 : 0);
+             const float w = px(110.0f);
+             const float total = w * count + gap * (count - 1);
++            if (m->updater && update_offer_visible()) {
++                char label[64];
++                if (s_update.state == RECOMP_LAUNCHER_UPDATE_READY)
++                    std::snprintf(label, sizeof(label), "Restart to update");
++                else if (s_update.state == RECOMP_LAUNCHER_UPDATE_DOWNLOADING)
++                    std::snprintf(label, sizeof(label), "Updating %d%%",
++                                  (int)(s_update.progress * 100.0f + 0.5f));
++                else
++                    std::snprintf(label, sizeof(label), "Update to v%s",
++                                  s_update.latest_version);
++                const float uw = px(190.0f);
++                ImGui::SetCursorPos(ImVec2(right - total - gap - uw, y));
++                ImGui::PushStyleColor(ImGuiCol_Button, col(th.accent_dim));
++                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, col(th.accent));
++                if (ImGui::Button(label, ImVec2(uw, px(34))))
++                    s_update_modal_open = true;
++                ImGui::PopStyleColor(2);
++            }
+             ImGui::SetCursorPos(ImVec2(right - total, y));
+             if (ImGui::Button(ui_text("Settings"), ImVec2(w, px(34))))
+                 launcher_model_set_view(m, LNG_VIEW_SETTINGS);
+@@ -13256,6 +13424,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+     draw_netplay_moderation_modal(m, th);
+     draw_netplay_report_modal(m, th);
+     draw_restore_defaults_modal(m);
++    draw_update_modal(m, th);
+     ImGui::End();
+     (void)logical_h;
+ }
+@@ -13651,6 +13820,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+      * KEY would have to be physically held, and the window would not have
+      * focus to receive it. */
+     s_pad_nav_armed = false;
++    s_pad_nav_just_armed = false;
+ #if defined(__ANDROID__)
+     io.ConfigFlags |= ImGuiConfigFlags_IsTouchScreen;
+ #endif
+@@ -13677,6 +13847,12 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+ #endif
+     g_th = th;
+     LNG_ImplSDL_InitForOpenGL(p->window, p->gl);
++#if !defined(LNG_SDL3)
++    // Read every attached pad, not just the first one SDL enumerates: a Steam
++    // virtual pad or an idle second controller listed first would otherwise
++    // leave the pad in the player's hands unable to drive the launcher.
++    ImGui_ImplSDL2_SetGamepadMode(ImGui_ImplSDL2_GamepadMode_AutoAll);
++#endif
+ #ifdef LNG_GLES2
+     ImGui_ImplOpenGL3_Init("#version 100");   // GLES 2 GLSL (host ANGLE backend)
+ #else
+@@ -13838,6 +14014,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+                  * motion and would arm this on the very first frame, which is
+                  * precisely the case this exists to catch. A button press is
+                  * unambiguous; an axis value is not. */
++                if (!s_pad_nav_armed) s_pad_nav_just_armed = true;
+                 s_pad_nav_armed = true;
+                 break;
+             default:
+diff --git a/src/common/backends/imgui/runtime_ui_imgui.cpp b/src/common/backends/imgui/runtime_ui_imgui.cpp
+index ec89846..8a1cc83 100644
+--- a/src/common/backends/imgui/runtime_ui_imgui.cpp
++++ b/src/common/backends/imgui/runtime_ui_imgui.cpp
+@@ -60,6 +60,14 @@ void value_text(RecompRuntimeUi *ui, const RecompRuntimeUiItem *item,
+     }
+ }
+ 
++// Hover follows the mouse only while it moves: a pointer resting over the
++// menu (typical when playing on a controller) must not pin the selection and
++// override d-pad / stick navigation every frame.
++bool mouse_moved_this_frame() {
++    const ImVec2 delta = ImGui::GetIO().MouseDelta;
++    return delta.x != 0.0f || delta.y != 0.0f;
++}
++
+ void draw_sections(RecompRuntimeUi *ui, const LauncherTheme &theme,
+                    bool enter_on_click) {
+     for (size_t index = 0; index < ui->section_count; ++index) {
+@@ -70,7 +78,8 @@ void draw_sections(RecompRuntimeUi *ui, const LauncherTheme &theme,
+             ui->section_index = index;
+             if (enter_on_click) recomp_runtime_ui_enter_section(ui, index);
+         }
+-        if (ImGui::IsItemHovered()) ui->section_index = index;
++        if (ImGui::IsItemHovered() && mouse_moved_this_frame())
++            ui->section_index = index;
+         ImGui::PopID();
+     }
+ }
+@@ -116,7 +125,7 @@ void draw_items(RecompRuntimeUi *ui, const LauncherTheme &theme,
+             if (item->type != RECOMP_RUNTIME_UI_INT)
+                 recomp_runtime_ui_adjust_current(ui, 1, 1, 0);
+         }
+-        if (ImGui::IsItemHovered()) {
++        if (ImGui::IsItemHovered() && mouse_moved_this_frame()) {
+             ui->row_index = index;
+             ui->in_section = 1;
+         }
+diff --git a/src/common/launcher_binds.c b/src/common/launcher_binds.c
+index 17e7f2c..7f790ad 100644
+--- a/src/common/launcher_binds.c
++++ b/src/common/launcher_binds.c
+@@ -248,6 +248,18 @@ static int is_snes_profile(const LauncherModel* m) {
+     return prof && prof->id && !strcmp(prof->id, "snes");
+ }
+ 
++static int is_gba_profile(const LauncherModel* m) {
++    const SystemProfile* prof = m ? (const SystemProfile*)m->profile : NULL;
++    return prof && prof->id && !strcmp(prof->id, "gba");
++}
++
++static const char* const kGbaPadKeys[LNG_GBA_PAD_BUTTON_COUNT] = {
++    "up", "down", "left", "right", "a", "b", "l", "r", "start", "select"
++};
++
++static void gba_gamepad_read_labels(LauncherModel* m);
++static void gba_gamepad_write(int button, const char* value);
++
+ static void snes_gamepad_read_controls(int player, char out[LNG_SNES_PAD_BUTTON_COUNT][48]);
+ static void snes_gamepad_label(const char* token, char* out, size_t cap);
+ static int snes_gamepad_set_button(LauncherModel* m, int player, int b,
+@@ -352,6 +364,8 @@ static void reload_player_display(LauncherModel* m, int player) {
+             snes_gamepad_label(controls[b], m->pad_binds[player - 1][b],
+                                sizeof(m->pad_binds[player - 1][b]));
+     }
++    if (player == 1 && is_gba_profile(m))
++        gba_gamepad_read_labels(m);
+ }
+ 
+ void launcher_binds_refresh_camera(LauncherModel* m) {
+@@ -462,6 +476,61 @@ static char* trim_token(char* s) {
+     return s;
+ }
+ 
++static void gba_gamepad_path(char* out, int cap) {
++    rui_pad_binds_sibling_path(keybinds_file_path(), "gamepad.ini", out, cap);
++}
++
++static void gba_gamepad_write(int button, const char* value) {
++    char path[1024];
++    gba_gamepad_path(path, sizeof(path));
++    launcher_ini_kv_write(path, "gamepad", kGbaPadKeys[button], value);
++}
++
++static void gba_gamepad_read_labels(LauncherModel* m) {
++    static const char* const defaults[LNG_GBA_PAD_BUTTON_COUNT] = {
++        "D-Pad Up / Left Stick", "D-Pad Down / Left Stick",
++        "D-Pad Left / Left Stick", "D-Pad Right / Left Stick",
++        "A", "B", "LB / LT", "RB / RT", "Start", "Back"
++    };
++    char overrides[LNG_GBA_PAD_BUTTON_COUNT][32] = {{0}};
++    char path[1024];
++    gba_gamepad_path(path, sizeof(path));
++    FILE* file = fopen(path, "rb");
++    int in_gamepad = 0, swapped = 0;
++    if (file) {
++        char line[1024];
++        while (fgets(line, sizeof(line), file)) {
++            char* text = trim_token(line);
++            text[strcspn(text, "\r\n#;")] = 0;
++            if (*text == '[') {
++                const char* end = strchr(text, ']');
++                in_gamepad = end && ieq(text + 1, (size_t)(end - text - 1), "gamepad");
++                continue;
++            }
++            char* eq = strchr(text, '=');
++            if (!in_gamepad || !eq) continue;
++            *eq = 0;
++            const char* key = trim_token(text);
++            const char* value = trim_token(eq + 1);
++            if (ieq(key, strlen(key), "layout"))
++                swapped = ieq(value, strlen(value), "swapped") ||
++                          ieq(value, strlen(value), "nintendo");
++            for (int b = 0; b < LNG_GBA_PAD_BUTTON_COUNT; ++b)
++                if (ieq(key, strlen(key), kGbaPadKeys[b]))
++                    copy_str(overrides[b], sizeof(overrides[b]), value);
++        }
++        fclose(file);
++    }
++    for (int b = 0; b < LNG_GBA_PAD_BUTTON_COUNT; ++b) {
++        const char* value = overrides[b];
++        if (!*value)
++            value = defaults[swapped && (b == 4 || b == 5) ? 9 - b : b];
++        else if (ieq(value, strlen(value), "none"))
++            value = "(unbound)";
++        copy_str(m->pad_binds[0][b], sizeof(m->pad_binds[0][b]), value);
++    }
++}
++
+ static int token_eq(const char* a, const char* b) {
+     return ieq(a, strlen(a), b);
+ }
+@@ -1069,6 +1138,27 @@ void launcher_binds_set_pad_button(LauncherModel* m, int player, int b,
+         (void)snes_gamepad_set_button(m, player - 1, b, kind, code, axis_dir);
+         return;
+     }
++    if (is_gba_profile(m)) {
++        if (player != 1 || b < 0 || b >= LNG_GBA_PAD_BUTTON_COUNT) return;
++        const char* name = NULL;
++        char value[32];
++        if (kind == LNG_PADBIND_BUTTON) {
++            name = SDL_GetGamepadStringForButton((LNG_GamepadButton)code);
++            if (!name) return;
++            copy_str(value, sizeof(value), name);
++        } else if (kind == LNG_PADBIND_AXIS) {
++            name = SDL_GetGamepadStringForAxis((LNG_GamepadAxis)code);
++            if (!name) return;
++            snprintf(value, sizeof(value), "%s%c", name, axis_dir < 0 ? '-' : '+');
++        } else if (kind == LNG_PADBIND_NONE) {
++            copy_str(value, sizeof(value), "none");
++        } else {
++            return;
++        }
++        gba_gamepad_write(b, value);
++        gba_gamepad_read_labels(m);
++        return;
++    }
+     // Genesis: has_pad_binds console (key + pad pair per logical button).
+     if (!is_genesis_profile(m)) return;
+     if (player > 2) return;
+@@ -1485,6 +1575,12 @@ void launcher_binds_reset_player(LauncherModel* m, int player) {
+         reload_player_display(m, player);
+         return;
+     }
++    if (is_gba_profile(m) && player == 1 && m->s.player_src[0] == 2) {
++        for (int b = 0; b < LNG_GBA_PAD_BUTTON_COUNT; ++b)
++            gba_gamepad_write(b, "");
++        gba_gamepad_read_labels(m);
++        return;
++    }
+     recompui_keybinds_reset_player(player);
+     recompui_keybinds_save();
+     reload_player_display(m, player);
+diff --git a/src/common/launcher_model.c b/src/common/launcher_model.c
+index 05638b4..0cbaa25 100644
+--- a/src/common/launcher_model.c
++++ b/src/common/launcher_model.c
+@@ -383,6 +383,8 @@ void launcher_model_init(LauncherModel* m,
+         m->has_expected_crc     = game->has_expected_crc;
+         m->known_sha256         = game->known_sha256;
+         m->known_sha1_hex       = game->known_sha1_hex;
++        m->verify_compatibility_rom = game->verify_compatibility_rom;
++        m->verify_compatibility_netplay_rom = game->verify_compatibility_netplay_rom;
+         m->num_known_sha1       = game->num_known_sha1;
+         m->num_known_sha256     = game->num_known_sha256;
+ 
+@@ -533,6 +535,7 @@ void launcher_model_init(LauncherModel* m,
+         m->has_shader           = game->has_shader != 0;
+         m->netplay_supported    = game->netplay_supported != 0 && game->netplay != NULL;
+         m->netplay              = game->netplay;
++        m->updater              = game->updater;
+         m->netplay_view_labels = game->netplay_view_labels;
+         m->num_netplay_view_labels = m->netplay_supported && game->netplay_view_labels
+             ? clampi(game->num_netplay_view_labels, 0, 16) : 0;
+@@ -661,7 +664,6 @@ void launcher_model_init(LauncherModel* m,
+     m->netplay_force_turn = false;
+     /* Rollback on by default; Lobby Settings “Disable Rollback” opts out. */
+     m->netplay_rollback = true;
+-    /* netplay_host_max_players is set below, after the profile clamp. */
+     m->netplay_lobby_max_slots = 0;
+     m->mod_selected = 0;
+     m->mod_package_selected = 0;
+@@ -684,24 +686,17 @@ void launcher_model_init(LauncherModel* m,
+     // ---- infer the SystemProfile this game belongs to (panel composition +
+     // per-system specs) from the ABI caps launcher_profile_apply() already set ----
+     m->profile = launcher_system_infer(game);
++    const int game_players = m->player_count;
+     if (m->profile && m->profile->controller.max_players > 0) {
+-        /* num_players is a per-game capability, while max_players is the
+-         * console ceiling. Raising the ABI storage width must never make a
+-         * two-player game/system expose extra controller or lobby seats. */
+         m->player_count = clampi(m->player_count, 1,
+                                  m->profile->controller.max_players);
+     }
+-    /* The lobby seat ceiling follows the CLAMPED player count: set before the
+-     * clamp, a game declaring more players than its console routes (Genesis
+-     * num_players 8, profile 4) opened a lobby with seats that have no pad.
+-     * Same rule as the Host panel's np_game_max_players. */
+-    {
+-        int max_p = m->player_count > 0 ? m->player_count : 2;
+-        if (max_p < 2) max_p = 2;
+-        if (max_p > RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS)
+-            max_p = RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS;
+-        m->netplay_host_max_players = max_p;
+-    }
++    /* GBA link play gives each peer a console with one controller. Other
++     * profiles cap rooms at the number of controller seats they can route. */
++    m->netplay_max_players = m->profile == launcher_system_by_id("gba")
++        ? clampi(game_players, 2, 4)
++        : clampi(m->player_count, 2, RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS);
++    m->netplay_host_max_players = m->netplay_max_players;
+ 
+     // ---- gate pad_mode per player ----
+     if (m->pad_mode_supported) {
+@@ -1288,6 +1283,8 @@ void launcher_model_set_rom(LauncherModel* m, const char* path) {
+     m->crc_match = false;
+     m->sha_match = false;
+     m->sha1_match = false;
++    m->compatibility_rom = false;
++    m->compatibility_netplay_rom = false;
+     const int disc_verify = m->profile && m->profile->verify.mode == 1;
+     if (m->rom_present) {
+         FILE* f = fopen(m->rom_full, "rb");
+@@ -1312,6 +1309,7 @@ void launcher_model_set_rom(LauncherModel* m, const char* path) {
+                             buf[2] == 'S' && buf[3] == 0x1A) {
+                             hdr = 16;
+                         }
++                        if (m->verify_compatibility_rom) hdr = 0;
+                         const uint8_t* body = buf + hdr;
+                         size_t blen = (size_t)n - hdr;
+                         uint32_t crc = recompui_crc32_compute(body, blen);
+@@ -1345,6 +1343,13 @@ void launcher_model_set_rom(LauncherModel* m, const char* path) {
+                                 }
+                             }
+                         }
++                        if (m->verify_compatibility_rom &&
++                            !launcher_model_rom_verified(m))
++                            m->compatibility_rom =
++                                m->verify_compatibility_rom(body, blen) != 0;
++                        if (m->compatibility_rom && m->verify_compatibility_netplay_rom)
++                            m->compatibility_netplay_rom =
++                                m->verify_compatibility_netplay_rom(body, blen) != 0;
+                     }
+                     free(buf);
+                 }
+@@ -2259,7 +2264,7 @@ static void lm_persist_cart_rom(const LauncherModel* m) {
+         (m->profile && m->profile->verify.mode == 1) ||
+         !lm_path_readable(m->rom_full)) return;
+     if ((m->has_expected_crc || m->num_known_sha256 || m->num_known_sha1) &&
+-        !launcher_model_rom_verified(m)) return;
++        !launcher_model_rom_verified(m) && !m->compatibility_rom) return;
+ #if defined(_WIN32)
+     DWORD n = GetFullPathNameA(m->rom_full, (DWORD)sizeof(absolute), absolute, NULL);
+     if (!n || n >= sizeof(absolute)) return;
+@@ -2779,7 +2784,8 @@ bool launcher_model_can_launch(const LauncherModel* m) {
+     } else {
+         const int has_fp = m->has_expected_crc || m->num_known_sha256 > 0 ||
+                            m->num_known_sha1 > 0;
+-        if (has_fp && !launcher_model_rom_verified(m)) return false;
++        if (has_fp && !launcher_model_rom_verified(m) &&
++            !m->compatibility_rom) return false;
+     }
+     if (m->has_bios && !m->setup_bios_ok) return false;
+     if (m->setup_preparing) return false;
+@@ -2787,7 +2793,8 @@ bool launcher_model_can_launch(const LauncherModel* m) {
+ }
+ 
+ bool launcher_model_netplay_disc_ok(const LauncherModel* m) {
+-    if (!m || !m->netplay_supported) return false;
++    if (!m || !m->netplay_supported ||
++        (m->compatibility_rom && !m->compatibility_netplay_rom)) return false;
+     if (!m->profile || m->profile->verify.mode != 1)
+         return true; /* non-disc titles: no TOC gate */
+     if (!m->rom_present) return false;
+diff --git a/src/common/launcher_model.h b/src/common/launcher_model.h
+index a43c221..786067d 100644
+--- a/src/common/launcher_model.h
++++ b/src/common/launcher_model.h
+@@ -327,11 +327,16 @@ typedef struct {
+     bool has_run_ahead;
+     bool has_shader;
+     bool netplay_supported;
++    int (*verify_compatibility_rom)(const uint8_t* bytes, size_t size);
++    int (*verify_compatibility_netplay_rom)(const uint8_t* bytes, size_t size);
++    bool compatibility_rom;
++    bool compatibility_netplay_rom;
+     const char* const* netplay_view_labels;
+     int num_netplay_view_labels;
+     /* Host opted into first-run wizard + Generate & rebuild (GameInfo). */
+     bool setup_wizard_supported;
+     const RecompLauncherCNetplayCallbacks* netplay;
++    const RecompLauncherCUpdater* updater;      // NULL => no update UI
+     const RecompLauncherCModProvider* mods;
+     int       mod_selected;
+     int       mod_package_selected;
+@@ -374,7 +379,6 @@ typedef struct {
+     // Number of players the GAME actually supports. Mega Man X is 1-player, so
+     // the launcher must not show a dead Player 2 row. Games that support 2
+     // report 2 and the second row appears. Driven by data, never hardcoded.
+-    // Netplay host Max Players and lobby ceilings use this full capability.
+     // Dashboard controller cards use launcher_model_visible_player_count()
+     // (PSX multitap may hide seats 5+).
+     int         player_count;
+@@ -596,9 +600,10 @@ typedef struct {
+     bool      netplay_force_turn;
+     /* True = rollback invent path (lobby default). UI exposes “Disable Rollback”. */
+     bool      netplay_rollback;
+-    /* Host Lobby: desired max seats (2..min(8, game player_count)). */
++    /* Online seat ceiling and the host's current selection (2..ceiling). */
++    int       netplay_max_players;
+     int       netplay_host_max_players;
+-    /* Active room seat ceiling after create/join (0 = use game player_count). */
++    /* Active room seat ceiling after create/join (0 = use netplay_max_players). */
+     int       netplay_lobby_max_slots;
+     /* Lobby chat: the line being typed, and the seq of the newest line the
+      * chat panel has scrolled to (so a new line scrolls the list once). */
+diff --git a/src/common/recomp_runtime_settings.c b/src/common/recomp_runtime_settings.c
+index a22b7e8..d905a40 100644
+--- a/src/common/recomp_runtime_settings.c
++++ b/src/common/recomp_runtime_settings.c
+@@ -3,8 +3,10 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++/* Fullscreen is borderless-only: exclusive mode switches are slow, break
++ * alt-tab, and buy nothing for a 240x160 image. */
+ static const char *const kFullscreenChoices[] = {
+-    "Windowed", "Borderless", "Exclusive"
++    "Windowed", "Borderless"
+ };
+ static const char *const kTextureFilterChoices[] = { "Nearest", "Linear" };
+ /* Order matches RECOMP_LAUNCHER_FMV_FILTER_* minus one (choice indices are
+@@ -86,7 +88,7 @@ RecompRuntimeUi *recomp_runtime_ui_create_standard(
+     if (has(f, RECOMP_RUNTIME_UI_STANDARD_FULLSCREEN))
+         add_item(items, &count, RECOMP_RUNTIME_UI_KEY_FULLSCREEN, "Display",
+                  "Fullscreen", "Choose windowed or fullscreen output.",
+-                 RECOMP_RUNTIME_UI_CHOICE, 0, 2, 1, kFullscreenChoices, 3, NULL);
++                 RECOMP_RUNTIME_UI_CHOICE, 0, 1, 1, kFullscreenChoices, 2, NULL);
+     if (has(f, RECOMP_RUNTIME_UI_STANDARD_WINDOW_SCALE))
+         add_item(items, &count, RECOMP_RUNTIME_UI_KEY_WINDOW_SCALE, "Display",
+                  "Window scale", "Resize the window in native-size steps.",
+diff --git a/src/consoles/gba/gba_profile.h b/src/consoles/gba/gba_profile.h
+index 16a1a2b..8e3d521 100644
+--- a/src/consoles/gba/gba_profile.h
++++ b/src/consoles/gba/gba_profile.h
+@@ -80,6 +80,8 @@ static const SystemProfile kSystemProfileGba = {
+         kGbaPadButtons, LNG_GBA_PAD_BUTTON_COUNT,
+         "pad_gba.tga", NULL, NULL,     // handheld art; no analog/digital pair
+         /* max_players */ 1, /* has_pad_mode */ 0, /* link netplay is lobby-only */
++        /* binds_per_input */ 1, /* modes */ NULL, /* mode_count */ 0,
++        /* has_pad_binds */ 1,
+     },
+     // One battery save per cartridge: the runtime presents EEPROM/flash/SRAM
+     // uniformly as a single .sav next to the ROM (or game.toml [save].path).
+diff --git a/src/recomp_launcher.h b/src/recomp_launcher.h
+index e936e9e..880357f 100644
+--- a/src/recomp_launcher.h
++++ b/src/recomp_launcher.h
+@@ -721,6 +721,8 @@ typedef struct RecompLauncherCNetplayCallbacks {
+     int         (*automatch_accept)(void* ctx, int accept);
+     /* One line for a human when state is FAILED, or after a refused queue. */
+     const char* (*automatch_error)(void* ctx);
++    /* This backend offers online rooms with server-assigned relays only. */
++    int (*server_relay_only)(void* ctx);
+ } RecompLauncherCNetplayCallbacks;
+ 
+ /* Present since the account callbacks were added. A host guards its wiring
+@@ -1453,6 +1455,38 @@ typedef struct RecompLauncherCDisc {
+     const char* path;
+ } RecompLauncherCDisc;
+ 
++/* ---- optional self-update (game-owned) ------------------------------------
++ * A host that can update itself fills a RecompLauncherCUpdater and points
++ * GameInfo.updater at it. The launcher only renders: a version label, an
++ * "Update" button when a newer build exists, and a modal with the changelog,
++ * progress and Restart. All network and file work is the host's, off the UI
++ * thread; poll() must return immediately with a snapshot. */
++enum {
++    RECOMP_LAUNCHER_UPDATE_NONE = 0,       /* no check yet / disabled */
++    RECOMP_LAUNCHER_UPDATE_CHECKING = 1,
++    RECOMP_LAUNCHER_UPDATE_UP_TO_DATE = 2,
++    RECOMP_LAUNCHER_UPDATE_AVAILABLE = 3,
++    RECOMP_LAUNCHER_UPDATE_DOWNLOADING = 4,
++    RECOMP_LAUNCHER_UPDATE_READY = 5,      /* installed; restart to finish */
++    RECOMP_LAUNCHER_UPDATE_FAILED = 6,
++};
++typedef struct RecompLauncherCUpdateStatus {
++    int   state;
++    char  current_version[32];
++    char  latest_version[32];
++    float progress;                        /* 0..1 while DOWNLOADING */
++    char  message[192];                    /* progress / error text */
++    char  notes[4096];                     /* changelog, one entry per line */
++} RecompLauncherCUpdateStatus;
++typedef struct RecompLauncherCUpdater {
++    void* ctx;
++    void (*poll)(void* ctx, RecompLauncherCUpdateStatus* out);
++    void (*start)(void* ctx);              /* download + install */
++    void (*restart)(void* ctx);            /* relaunch into the new build */
++    void (*open_page)(void* ctx);          /* manual download fallback */
++} RecompLauncherCUpdater;
++#define RECOMP_LAUNCHER_HAS_UPDATER 1
++
+ typedef struct RecompLauncherCGameInfo {
+     const char*    name;
+     const char*    region;
+@@ -2021,6 +2055,12 @@ typedef struct RecompLauncherCGameInfo {
+     // is the native/default view; omit adaptive for games where it is unsafe.
+     const char* const* netplay_view_labels;
+     int num_netplay_view_labels;
++    /* Optional self-update surface (see RecompLauncherCUpdater). NULL keeps
++     * the launcher exactly as before. Appended for ABI stability. */
++    const RecompLauncherCUpdater* updater;
++    /* Optional validation for a locally playable, non-matching cartridge. */
++    int (*verify_compatibility_rom)(const uint8_t* bytes, size_t size);
++    int (*verify_compatibility_netplay_rom)(const uint8_t* bytes, size_t size);
+ } RecompLauncherCGameInfo;
+ #define RECOMP_LAUNCHER_HAS_NETPLAY_VIEW 1
+ #define RECOMP_LAUNCHER_HAS_SNES_DISPLAY_ASPECT 1

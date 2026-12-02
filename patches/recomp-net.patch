@@ -1,0 +1,916 @@
+diff --git a/include/recomp_net/rb_driver.h b/include/recomp_net/rb_driver.h
+index cf978f0..f7e3470 100644
+--- a/include/recomp_net/rb_driver.h
++++ b/include/recomp_net/rb_driver.h
+@@ -223,9 +223,11 @@ typedef struct RNetRbDriverConfig
+      * layer passes to the guest: n64lle's n64_si_set_pad masks 0x0040 as
+      * unmodeled, so there the historical bit opened episodes whose mispredicted
+      * fields the guest never saw -- a rollback whose load restored nothing
+-     * would have passed them. Appended last so a zeroed config keeps the old
+-     * behaviour. */
++     * would have passed them. A zeroed config keeps the old behaviour. */
+     uint16_t inject_flip_bits;
++    /* Duplicate the small initial episode packets on lossy links. Input and
++     * per-frame digest traffic keep their normal send rates. */
++    uint8_t redundant_episode_packets;
+ } RNetRbDriverConfig;
+ 
+ typedef struct RNetRbDriver RNetRbDriver;
+diff --git a/include/recomp_net/session.h b/include/recomp_net/session.h
+index a63b645..a582c50 100644
+--- a/include/recomp_net/session.h
++++ b/include/recomp_net/session.h
+@@ -223,6 +223,9 @@ void rnet_session_prime_delay_inputs(RNetSession *s, const rnet_u8 *bytes, rnet_
+ /* Suppress INPUT bundle emits (LOAD apply/ready until prime). Admit still runs
+  * while savestate_pending so the restore can execute. */
+ void rnet_session_set_input_send_suppress(RNetSession *s, int suppress);
++/* Keep input bundles flowing during SAVE/MEMCARD exchanges which agree an
++ * already simulated checkpoint. Explicit load suppression still wins. */
++void rnet_session_set_checkpoint_input_passthrough(RNetSession *s, int enabled);
+ 
+ /*
+  * Rollback FRAME_COMMIT helpers (RNET_PKT_RB_FRAME_COMMIT). Delay-sync peers
+@@ -259,6 +262,9 @@ int rnet_session_poll_sio_multi_xfer(RNetSession *s, rnet_u8 *unit_id, rnet_u32
+  * peek_remote_input: non-destructive read of a remote ring row (wire tick).
+  */
+ int rnet_session_prepare_local_tip(RNetSession *s, rnet_u32 sim_tick);
++/* A speculative session needs old holes to remain retransmittable even after
++ * a newer row arrives. Enable on every player before startup. */
++void rnet_session_use_cumulative_input_ack(RNetSession *s);
+ /* Non-destructive ring peek (local or remote) at a wire tick. */
+ int rnet_session_peek_input(const RNetSession *s, int slot, rnet_u32 wire_tick,
+                             RNetInputSample *out);
+diff --git a/src/input/rnet_rings.c b/src/input/rnet_rings.c
+index 45ee580..1633abe 100644
+--- a/src/input/rnet_rings.c
++++ b/src/input/rnet_rings.c
+@@ -19,7 +19,17 @@ void rnet_ring_store(RNetInputRing *ring, const RNetInputSample *sample)
+         return;
+     }
+     dst = &ring->slots[sample->tick % RNET_HISTORY_LENGTH];
++    const int replaces_highest = dst->valid && dst->tick == ring->highest_valid;
+     *dst = *sample;
++    if (sample->tick >= ring->highest_valid)
++        ring->highest_valid = sample->tick;
++    else if (replaces_highest)
++    {
++        ring->highest_valid = sample->tick;
++        for (size_t i = 0; i < RNET_HISTORY_LENGTH; ++i)
++            if (ring->slots[i].valid && ring->slots[i].tick > ring->highest_valid)
++                ring->highest_valid = ring->slots[i].tick;
++    }
+ }
+ 
+ int rnet_ring_get(const RNetInputRing *ring, rnet_u32 tick, RNetInputSample *out)
+@@ -40,23 +50,5 @@ int rnet_ring_get(const RNetInputRing *ring, rnet_u32 tick, RNetInputSample *out
+ 
+ rnet_u32 rnet_ring_highest_valid(const RNetInputRing *ring)
+ {
+-    rnet_u32 best = 0;
+-    int found = 0;
+-    size_t i;
+-    if (ring == NULL)
+-    {
+-        return 0;
+-    }
+-    for (i = 0; i < RNET_HISTORY_LENGTH; ++i)
+-    {
+-        if (ring->slots[i].valid)
+-        {
+-            if (!found || ring->slots[i].tick > best)
+-            {
+-                best = ring->slots[i].tick;
+-                found = 1;
+-            }
+-        }
+-    }
+-    return found ? best : 0;
++    return ring == NULL ? 0 : ring->highest_valid;
+ }
+diff --git a/src/input/rnet_rings.h b/src/input/rnet_rings.h
+index b5d1f37..cb49b64 100644
+--- a/src/input/rnet_rings.h
++++ b/src/input/rnet_rings.h
+@@ -11,6 +11,7 @@ extern "C" {
+ typedef struct RNetInputRing
+ {
+     RNetInputSample slots[RNET_HISTORY_LENGTH];
++    rnet_u32 highest_valid;
+ } RNetInputRing;
+ 
+ void rnet_ring_clear(RNetInputRing *ring);
+diff --git a/src/rollback/rnet_rb_driver.c b/src/rollback/rnet_rb_driver.c
+index 44b5869..0ce3a3d 100644
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -98,6 +98,7 @@ struct RNetRbDriver {
+     uint32_t         cooldown_until_tick;
+     uint32_t         stage_entered_ms;
+     uint32_t         seal_timeout_ms;
++    uint32_t         seal_sent_ms;
+ 
+     uint32_t tip_prepared_for;
+     int      tip_prepared_valid;
+@@ -1923,7 +1924,7 @@ static void rb_episode_abort(RNetRbDriver *d, uint8_t abort_class, const char *w
+  * a real SNES LAN match: follower 12/12 episodes replayed, initiator 12/12
+  * "timed out waiting for peer seal rows".
+  */
+-static void rb_send_local_seal_rows(RNetRbDriver *d)
++static void rb_send_local_seal_rows(RNetRbDriver *d, int initial)
+ {
+     RNetSession *s = rb_session(d);
+     int slot = rb_local_slot(d);
+@@ -1931,9 +1932,11 @@ static void rb_send_local_seal_rows(RNetRbDriver *d)
+                         ? d->corr.target_tick - d->corr.load_tick + 1u
+                         : 0u;
+     uint32_t off = 0;
++    int copies = 1 + (initial && d->cfg.redundant_episode_packets);
+ 
+     if (!s || !d->rb || slot >= rb_slot_count(d))
+         return;   /* an observer owns no rows */
++    d->seal_sent_ms = rb_now(d);
+     while (off < span) {
+         RNetRbFrame rows[RNET_RB_SEAL_ROWS_CHUNK_MAX];
+         uint32_t count = 0;
+@@ -1943,14 +1946,29 @@ static void rb_send_local_seal_rows(RNetRbDriver *d)
+         if (!rnet_rb_export_seal_rows_chunk(d->rb, slot, off, want, rows,
+                                             &count) || count == 0)
+             break;
+-        rnet_session_send_rb_seal_rows(s, d->corr.epoch_id,
+-                                       d->corr.load_tick,
+-                                       d->corr.target_tick, (rnet_u8)slot,
+-                                       off, rows, (rnet_u16)count);
++        int attempt;
++        for (attempt = 0; attempt < copies; ++attempt)
++            rnet_session_send_rb_seal_rows(s, d->corr.epoch_id, d->corr.load_tick,
++                                           d->corr.target_tick, (rnet_u8)slot,
++                                           off, rows, (rnet_u16)count);
+         off += count;
+     }
+ }
+ 
++static void rb_send_begin(RNetRbDriver *d, uint32_t mismatch, uint32_t target,
++                          int slot, uint8_t flags, int initial)
++{
++    RNetSession *s = rb_session(d);
++    int copies = 1 + (initial && d->cfg.redundant_episode_packets);
++    int attempt;
++    if (!s)
++        return;
++    for (attempt = 0; attempt < copies; ++attempt)
++        rnet_session_send_rb_sync(s, d->corr.epoch_id, mismatch, d->corr.load_tick,
++                                  target, (rnet_u8)(slot < 0 ? 0 : slot),
++                                  RNET_RB_SYNC_OP_BEGIN, flags);
++}
++
+ /* ── replay ──────────────────────────────────────────────────────────── */
+ 
+ static void rb_baseline_try_compare(RNetRbDriver *d);
+@@ -1959,6 +1977,7 @@ static void rb_send_baseline(RNetRbDriver *d)
+ {
+     RNetSession *s = rb_session(d);
+     RNetRbDigestParts p;
++    int attempt;
+     if (!s)
+         return;
+     memset(&p, 0, sizeof(p));
+@@ -1968,8 +1987,9 @@ static void rb_send_baseline(RNetRbDriver *d)
+      * happens to hold when the message lands. */
+     d->local_base = p;
+     d->local_base_valid = 1;
+-    rnet_session_send_rb_baseline(s, d->corr.epoch_id, d->corr.load_tick,
+-                                  p.master, p.part[0], p.part[1], p.part[2]);
++    for (attempt = 0; attempt < 1 + !!d->cfg.redundant_episode_packets; ++attempt)
++        rnet_session_send_rb_baseline(s, d->corr.epoch_id, d->corr.load_tick,
++                                      p.master, p.part[0], p.part[1], p.part[2]);
+     rb_baseline_try_compare(d);
+ }
+ 
+@@ -2098,9 +2118,12 @@ static void rb_enter_verify(RNetRbDriver *d)
+ 
+     rnet_rb_set_phase(d->rb, nRNetRbPhaseVerify);
+     d->local_post_digest = master;
+-    if (s)
+-        rnet_session_send_rb_post(s, d->corr.epoch_id, d->corr.target_tick,
+-                                  master, 0u, 1u);
++    if (s) {
++        int attempt;
++        for (attempt = 0; attempt < 1 + !!d->cfg.redundant_episode_packets; ++attempt)
++            rnet_session_send_rb_post(s, d->corr.epoch_id, d->corr.target_tick,
++                                      master, 0u, 1u);
++    }
+     d->post_sent_ms = rb_now(d);
+     d->post_resend_ms = d->post_sent_ms;
+     rb_stage_set(d, kRbVerifying);
+@@ -2255,11 +2278,7 @@ static int rb_tip_extend(RNetRbDriver *d, uint32_t tick, int slot, int notify_pe
+     /* Tell the peer BEFORE sending rows, so its span has grown by the time
+      * they land — an offset past the sealed span cannot be credited. */
+     if (notify_peer && s)
+-        rnet_session_send_rb_sync(s, d->corr.epoch_id, tick,
+-                                  d->corr.load_tick, new_target,
+-                                  (rnet_u8)(slot < 0 ? 0 : slot),
+-                                  RNET_RB_SYNC_OP_BEGIN,
+-                                  RNET_RB_SYNC_FLAG_REREPLAY);
++        rb_send_begin(d, tick, new_target, slot, RNET_RB_SYNC_FLAG_REREPLAY, 0);
+ 
+     d->corr.target_tick = new_target;
+     /* The POST pair named the old tip and the baseline verdict was already
+@@ -2271,7 +2290,7 @@ static int rb_tip_extend(RNetRbDriver *d, uint32_t tick, int slot, int notify_pe
+     d->local_base_valid = 0;
+     d->peer_base_mask = 0;
+     rnet_rb_set_phase(d->rb, nRNetRbPhaseSealInputs);
+-    rb_send_local_seal_rows(d);
++    rb_send_local_seal_rows(d, 1);
+     d->tiphold_exit_why = notify_peer ? "tip-extend (local)" : "tip-extend (from peer)";
+     rb_stage_set(d, kRbSealing);
+     return 1;
+@@ -2591,15 +2610,12 @@ static int rb_begin_episode(RNetRbDriver *d, uint32_t mismatch_tick, int slot,
+     }
+ 
+     if (as_initiator && s)
+-        rnet_session_send_rb_sync(s, d->corr.epoch_id, mismatch_tick, load,
+-                                  target, (rnet_u8)(slot < 0 ? 0 : slot),
+-                                  RNET_RB_SYNC_OP_BEGIN,
+-                                  (rnet_u8)(d->corr.flags & RNET_RB_CORR_LIGHT_TIP
+-                                                ? RNET_RB_SYNC_FLAG_LIGHT_TIP : 0u));
++        rb_send_begin(d, mismatch_tick, target, slot,
++                      (uint8_t)(d->corr.flags & RNET_RB_CORR_LIGHT_TIP ? RNET_RB_SYNC_FLAG_LIGHT_TIP : 0u), 1);
+     d->begin_resend_ms = rb_now(d);
+     d->answered_mask = 0u;
+ 
+-    rb_send_local_seal_rows(d);
++    rb_send_local_seal_rows(d, 1);
+     d->initiator = as_initiator;
+     d->tip_extends = 0;
+     d->peer_post_mask = 0;
+@@ -3322,16 +3338,20 @@ static void rb_begin_resend(RNetRbDriver *d)
+     if (!s || !d->initiator || (d->answered_mask & expect) == expect ||
+         (uint32_t)(now - d->begin_resend_ms) < every)
+         return;
+-    rnet_session_send_rb_sync(s, d->corr.epoch_id, d->corr.mismatch_tick,
+-                              d->corr.load_tick, d->corr.target_tick,
+-                              (rnet_u8)(d->corr.slot < 0 ? 0 : d->corr.slot),
+-                              RNET_RB_SYNC_OP_BEGIN,
+-                              (rnet_u8)(d->corr.flags & RNET_RB_CORR_LIGHT_TIP
+-                                            ? RNET_RB_SYNC_FLAG_LIGHT_TIP : 0u));
++    rb_send_begin(d, d->corr.mismatch_tick, d->corr.target_tick, d->corr.slot,
++                  (uint8_t)(d->corr.flags & RNET_RB_CORR_LIGHT_TIP ? RNET_RB_SYNC_FLAG_LIGHT_TIP : 0u), 0);
+     d->begin_resend_ms = now;
+     d->n_begin_resent++;
+ }
+ 
++static void rb_seal_resend(RNetRbDriver *d)
++{
++    /* Our BEGIN may have arrived without a seal chunk. The stage only calls
++     * here while still waiting for the current seals or POSTs. */
++    if ((uint32_t)(rb_now(d) - d->seal_sent_ms) >= RB_POST_RESEND_MIN_MS)
++        rb_send_local_seal_rows(d, 0);
++}
++
+ /* See post_resend_ms. */
+ static void rb_post_resend(RNetRbDriver *d)
+ {
+@@ -3360,6 +3380,7 @@ static void rb_pump_episode(RNetRbDriver *d)
+                              "timed out waiting for peer seal rows");
+         } else {
+             rb_begin_resend(d);
++            rb_seal_resend(d);
+         }
+         break;
+     case kRbVerifying: {
+@@ -3407,6 +3428,7 @@ static void rb_pump_episode(RNetRbDriver *d)
+                              "timed out waiting for peer POST");
+         } else {
+             rb_begin_resend(d);
++            rb_seal_resend(d);
+             rb_post_resend(d);
+         }
+         break;
+diff --git a/src/sched/rnet_sched.c b/src/sched/rnet_sched.c
+index d3a74fb..55a6713 100644
+--- a/src/sched/rnet_sched.c
++++ b/src/sched/rnet_sched.c
+@@ -778,8 +778,9 @@ static void np_timesync_sample_lead(int remote_lead)
+  * The ahead-of-tip seat (remote_lead < 0) invents GAP1 while the cushioned
+  * peer sits at lead≈+D with debt_ms=0. Pace the ahead seat before invent. */
+ static uint32_t g_ts_ahead_streak;
++static uint32_t g_ts_ahead_wire;
+ 
+-static void np_timesync_note_ahead_skew(int remote_lead)
++static void np_timesync_note_ahead_skew(uint32_t wire, int remote_lead)
+ {
+     uint32_t add;
+     uint32_t cap;
+@@ -795,8 +796,15 @@ static void np_timesync_note_ahead_skew(int remote_lead)
+         g_ts_ahead_streak = 0u;
+         return;
+     }
++    /* Repeated polls for an input gap all see the same wire tick. Counting
++     * those as frames floods the next tick with debt the gap already paid. */
++    if (g_ts_ahead_streak && wire == g_ts_ahead_wire)
++        return;
++    if (!g_ts_ahead_streak || wire != g_ts_ahead_wire + 1u)
++        g_ts_ahead_streak = 0u;
++    g_ts_ahead_wire = wire;
+     g_ts_ahead_streak++;
+-    /* Arm after ~8 admits (~130 ms), then add ~½ tick every 4th admit. */
++    /* Arm after ~8 frames (~130 ms), then add ~½ tick every 4th frame. */
+     if (g_ts_ahead_streak < 8u || (g_ts_ahead_streak & 3u) != 0u)
+         return;
+     add = g_ts_tick_ema_ms ? (g_ts_tick_ema_ms / 2u) : 8u;
+@@ -1671,7 +1679,7 @@ int rnet_sched_pre_admit(uint32_t sim, uint32_t wire, const RNetSessionStats *st
+ 
+     now = sched_mono_ms();
+     np_timesync_sample_lead(st->remote_lead);
+-    np_timesync_note_ahead_skew(st->remote_lead);
++    np_timesync_note_ahead_skew(wire, st->remote_lead);
+     np_admit_log_runway(now, sim, wire, st->highest_remote_wire,
+                         st->remote_lead);
+     np_phase_ctrl_maybe_log(now, sim, st->remote_lead);
+diff --git a/src/session/rnet_session.c b/src/session/rnet_session.c
+index 411099a..7bd2c14 100644
+--- a/src/session/rnet_session.c
++++ b/src/session/rnet_session.c
+@@ -37,6 +37,8 @@ struct RNetSession
+     RNetSessionPhase phase;
+     RNetInputRing local_ring;
+     RNetInputRing remote_rings[RNET_MAX_SLOTS];
++    rnet_u32 remote_next_input[RNET_MAX_SLOTS];
++    int cumulative_input_ack;
+     rnet_u8 peer_ready[RNET_MAX_SLOTS];
+     rnet_u8 local_ready;
+     rnet_u8 start_sent;
+@@ -48,6 +50,7 @@ struct RNetSession
+     rnet_u64 delay_pending_last_tx_ms;
+     rnet_u32 sim_tick;
+     rnet_u32 highest_remote_ack;
++    rnet_u32 input_ack_by_peer[RNET_MAX_SLOTS];
+     rnet_u64 last_hello_ms;
+     rnet_u64 last_ready_ms;
+     rnet_u64 last_input_ms;
+@@ -101,6 +104,7 @@ struct RNetSession
+     rnet_u32 state_crc;
+     rnet_u32 state_contiguity; /* receiver: bytes from 0 received; sender: unused */
+     rnet_u32 state_peer_ack;   /* sender: peer contiguous ACK */
++    rnet_u32 state_ack_by_peer[RNET_MAX_SLOTS];
+     rnet_u32 state_send_cursor;
+     rnet_u8 *state_buf;
+     rnet_u8 state_rx_bits[(RNET_STATE_MAX_CHUNKS + 7u) / 8u];
+@@ -132,6 +136,7 @@ struct RNetSession
+      * so pre-resync tip rows cannot clobber the post-hard_resync epoch
+      * (tick % RNET_HISTORY_LENGTH collisions). Cleared by prime_delay_inputs. */
+     int input_send_suppress;
++    int checkpoint_input_passthrough;
+     /* Bumped on hard_resync. INPUT/CONFIRM carry this; other-epoch packets are
+      * dropped so in-flight tips from a prior sim_tick=0 era cannot first-wins. */
+     rnet_u16 input_epoch;
+@@ -365,6 +370,11 @@ static int remote_tick_in_live_window(const RNetSession *s, rnet_u8 slot, rnet_u
+         return 1;
+     }
+     tip = rnet_wire_tick_from_sim(s->sim_tick, s->delay);
++    if (s->cumulative_input_ack)
++    {
++        const rnet_u32 half = RNET_HISTORY_LENGTH / 2U;
++        return tick >= (tip > half ? tip - half : 0U) && tick < tip + half;
++    }
+     slop = (rnet_u32)s->cfg.bundle_redundancy + 8u;
+     if (slop < 8u)
+     {
+@@ -395,6 +405,15 @@ static int remote_tick_in_live_window(const RNetSession *s, rnet_u8 slot, rnet_u
+     return 0;
+ }
+ 
++static rnet_u32 slowest_peer_progress(const RNetSession *s, const rnet_u32 *progress, rnet_u32 limit)
++{
++    for (rnet_u8 peer = 0; peer < s->cfg.slot_count; ++peer)
++        if (peer != s->cfg.local_slot && rnet_config_slot_occupied(&s->cfg, peer) &&
++            progress[peer] < limit)
++            limit = progress[peer];
++    return limit;
++}
++
+ static void store_remote_frame(RNetSession *s, rnet_u8 slot, const RNetWireFrame *frame)
+ {
+     RNetInputSample sample;
+@@ -424,6 +443,12 @@ static void store_remote_frame(RNetSession *s, rnet_u8 slot, const RNetWireFrame
+     }
+     sample.valid = 1;
+     rnet_ring_store(&s->remote_rings[slot], &sample);
++    if (s->cumulative_input_ack && frame->tick == s->remote_next_input[slot])
++    {
++        rnet_u32 *next = &s->remote_next_input[slot];
++        while (rnet_ring_get(&s->remote_rings[slot], *next, &existing))
++            ++*next;
++    }
+     {
+         rnet_u32 idx = frame->tick % RNET_HISTORY_LENGTH;
+         rnet_u64 now = session_now(s);
+@@ -568,7 +593,14 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
+         {
+             store_remote_frame(s, pkt->local_slot, &pkt->frames[i]);
+         }
+-        if (pkt->ack_tick > s->highest_remote_ack)
++        if (s->cumulative_input_ack && pkt->local_slot != s->cfg.local_slot &&
++            rnet_config_slot_occupied(&s->cfg, pkt->local_slot))
++        {
++            rnet_u32 *peer_ack = &s->input_ack_by_peer[pkt->local_slot];
++            if (pkt->ack_tick > *peer_ack)
++                *peer_ack = pkt->ack_tick;
++        }
++        else if (!s->cumulative_input_ack && pkt->ack_tick > s->highest_remote_ack)
+         {
+             s->highest_remote_ack = pkt->ack_tick;
+         }
+@@ -1129,6 +1161,7 @@ static void state_drive_sender(RNetSession *s)
+     rnet_u32 cwnd;
+     rnet_u32 chunks_cap;
+     rnet_u64 ack_timeout_ms;
++    int stalled;
+ 
+     if (!s->state_active || !s->state_sender || s->state_ready || s->state_buf == NULL)
+     {
+@@ -1144,8 +1177,10 @@ static void state_drive_sender(RNetSession *s)
+                                 : (rnet_u64)RNET_STATE_LAN_ACK_TO_MS;
+ 
+     now = session_now(s);
+-    /* Retransmit BEGIN until the peer has ACKed past 0 (saw BEGIN). */
+-    if (s->state_peer_ack == 0 &&
++    stalled = now - (s->state_last_ack_ms != 0 ? s->state_last_ack_ms : s->state_xfer_start_ms) >= ack_timeout_ms;
++    /* A finished receiver has freed the chunk buffer. If its final ACK was
++     * lost, only a repeated BEGIN can ask it to acknowledge that transfer. */
++    if ((s->state_peer_ack == 0 || stalled) &&
+         (s->state_last_begin_ms == 0 || now - s->state_last_begin_ms >= kBeginRetransmitMs))
+     {
+         n = rnet_proto_encode_state_begin(buf, sizeof(buf), s->cfg.protocol_magic, s->cfg.session_id, s->wire_slot,
+@@ -1170,7 +1205,7 @@ static void state_drive_sender(RNetSession *s)
+      * lost chunk 0 left peer_ack at 0 with nothing ever resent: the receiver
+      * sat in receive with 0/N and the sender logged "0 acked" until the app
+      * gave up. Reproduced with the link simulator at 35 ms +/- 15 ms. */
+-    if (now - (s->state_last_ack_ms != 0 ? s->state_last_ack_ms : s->state_xfer_start_ms) >= ack_timeout_ms)
++    if (stalled)
+     {
+         s->state_send_cursor = s->state_peer_ack;
+         s->state_last_ack_ms = now; /* avoid spinning every pump */
+@@ -1358,13 +1393,27 @@ static void state_on_ack(RNetSession *s, const RNetDecodedPacket *pkt)
+     {
+         return;
+     }
+-    if (pkt->state_xfer_id != s->state_xfer_id)
++    if (pkt->state_xfer_id != s->state_xfer_id || pkt->local_slot == s->cfg.local_slot ||
++        !rnet_config_slot_occupied(&s->cfg, pkt->local_slot))
+     {
+         return;
+     }
+-    if (pkt->state_ack_bytes > s->state_peer_ack)
++    rnet_u32 ack = pkt->state_ack_bytes;
++    if (s->cfg.local_slot == 0)
++    {
++        /* Keep sending a shared image until the last occupied seat has it. */
++        rnet_u32 *peer_ack = &s->state_ack_by_peer[pkt->local_slot];
++        if (ack > *peer_ack)
++            *peer_ack = ack;
++        ack = slowest_peer_progress(s, s->state_ack_by_peer, s->state_total);
++    }
++    else if (pkt->local_slot != 0)
++    {
++        return; /* a guest upload is only acknowledged by the host */
++    }
++    if (ack > s->state_peer_ack)
+     {
+-        s->state_peer_ack = pkt->state_ack_bytes;
++        s->state_peer_ack = ack;
+         if (s->state_peer_ack > s->state_total)
+         {
+             s->state_peer_ack = s->state_total;
+@@ -1559,16 +1608,36 @@ static void send_input_bundle(RNetSession *s)
+     {
+         return;
+     }
+-    /* Stall or explicit suppress: do not emit pre-resync tips during load. */
+-    if (s->state_stall_sim || s->input_send_suppress)
++    /* A live checkpoint uses the old timeline on purpose. It can only be
++     * confirmed if both simulations continue receiving the other's inputs. */
++    const int live_checkpoint = s->checkpoint_input_passthrough &&
++        ((s->state_active && (s->state_op == RNET_STATE_OP_SAVE ||
++                             s->state_op == RNET_STATE_OP_MEMCARD)) ||
++         (s->state_probe_active && s->state_probe_op == RNET_STATE_OP_SAVE));
++    if ((s->state_stall_sim && !live_checkpoint) || s->input_send_suppress)
+     {
+         return;
+     }
+     tip = rnet_wire_tick_from_sim(s->sim_tick, s->delay);
++    const rnet_u32 sampled = rnet_ring_highest_valid(&s->local_ring);
++    if (sampled < tip)
++        tip = sampled;
++    /* A delay decrease can put an unsampled tick at the upper bound. Send
++     * only a real sample tip so a fresh input can bypass the resend timer. */
++    const rnet_u32 oldest = sampled >= RNET_HISTORY_LENGTH - 1U
++        ? sampled - (RNET_HISTORY_LENGTH - 1U) : 0U;
++    RNetInputSample tip_sample;
++    while (!rnet_ring_get(&s->local_ring, tip, &tip_sample))
++    {
++        if (tip <= oldest)
++            return;
++        --tip;
++    }
+     /* A new future tip is latency-sensitive and sends immediately. Repeated
+      * pumps for the same tip are reliability retransmits, not new data. */
++    const rnet_u64 resend_ms = s->cumulative_input_ack ? 24ULL : 8ULL;
+     if (s->last_input_tip_valid && s->last_input_tip == tip &&
+-        now - s->last_input_ms < 8ULL)
++        now - s->last_input_ms < resend_ms)
+     {
+         return;
+     }
+@@ -1585,21 +1654,28 @@ static void send_input_bundle(RNetSession *s)
+     }
+     lo = (tip + 1U > (rnet_u32)red) ? (tip + 1U - (rnet_u32)red) : 0U;
+     /* Peer ACK of our tips: resend from ack+1 when they fell behind the
+-     * tip-redundancy window (WAN/TURN loss). Cap so one pump cannot emit
+-     * the whole 128-slot history. */
+-    if (s->highest_remote_ack < tip)
+-    {
+-        rnet_u32 ack_lo = s->highest_remote_ack + 1U;
+-        rnet_u32 max_back = (rnet_u32)RNET_HISTORY_LENGTH / 2U;
+-        if (max_back < 32U)
+-            max_back = 32U;
+-        if (max_back > 64U)
+-            max_back = 64U;
+-        if (tip + 1U > max_back && ack_lo + max_back <= tip)
++     * tip-redundancy window (WAN/TURN loss). */
++    rnet_u32 max_back = (rnet_u32)RNET_HISTORY_LENGTH / 2U;
++    if (max_back < 32U)
++        max_back = 32U;
++    if (max_back > 64U)
++        max_back = 64U;
++    rnet_u32 remote_ack = s->highest_remote_ack;
++    if (s->cumulative_input_ack)
++    {
++        /* A broadcast repair is safe to retire only after every peer has it. */
++        remote_ack = slowest_peer_progress(s, s->input_ack_by_peer, tip);
++    }
++    if (remote_ack < tip)
++    {
++        rnet_u32 ack_lo = remote_ack + 1U;
++        if (!s->cumulative_input_ack && tip + 1U > max_back && ack_lo + max_back <= tip)
+             ack_lo = tip + 1U - max_back;
+         if (ack_lo < lo)
+             lo = ack_lo;
+     }
++    if (s->cumulative_input_ack && lo < oldest)
++        lo = oldest;
+     /* Which peer's progress to acknowledge. Seated peers point at the next
+      * seat round; an observer has no "next" seat from a seat of its own, and
+      * the sentinel would pick a ring by accident of arithmetic. Seat 0 is the
+@@ -1609,12 +1685,23 @@ static void send_input_bundle(RNetSession *s)
+         &s->remote_rings[s->is_observer
+                              ? 0
+                              : ((s->cfg.local_slot + 1) % s->cfg.slot_count)]);
+-    t = lo;
+-    while (t <= tip)
++    if (s->cumulative_input_ack)
++    {
++        /* This ACK travels to every sender. Claim only the common contiguous
++         * prefix so a fast sender cannot hide a gap in a different seat. */
++        const rnet_u32 next = slowest_peer_progress(s, s->remote_next_input, 0xffffffffu);
++        ack = next && next != 0xffffffffu ? next - 1U : 0U;
++    }
++    /* Send the fresh controls before history repairs on an uneven link. */
++    const rnet_u32 live_lo = s->cumulative_input_ack && tip-lo >= RNET_MAX_BUNDLE
++        ? tip+1U-RNET_MAX_BUNDLE : lo;
++    t = live_lo;
++    rnet_u32 end = tip;
++    while (t <= end)
+     {
+         int count = 0;
+         int len;
+-        while (t <= tip && count < RNET_MAX_BUNDLE)
++        while (t <= end && count < RNET_MAX_BUNDLE)
+         {
+             RNetInputSample sample;
+             if (rnet_ring_get(&s->local_ring, t, &sample))
+@@ -1630,6 +1717,14 @@ static void send_input_bundle(RNetSession *s)
+             }
+             t++;
+         }
++        if (t > end && end == tip && live_lo != lo)
++        {
++            t = lo;
++            /* Send the oldest unacknowledged rows first. A distant peer
++             * cannot advance past a hole even if it has every newer row. */
++            const rnet_u32 repair_rows = max_back - RNET_MAX_BUNDLE;
++            end = live_lo - lo > repair_rows ? lo + repair_rows - 1U : live_lo - 1U;
++        }
+         if (count == 0)
+         {
+             continue;
+@@ -2874,12 +2969,15 @@ int rnet_session_state_begin(RNetSession *s, rnet_u8 op, rnet_u8 slot, const voi
+          * own, small counter. Keep guest uploads out of that space so a fresh
+          * upload is never mistaken for a completed host transfer and re-ACKed
+          * instead of received. */
++        if (s->cfg.slot_count > 2)
++            s->state_xfer_id = ((s->state_xfer_id << 3) & 0x3fffffffu) | s->wire_slot;
+         s->state_xfer_id |= 0x40000000u;
+     }
+     s->state_total = (rnet_u32)size;
+     s->state_crc = rnet_proto_checksum(s->state_buf, s->state_total);
+     s->state_contiguity = 0;
+     s->state_peer_ack = 0;
++    memset(s->state_ack_by_peer, 0, sizeof(s->state_ack_by_peer));
+     s->state_send_cursor = 0;
+     s->state_last_tx_ms = 0;
+     s->state_last_ack_ms = 0;
+@@ -2957,6 +3055,9 @@ void rnet_session_hard_resync(RNetSession *s)
+     for (i = 0; i < RNET_MAX_SLOTS; ++i)
+     {
+         rnet_ring_clear(&s->remote_rings[i]);
++        /* Speculative peers consume from wire D onwards. Missing neutral
++         * startup rows must not hold the cumulative ACK at zero. */
++        s->remote_next_input[i] = s->cumulative_input_ack ? s->delay : 0;
+     }
+     memset(s->published_valid, 0, sizeof(s->published_valid));
+     memset(s->peer_history_valid, 0, sizeof(s->peer_history_valid));
+@@ -2966,6 +3067,7 @@ void rnet_session_hard_resync(RNetSession *s)
+     s->desync_local_hash = 0;
+     s->desync_remote_hash = 0;
+     s->highest_remote_ack = 0;
++    memset(s->input_ack_by_peer, 0, sizeof(s->input_ack_by_peer));
+     s->last_input_tip_valid = 0;
+     /* Peers may have applied a load on different sim ticks; restart together. */
+     s->sim_tick = 0;
+@@ -2986,6 +3088,12 @@ void rnet_session_set_input_send_suppress(RNetSession *s, int suppress)
+     s->input_send_suppress = suppress ? 1 : 0;
+ }
+ 
++void rnet_session_set_checkpoint_input_passthrough(RNetSession *s, int enabled)
++{
++    if (s)
++        s->checkpoint_input_passthrough = enabled ? 1 : 0;
++}
++
+ void rnet_session_prime_delay_inputs(RNetSession *s, const rnet_u8 *bytes, rnet_u16 size)
+ {
+     rnet_u32 tip;
+@@ -3102,6 +3210,12 @@ int rnet_session_take_rb_frame_commit(RNetSession *s, rnet_u32 *through_tick,
+     return 1;
+ }
+ 
++void rnet_session_use_cumulative_input_ack(RNetSession *s)
++{
++    if (s && !s->is_observer)
++        s->cumulative_input_ack = 1;
++}
++
+ int rnet_session_prepare_local_tip(RNetSession *s, rnet_u32 sim_tick)
+ {
+     rnet_u32 sample_wire;
+@@ -3235,6 +3349,7 @@ void rnet_session_clear_remote_inputs(RNetSession *s)
+     {
+         return;
+     }
++    memset(s->remote_next_input, 0, sizeof(s->remote_next_input));
+     for (i = 0; i < RNET_MAX_SLOTS; ++i)
+     {
+         if (i == s->cfg.local_slot)
+@@ -3242,6 +3357,7 @@ void rnet_session_clear_remote_inputs(RNetSession *s)
+         rnet_ring_clear(&s->remote_rings[i]);
+     }
+     s->highest_remote_ack = 0;
++    memset(s->input_ack_by_peer, 0, sizeof(s->input_ack_by_peer));
+ }
+ 
+ int rnet_session_send_rb_sync(RNetSession *s, rnet_u32 epoch_id, rnet_u32 mismatch_tick,
+diff --git a/src/transport/rnet_transport.c b/src/transport/rnet_transport.c
+index 5811ee2..110a7b0 100644
+--- a/src/transport/rnet_transport.c
++++ b/src/transport/rnet_transport.c
+@@ -1,4 +1,5 @@
+ #include "rnet_transport.h"
++#include <stdio.h>
+ 
+ #include "protocol/rnet_protocol.h"
+ 
+diff --git a/tests/ring_admit_test.c b/tests/ring_admit_test.c
+index 56d2c4b..b9b7004 100644
+--- a/tests/ring_admit_test.c
++++ b/tests/ring_admit_test.c
+@@ -61,6 +61,12 @@ int main(void)
+         expect_true(got.bytes[0] == (rnet_u8)sim, "wire payload matches sim");
+     }
+ 
++    sample.tick = 11;
++    rnet_ring_store(&ring, &sample);
++    expect_true(rnet_ring_highest_valid(&ring) == 11, "older write replacing highest refreshes cache");
++    rnet_ring_clear(&ring);
++    expect_true(rnet_ring_highest_valid(&ring) == 0, "clearing history resets cached tip");
++
+     if (g_failures == 0)
+     {
+         printf("ring_admit_test: ok\n");
+diff --git a/tests/sched_smoke_test.c b/tests/sched_smoke_test.c
+index 34b2297..5b44880 100644
+--- a/tests/sched_smoke_test.c
++++ b/tests/sched_smoke_test.c
+@@ -49,6 +49,16 @@ int main(void)
+     stall = rnet_sched_pre_admit(10, 10, &st);
+     CHECK(!stall, "pre_admit proceed with healthy lead");
+ 
++    st.sim_tick = 11;
++    st.remote_lead = -1;
++    for (int poll = 0; poll < 16; ++poll)
++        rnet_sched_pre_admit(11, 11, &st);
++    st.sim_tick = 12;
++    st.highest_remote_wire = 16;
++    st.remote_lead = 4;
++    CHECK(!rnet_sched_pre_admit(12, 12, &st),
++          "repeated polls of a single missing input do not build pacing debt");
++
+     /* Past P → pcap freeze stall. */
+     st.highest_remote_wire = 10;
+     stall = rnet_sched_on_remote_miss(1, 20, 30, &st, pred, &reason);
+diff --git a/tests/state_replay_test.c b/tests/state_replay_test.c
+index e59920f..f590c73 100644
+--- a/tests/state_replay_test.c
++++ b/tests/state_replay_test.c
+@@ -14,8 +14,11 @@
+ #endif
+ 
+ #define CHECK(x) do { if (!(x)) { fprintf(stderr,"%s:%d: %s\n",__FILE__,__LINE__,#x); exit(1); } } while (0)
+-static RNetTransport relay[2];
+-static RNetSession *peer[2];
++static RNetTransport relay[4];
++static RNetSession *peer[4];
++static int seats=2;
++static int hold_slow_peer;
++static rnet_u32 held_wire;
+ static rnet_u64 clock_ms=1000;
+ static rnet_u8 captured[2][RNET_MAX_PACKET];
+ static int captured_size[2];
+@@ -28,16 +31,28 @@ static void publish(rnet_u32 tick,const RNetInputSample *row,int count,void *ctx
+ static void forward_packets(void)
+ {
+     int seat;
+-    for (seat=0;seat<2;seat++) {
++    for (seat=0;seat<seats;seat++) {
+         rnet_u8 buf[RNET_MAX_PACKET];
+         int n;
+         while ((n=rnet_transport_recv(&relay[seat],buf,sizeof(buf)))>0) {
+             RNetDecodedPacket packet;
+             CHECK(rnet_proto_decode(buf,(size_t)n,0x524e4554u,&packet)==0);
+-            if (packet.type==RNET_PKT_STATE_BEGIN && !captured_size[seat]) {
++            if (seats==2 && packet.type==RNET_PKT_STATE_BEGIN && !captured_size[seat]) {
+                 memcpy(captured[seat],buf,(size_t)n); captured_size[seat]=n;
+             }
+-            CHECK(rnet_transport_send(&relay[1-seat],buf,(size_t)n)>=0);
++            for (int receiver=0;receiver<seats;receiver++) {
++                if (receiver==seat) continue;
++                if (hold_slow_peer && seat==0 && receiver==seats-1) {
++                    if (packet.type==RNET_PKT_STATE_CHUNK) continue;
++                    if (packet.type==RNET_PKT_INPUT) {
++                        int has_held_row=0;
++                        for (int frame=0;frame<packet.frame_count;frame++)
++                            if (packet.frames[frame].tick==held_wire) has_held_row=1;
++                        if (has_held_row) continue;
++                    }
++                }
++                CHECK(rnet_transport_send(&relay[receiver],buf,(size_t)n)>=0);
++            }
+         }
+         CHECK(n==0);
+     }
+@@ -46,7 +61,7 @@ static void pump(void)
+ {
+     clock_ms++;
+     forward_packets();
+-    rnet_session_pump(peer[0]); rnet_session_pump(peer[1]);
++    for (int seat=0;seat<seats;seat++) rnet_session_pump(peer[seat]);
+     forward_packets();
+ }
+ static void replay_begin(int seat)
+@@ -79,25 +94,98 @@ static void exchange(int sender,int inject_old)
+     CHECK(ready[0] && ready[1]);
+     rnet_session_state_finish(peer[0],0); rnet_session_state_finish(peer[1],0);
+ }
+-int main(void)
++static void start_peers(int count)
+ {
+     RNetConfig cfg; RNetHostVTable host={0};
+-    char bind[2][64],proxy[2][64];
+-    unsigned base=32000u+((unsigned)test_pid()%6000u)*4u;
++    unsigned base=32000u+((unsigned)test_pid()%4000u)*8u;
+     int i;
++    seats=count;
+     rnet_config_init_defaults(&cfg); cfg.session_id=0x52504c59u^(unsigned)test_pid();
++    cfg.slot_count=(rnet_u8)count;
++    held_wire=cfg.input_delay+5;
+     host.now_ms=now_ms; host.sample_local=sample; host.publish=publish;
+-    for (i=0;i<2;i++) {
++    for (i=0;i<seats;i++) {
++        char bind[64],proxy[64];
+         cfg.local_slot=(rnet_u8)i;
+         peer[i]=rnet_session_create(&cfg,&host); CHECK(peer[i]);
+-        snprintf(bind[i],sizeof(bind[i]),"127.0.0.1:%u",base+i);
+-        snprintf(proxy[i],sizeof(proxy[i]),"127.0.0.1:%u",base+2+i);
++        if (seats>2) rnet_session_use_cumulative_input_ack(peer[i]);
++        snprintf(bind,sizeof(bind),"127.0.0.1:%u",base+i);
++        snprintf(proxy,sizeof(proxy),"127.0.0.1:%u",base+seats+i);
+         rnet_transport_init(&relay[i]);
+-        CHECK(rnet_transport_start_lan(&relay[i],proxy[i],bind[i])==0);
+-        CHECK(rnet_session_start_lan(peer[i],bind[i],proxy[i])==0);
++        CHECK(rnet_transport_start_lan(&relay[i],proxy,bind)==0);
++        CHECK(rnet_session_start_lan(peer[i],bind,proxy)==0);
++    }
++    for (i=0;i<2000;i++) {
++        int running=1;
++        for (int seat=0;seat<seats;seat++) running &= rnet_session_is_running(peer[seat]);
++        if (running) return;
++        pump();
++    }
++    CHECK(0);
++}
++static void stop_peers(void)
++{
++    for (int seat=0;seat<seats;seat++) {
++        rnet_transport_shutdown(&relay[seat]);
++        rnet_session_destroy(peer[seat]);
+     }
+-    for (i=0;i<2000 && (!rnet_session_is_running(peer[0]) || !rnet_session_is_running(peer[1]));i++) pump();
+-    CHECK(rnet_session_is_running(peer[0]) && rnet_session_is_running(peer[1]));
++}
++static void uneven_broadcast(void)
++{
++    const rnet_u8 image[]={31,35,17};
++    RNetInputSample row;
++    start_peers(3);
++    hold_slow_peer=1;
++    CHECK(rnet_session_state_begin(peer[0],RNET_STATE_OP_BOOT,0,image,sizeof(image))==0);
++    for (int i=0;i<100;i++) pump();
++    CHECK(rnet_session_state_take_ready(peer[1],NULL,NULL,NULL,NULL));
++    CHECK(!rnet_session_state_take_ready(peer[0],NULL,NULL,NULL,NULL));
++    hold_slow_peer=0;
++    for (int i=0;i<100;i++) pump();
++    CHECK(rnet_session_state_take_ready(peer[2],NULL,NULL,NULL,NULL));
++    CHECK(rnet_session_state_take_ready(peer[0],NULL,NULL,NULL,NULL));
++    for (int seat=0;seat<seats;seat++) rnet_session_state_finish(peer[seat],0);
++
++    hold_slow_peer=1;
++    for (rnet_u32 tick=0;tick<36;tick++) {
++        for (int seat=0;seat<seats;seat++) {
++            CHECK(rnet_session_prepare_local_tip(peer[seat],tick));
++            rnet_session_set_sim_tick(peer[seat],tick+1);
++        }
++        for (int i=0;i<16;i++) pump();
++    }
++    CHECK(!rnet_session_peek_remote_input(peer[2],0,held_wire,&row));
++    CHECK(rnet_session_peek_remote_input(peer[2],0,held_wire+25,&row));
++    hold_slow_peer=0;
++    for (int i=0;i<100;i++) pump();
++    CHECK(rnet_session_peek_remote_input(peer[2],0,held_wire,&row));
++    stop_peers();
++}
++static void repair_old_input(void)
++{
++    RNetInputSample row;
++    start_peers(4);
++    hold_slow_peer=1;
++    for (rnet_u32 tick=0;tick<84;tick++) {
++        for (int seat=0;seat<seats;seat++) {
++            // The guest is forty rows past the missing input. Its last
++            // sampled input lets the other players predict forty more.
++            if (seat==3 && tick>=45) continue;
++            CHECK(rnet_session_prepare_local_tip(peer[seat],tick));
++            rnet_session_set_sim_tick(peer[seat],tick+1);
++        }
++        for (int i=0;i<16;i++) pump();
++    }
++    CHECK(!rnet_session_peek_remote_input(peer[3],0,held_wire,&row));
++    CHECK(rnet_session_peek_remote_input(peer[3],0,held_wire+70,&row));
++    hold_slow_peer=0;
++    for (int i=0;i<100;i++) pump();
++    CHECK(rnet_session_peek_remote_input(peer[3],0,held_wire,&row));
++    stop_peers();
++}
++int main(void)
++{
++    start_peers(2);
+     exchange(0,0); // host proposal
+     exchange(1,0); // guest receipt must not erase the received-proposal history
+     replay_begin(0);
+@@ -105,12 +193,14 @@ int main(void)
+     replay_begin(1);
+     exchange(0,1); // stale first proposal must not displace the second proposal
+     exchange(1,1);
+-    for (i=0;i<2;i++) {
++    for (int i=0;i<2;i++) {
+         rnet_session_hard_resync(peer[i]);
+         replay_begin(1-i); // history also survives an input epoch reset
+     }
+     exchange(0,1); exchange(1,1);
+-    for (i=0;i<2;i++) { rnet_transport_shutdown(&relay[i]); rnet_session_destroy(peer[i]); }
+-    puts("state_replay_test: bidirectional completed/stale BEGINs cannot reopen or replace transfers");
++    stop_peers();
++    uneven_broadcast();
++    repair_old_input();
++    puts("state_replay_test: replay-safe transfers and uneven broadcast repairs passed");
+     return 0;
+ }

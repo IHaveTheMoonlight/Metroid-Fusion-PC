@@ -1,0 +1,33 @@
+build/
+.generated/
+generated/cart/
+generated/bios/
+.deps/
+refs/
+logs/
+saves/
+*.gba
+bios/*.bin
+core
+core.*
+*.sav
+*.state*
+network/
+dist/
+
+# Local framework checkouts (pinned in docs/FRAMEWORK_PINS.md)
+gbarecomp/
+recomp-ui/
+refs/
+# Player/test state
+bios.cfg
+rom.cfg
+disc.cfg
+keybinds.ini
+config.ini
+online.json
+__pycache__/
+*.pyc
+
+# Local custom Samus skin
+/samus.mfs

@@ -1,0 +1,877 @@
+#include "mf_widescreen.h"
+#include "mf_coop.h"
+#include "mf_hooks.h"
+
+#include "gba_bus.h"
+#include "gba_ppu.h"
+#include "runtime.h"
+#include "runtime_bus_bridge.h"
+#include "../gbarecomp/src/gba/sha1.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <optional>
+#include <string>
+
+namespace {
+
+using gba::GbaBus;
+
+constexpr std::uint32_t kIwramBase = 0x03000000u;
+constexpr std::uint32_t kEwramBase = 0x02000000u;
+constexpr std::size_t kIwramSize = 32u * 1024u;
+constexpr std::size_t kEwramSize = 256u * 1024u;
+constexpr std::size_t kVramSize = 96u * 1024u;
+
+// Stock USA RAM layout. Every use is bounds-checked, and the provider also
+// proves the mapping against native VRAM samples before authorizing a frame.
+constexpr std::uint32_t kBackgroundsData = 0x03000084u;
+constexpr std::uint32_t kCurrentRoomEntry = 0x030000A4u;
+constexpr std::uint32_t kTilemapPointers = 0x03004DDCu;
+constexpr std::uint32_t kBg0Position = 0x03001224u;
+constexpr std::uint32_t kPauseScreenFlag = 0x03000B84u;
+constexpr std::uint32_t kIsLoadingFile = 0x03000B8Bu;
+constexpr std::uint32_t kCurrentCutscene = 0x03000BDCu;
+constexpr std::uint32_t kMainGameMode = 0x03000BDEu;
+constexpr std::uint32_t kSubGameMode = 0x03000BE0u;
+constexpr std::uint32_t kCurrentArea = 0x0300002Cu;
+constexpr std::uint32_t kColorFadingStage = 0x03004E59u;
+constexpr std::array<std::uint32_t, 3> kExpectedMapAddresses{
+    0x02029000u, 0x0202C000u, 0x0202F000u,
+};
+
+constexpr std::uint16_t kBgRle = 0x10u;
+constexpr std::uint16_t kBgLz77 = 0x40u;
+constexpr std::uint16_t kBlankEntry = 0x40u;
+constexpr std::uint32_t kRoomTableLiteral = 0x080648ACu;
+constexpr std::size_t kRoomEntryStride = 0x3Cu;
+constexpr std::array<std::uint8_t, 7> kAreaRoomCounts{
+    87, 54, 61, 39, 48, 52, 41,
+};
+constexpr std::uint32_t kBg3DecompAddress = 0x02032000u;
+constexpr std::uint32_t kHudDrawOamOffset = 0x0719F8u;
+constexpr std::size_t kHudDrawOamSize = 0x254u;
+constexpr std::array<std::uint8_t, 20> kHudUsaSha1{
+    0x50,0xdc,0x26,0xed,0xfd,0xd6,0x20,0x56,0x9e,0xec,
+    0x1a,0xff,0xe5,0xfb,0x59,0x5a,0xb6,0xb8,0xf5,0x0a,
+};
+constexpr std::array<std::uint8_t, 20> kHudMarsSha1{
+    0xb0,0xe4,0x70,0xe1,0xb6,0x40,0x32,0xf7,0x4f,0x93,
+    0xce,0x5c,0x3b,0xc3,0xe3,0x22,0x5d,0xbc,0x84,0xe0,
+};
+constexpr std::size_t kCommonTilemapBytes = 0xE80u;
+constexpr std::array<std::uint8_t, 20> kCommonTilemapSha1{
+    0x24, 0x45, 0x9d, 0xe4, 0xe6, 0xf2, 0xd3, 0x6a, 0x34, 0x88,
+    0x11, 0x20, 0xbd, 0x34, 0x5a, 0x7e, 0x82, 0x45, 0x2b, 0xcc,
+};
+constexpr std::array<std::uint8_t, 32> kCommonTilemapSignature{
+    0x40, 0x00, 0x40, 0x00, 0x40, 0x00, 0x40, 0x00,
+    0x80, 0x00, 0x81, 0x00, 0xa0, 0x00, 0xa1, 0x00,
+    0x82, 0x00, 0x83, 0x00, 0xa2, 0x00, 0xa3, 0x00,
+    0x84, 0x00, 0x85, 0x00, 0xa4, 0x00, 0xa5, 0x00,
+};
+
+struct RenderRange {
+    std::uint32_t offset;
+    std::size_t size;
+    std::array<std::uint8_t, 20> sha1;
+};
+
+// MARS changes room/tile data but must leave the renderer, streaming, scroll
+// and VBlank register path intact. These hashes are from the pinned USA ROM.
+constexpr RenderRange kRenderRanges[] = {
+    {0x0646E8u, 311u, {0xb9,0xff,0xd2,0xfb,0x6f,0x85,0x28,0x25,0xb5,0x3b,0xbd,0x09,0xc8,0xa8,0xad,0xbc,0xd0,0x64,0xd7,0x80}},
+    {0x065654u, 591u, {0x83,0xd5,0x5b,0xd3,0x56,0xc8,0x4e,0x7c,0xbe,0xec,0xa2,0x64,0x91,0x38,0xf8,0xd0,0x0b,0x10,0x95,0x81}},
+    {0x065D50u, 295u, {0xd9,0xd4,0xe6,0x95,0x95,0x58,0xaf,0x63,0x1b,0x3b,0xf2,0xe3,0x7a,0x86,0x6d,0x81,0xe0,0x1a,0x0b,0x18}},
+    {0x0672A8u, 2811u, {0x8c,0x22,0x53,0xaa,0x09,0x4a,0xe5,0x78,0xd2,0x6f,0xe5,0x81,0x57,0x75,0x7a,0xc6,0xa6,0x73,0x59,0x8d}},
+    {0x067DA4u, 795u, {0x44,0x73,0xeb,0x78,0x25,0x4c,0xa9,0x54,0xf9,0x26,0xa1,0x94,0x5d,0x38,0x4a,0x76,0x64,0x41,0x53,0xbf}},
+    {0x0626F4u, 1427u, {0xe3,0x9b,0x8c,0xe1,0xb4,0x94,0xba,0xa6,0xa6,0x73,0x89,0xb6,0x9d,0x31,0x55,0xe4,0x6c,0x0f,0x9a,0x4f}},
+    {0x00E2E8u, 299u, {0xf1,0xdc,0x2f,0x62,0xc6,0xfb,0x72,0x6a,0x2b,0x55,0xcc,0x66,0x66,0x45,0x66,0x16,0x4a,0xb0,0x2d,0x52}},
+    {0x069B68u, 243u, {0x0b,0x71,0x23,0x7b,0xb5,0x4d,0x81,0xdf,0xd3,0xa1,0x1b,0x69,0x9f,0x80,0xed,0x37,0xa3,0x36,0xb7,0xfc}},
+    {0x069C5Cu, 63u, {0xc3,0x4b,0x5b,0x14,0x99,0xcd,0x29,0x31,0x4a,0xba,0xdd,0x2d,0xb9,0x83,0x34,0x35,0x7c,0x1a,0x66,0xa4}},
+    {0x069D50u, 383u, {0x1a,0x1a,0x5e,0xb3,0xf3,0x0e,0x3f,0x1e,0xfe,0x72,0x28,0x75,0x5e,0xa9,0x3f,0x52,0xef,0x69,0x14,0x0e}},
+    {0x069ED0u, 235u, {0xd5,0x96,0x7f,0x8c,0xeb,0xa0,0xa2,0x27,0x60,0x78,0xe3,0x52,0xc9,0x14,0x66,0x64,0xbf,0x02,0x51,0x80}},
+    {0x06A058u, 131u, {0x5b,0x98,0xa7,0x6f,0x61,0xe7,0x70,0xe5,0x1d,0x04,0x68,0xbb,0x3d,0x8b,0xc4,0x13,0x25,0xf5,0x27,0xf4}},
+};
+
+const std::uint8_t* g_rom = nullptr;
+std::size_t g_rom_size = 0;
+std::size_t g_common_tilemap_offset = 0;
+bool g_common_tilemap_found = false;
+bool g_hud_layout_verified = false;
+
+extern "C" unsigned long long g_runtime_state_epoch;
+
+std::uint16_t read16(const std::uint8_t* p) {
+    return static_cast<std::uint16_t>(p[0] | (std::uint16_t(p[1]) << 8));
+}
+std::uint32_t read32(const std::uint8_t* p) {
+    return read16(p) | (std::uint32_t(read16(p + 2)) << 16);
+}
+
+const std::uint8_t* ewram_at(const GbaBus& bus, std::uint32_t address,
+                             std::size_t bytes) {
+    if (address < kEwramBase) return nullptr;
+    const std::size_t offset = address - kEwramBase;
+    if (offset > kEwramSize || bytes > kEwramSize - offset) return nullptr;
+    return bus.ewram_ptr() + offset;
+}
+
+bool memory_view(const GbaBus& bus, std::uint32_t address,
+                 const std::uint8_t*& data, std::size_t& bytes) {
+    if (address >= kEwramBase && address < kEwramBase + kEwramSize) {
+        const std::size_t offset = address - kEwramBase;
+        data = bus.ewram_ptr() + offset;
+        bytes = kEwramSize - offset;
+        return true;
+    }
+    if (address >= 0x08000000u && address < 0x08000000u + bus.rom_size()) {
+        const std::size_t offset = address - 0x08000000u;
+        data = bus.rom_ptr() + offset;
+        bytes = bus.rom_size() - offset;
+        return true;
+    }
+    return false;
+}
+
+const std::uint8_t* rom_at(std::uint32_t address, std::size_t bytes) {
+    if (address < 0x08000000u || !g_rom) return nullptr;
+    const std::size_t offset = address - 0x08000000u;
+    if (offset > g_rom_size || bytes > g_rom_size - offset) return nullptr;
+    return g_rom + offset;
+}
+
+const std::uint8_t* current_room_entry(std::uint8_t area, std::uint8_t room) {
+    if (area >= kAreaRoomCounts.size() || room >= kAreaRoomCounts[area])
+        return nullptr;
+    const auto* literal = rom_at(kRoomTableLiteral, 4);
+    if (!literal) return nullptr;
+    const std::uint32_t table = read32(literal);
+    const auto* area_pointer = rom_at(table + std::uint32_t(area) * 4u, 4);
+    if (!area_pointer) return nullptr;
+    const std::uint32_t entries = read32(area_pointer);
+    const std::uint64_t offset = std::uint64_t(entries) - 0x08000000u +
+        std::uint64_t(room) * kRoomEntryStride;
+    if (entries < 0x08000000u || offset > g_rom_size ||
+        kRoomEntryStride > g_rom_size - offset)
+        return nullptr;
+    return g_rom + offset;
+}
+
+bool decode_lz77_map(const std::uint8_t* source, std::size_t source_size,
+                     std::size_t expected_size,
+                     std::array<std::uint8_t, 0x1000>& output) {
+    if (!source || source_size < 4 || expected_size > output.size())
+        return false;
+    const std::uint32_t header = read32(source);
+    if (((header >> 4) & 0xFu) != 1u || (header >> 8) != expected_size)
+        return false;
+    std::size_t src = 4, out = 0;
+    while (out < expected_size) {
+        if (src >= source_size) return false;
+        // Fusion's stock map assets use 0 for literals and 1 for references,
+        // MSB first. The real fog/empty-map SHA-1 fixtures pin this convention.
+        const std::uint8_t flags = source[src++];
+        for (unsigned bit = 0; bit < 8 && out < expected_size; ++bit) {
+            if (flags & (0x80u >> bit)) {
+                if (source_size - src < 2) return false;
+                const std::uint8_t a = source[src++];
+                const std::uint8_t b = source[src++];
+                const unsigned length = (a >> 4) + 3u;
+                const unsigned distance = ((unsigned(a & 0xFu) << 8) | b) + 1u;
+                if (distance > out || length > expected_size - out) return false;
+                for (unsigned i = 0; i < length; ++i)
+                    output[out] = output[out - distance], ++out;
+            } else {
+                if (src >= source_size) return false;
+                output[out++] = source[src++];
+            }
+        }
+    }
+    return out == expected_size;
+}
+
+int wrap_delta(int value, int modulus) {
+    value %= modulus;
+    if (value < 0) value += modulus;
+    if (value > modulus / 2) value -= modulus;
+    return value;
+}
+
+int floor_div(int value, int divisor) {
+    return value >= 0 ? value / divisor : -((-value + divisor - 1) / divisor);
+}
+
+enum class BgKind {
+    kDisabled,
+    kBlank,
+    kRoomMap,
+    kHardwareWrapped,
+    kUnavailable,
+};
+
+struct BgState {
+    bool enabled = false;
+    bool authenticated = false;
+    BgKind kind = BgKind::kDisabled;
+    const std::uint8_t* map = nullptr;
+    const std::uint8_t* tilemap = nullptr;
+    std::size_t tilemap_bytes = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    int base_x = 0;
+    int base_y = 0;
+    std::uint16_t hofs = 0;
+    std::uint16_t vofs = 0;
+};
+
+bool build_wrapped_background(const GbaBus& bus, int bg_index, BgState& out) {
+    const auto* iwram = bus.iwram_ptr();
+    const std::uint8_t area = iwram[kCurrentArea - kIwramBase];
+    const std::uint8_t room = iwram[kCurrentArea - kIwramBase + 1u];
+    const auto* entry = current_room_entry(area, room);
+    if (!entry) return false;
+    const std::uint32_t pointer_offset = bg_index == 3 ? 24u : 8u + bg_index * 4u;
+    const std::uint32_t descriptor_address = read32(entry + pointer_offset);
+    const auto* descriptor = rom_at(descriptor_address, 4);
+    if (!descriptor) return false;
+    const std::uint32_t size_code = read32(descriptor);
+    if (size_code > 2u) return false;
+    const std::size_t map_bytes = size_code == 0 ? 0x800u : 0x1000u;
+    const std::uint32_t payload_address = descriptor_address + 4u;
+    const auto* payload = rom_at(payload_address, 4);
+    if (!payload) return false;
+    const std::size_t payload_size = g_rom_size - (payload_address - 0x08000000u);
+    std::array<std::uint8_t, 0x1000> decoded{};
+    if (!decode_lz77_map(payload, payload_size, map_bytes, decoded)) return false;
+
+    const auto* io = bus.io().raw();
+    const std::uint16_t bgcnt = read16(io + 0x08u + bg_index * 2u);
+    const std::uint32_t live_size = (bgcnt >> 14) & 3u;
+    // BG3's ring must match its room asset exactly. Stock water/fog BG0 can
+    // deliberately show a 256x256 window of a 512x512 asset; accept only that
+    // strictly-smaller ring, never a different same-size layout.
+    constexpr std::array<std::size_t, 4> kRingBytes{
+        0x800u, 0x1000u, 0x1000u, 0x2000u,
+    };
+    const std::size_t ring_bytes = kRingBytes[live_size];
+    if (bg_index == 3 && live_size != size_code) return false;
+    if (ring_bytes > map_bytes) return false;
+    if (bg_index == 0 && live_size != size_code && ring_bytes >= map_bytes)
+        return false;
+    const std::size_t shown_bytes = bg_index == 0 ? ring_bytes : map_bytes;
+    const std::uint32_t screen_base = ((bgcnt >> 8) & 0x1fu) * 0x800u;
+    if (bg_index == 0) {
+        if (screen_base != 0) return false;
+    } else if (bg_index == 3) {
+        // Priority is not part of the identity: stock rooms give BG3 the
+        // normal back-most priority 3 (BG3CNT 0x060B / 0x460B).
+        if (screen_base != 0x3000u || ((bgcnt >> 2) & 0xFu) != 2u)
+            return false;
+        const auto* ewram = ewram_at(bus, kBg3DecompAddress, map_bytes);
+        if (!ewram || std::memcmp(ewram, decoded.data(), map_bytes) != 0)
+            return false;
+    } else {
+        return false;
+    }
+    if (screen_base > kVramSize || shown_bytes > kVramSize - screen_base ||
+        std::memcmp(bus.vram_ptr() + screen_base, decoded.data(), shown_bytes) != 0)
+        return false;
+    out.kind = BgKind::kHardwareWrapped;
+    out.authenticated = true;
+    return true;
+}
+
+struct HudEntry {
+    std::uint16_t attr0 = 0;
+    std::uint16_t attr1 = 0;
+    std::uint16_t attr2 = 0;
+    int x = 0;
+};
+
+struct Scene {
+    GbaBus* bus = nullptr;
+    std::uint64_t epoch = std::numeric_limits<std::uint64_t>::max();
+    std::array<BgState, 4> backgrounds{};
+    std::array<HudEntry, 6> hud{};
+    unsigned hud_count = 0;
+    int minimap_x = 214;
+    bool valid = false;
+    bool global_epoch = true;
+};
+
+Scene g_scene;
+std::array<GbaBus*, 4> g_registered_buses{};
+// HUD docking is kept stable while a room is loading. Gameplay recomputes the
+// side availability; transitions reuse that result until the new room settles.
+GbaBus* g_hud_side_bus = nullptr;
+std::uint64_t g_hud_side_epoch = std::numeric_limits<std::uint64_t>::max();
+bool g_hud_side_left = true;
+bool g_hud_side_right = true;
+int g_last_trace_status = -1;
+std::string g_last_trace_reason;
+std::uint64_t g_last_mode_key = ~std::uint64_t{0};
+
+std::optional<std::uint16_t> expected_entry(const BgState& bg,
+                                            int hardware_x, int screen_y,
+                                            std::uint16_t hofs, std::uint16_t vofs,
+                                            unsigned* columns = nullptr) {
+    if (!bg.enabled || !bg.authenticated) return std::nullopt;
+    if (bg.kind == BgKind::kBlank) return kBlankEntry;
+    if (bg.kind != BgKind::kRoomMap) return std::nullopt;
+    if (!bg.map || !bg.tilemap || !bg.width || !bg.height) return std::nullopt;
+
+    const int x_delta = wrap_delta(int(hofs) - (bg.base_x & 511), 512);
+    const int y_delta = wrap_delta(int(vofs) - (bg.base_y & 255), 256);
+    const int world_x = bg.base_x + x_delta + hardware_x;
+    const int world_y = bg.base_y + y_delta + screen_y;
+    const int block_y = floor_div(world_y, 16);
+    if (block_y < 0 || block_y >= int(bg.height)) return std::nullopt;
+    // At a known room's left/right boundary, continue the edge metatile into
+    // the margin instead of exposing the backdrop through an unavailable
+    // layer. Vertical bounds remain fail-closed.
+    const int last_x = int(bg.width) * 16 - 1;
+    const int bounded_x = std::clamp(world_x, 0, last_x);
+    if (columns && world_x < last_x)
+        *columns = 8u - (static_cast<unsigned>(bounded_x) & 7u);
+    const int block_x = bounded_x / 16;
+
+    const std::size_t map_index = std::size_t(block_y) * bg.width +
+                                  std::size_t(block_x);
+    const std::uint16_t metatile = read16(bg.map + map_index * 2u);
+    const bool common = (metatile & 0x8000u) != 0;
+    const std::uint32_t tilemap_index = common ? (metatile & 0x7fffu)
+                                               : metatile;
+    const std::size_t entry_offset = std::size_t(tilemap_index) * 8u;
+    const std::uint8_t* table = nullptr;
+    if (common) {
+        if (!g_common_tilemap_found || entry_offset + 8u > kCommonTilemapBytes)
+            return std::nullopt;
+        table = g_rom + g_common_tilemap_offset;
+    } else {
+        if (entry_offset + 8u > bg.tilemap_bytes) return std::nullopt;
+        table = bg.tilemap;
+    }
+
+    const int sub_x = (bounded_x - block_x * 16) / 8;
+    const int sub_y = (world_y - block_y * 16) / 8;
+    const std::size_t quadrant = std::size_t(sub_y * 2 + sub_x) * 2u;
+    return read16(table + entry_offset + quadrant);
+}
+
+std::optional<std::uint16_t> expected_entry(const BgState& bg,
+                                            int hardware_x, int screen_y) {
+    return expected_entry(bg, hardware_x, screen_y, bg.hofs, bg.vofs);
+}
+
+std::optional<std::uint16_t> native_vram_entry(const GbaBus& bus, int bg_index,
+                                               int hardware_x, int screen_y) {
+    const auto* io = bus.io().raw();
+    const auto* vram = bus.vram_ptr();
+    const std::uint16_t bgcnt = read16(io + 0x08u + bg_index * 2u);
+    const std::uint32_t screen_base = ((bgcnt >> 8) & 0x1fu) * 0x800u;
+    const std::uint32_t width = (bgcnt & 0x4000u) ? 512u : 256u;
+    const std::uint32_t height = (bgcnt & 0x8000u) ? 512u : 256u;
+    const std::uint16_t hofs = read16(io + 0x10u + bg_index * 4u);
+    const std::uint16_t vofs = read16(io + 0x12u + bg_index * 4u);
+    const std::uint32_t tex_x = static_cast<std::uint32_t>(hardware_x + hofs) &
+                                (width - 1u);
+    const std::uint32_t tex_y = static_cast<std::uint32_t>(screen_y + vofs) &
+                                (height - 1u);
+    const std::uint32_t tile_x = tex_x >> 3;
+    const std::uint32_t tile_y = tex_y >> 3;
+    const std::uint32_t block_cols = width / 256u;
+    const std::uint32_t block = (tile_x >> 5) + (tile_y >> 5) * block_cols;
+    const std::size_t offset = screen_base + block * 0x800u +
+        ((tile_y & 31u) * 32u + (tile_x & 31u)) * 2u;
+    if (offset + 2u > kVramSize) return std::nullopt;
+    return read16(vram + offset);
+}
+
+bool build_background(const GbaBus& bus, int bg_index, std::uint16_t dispcnt,
+                      BgState& out) {
+    out = {};
+    if ((dispcnt & (0x100u << bg_index)) == 0) return true;
+    out.enabled = true;
+    const auto* iwram = bus.iwram_ptr();
+    const std::uint8_t properties = iwram[kCurrentRoomEntry - kIwramBase + 1u + bg_index];
+    // BG3 is always an LZ77 tiled map, including its nominal empty asset.
+    if (bg_index == 3) return build_wrapped_background(bus, bg_index, out);
+    if (properties == 0) {
+        out.kind = BgKind::kBlank;
+        out.authenticated = true;
+        return true;
+    }
+    if (bg_index == 0 && !(properties & kBgRle) && (properties & kBgLz77))
+        return build_wrapped_background(bus, bg_index, out);
+    // BG1/BG2 raw maps are not part of the verified stock loader contract.
+    if ((properties & kBgRle) == 0) return false;
+
+    const auto* descriptor = iwram + (kBackgroundsData - kIwramBase) +
+                             std::size_t(bg_index) * 8u;
+    const std::uint32_t map_address = read32(descriptor);
+    out.width = read16(descriptor + 4);
+    out.height = read16(descriptor + 6);
+    if (!out.width || !out.height || out.width > 128 || out.height > 128 ||
+        std::size_t(out.width) * out.height > 0x1800u ||
+        map_address != kExpectedMapAddresses[bg_index])
+        return false;
+    const std::size_t map_bytes = std::size_t(out.width) * out.height * 2u;
+    out.map = ewram_at(bus, map_address, map_bytes);
+    if (!out.map) return false;
+
+    const std::uint32_t tilemap_address = read32(iwram + (kTilemapPointers - kIwramBase));
+    if ((tilemap_address & 1u) || tilemap_address < 2u) return false;
+    const std::uint8_t* tilemap_header = nullptr;
+    std::size_t tilemap_region_bytes = 0;
+    if (!memory_view(bus, tilemap_address - 2u, tilemap_header, tilemap_region_bytes) ||
+        tilemap_region_bytes < 2u)
+        return false;
+    // RoomLoadTileset stores pTilemap one u16 past the "02 00" header.
+    if (read16(tilemap_header) != 2u) return false;
+    out.tilemap = tilemap_header + 2u;
+    out.tilemap_bytes = tilemap_region_bytes - 2u;
+
+    const auto* position = iwram + (kBg0Position - kIwramBase) +
+                           std::size_t(bg_index) * 4u;
+    out.base_x = read16(position) / 4;
+    out.base_y = read16(position + 2) / 4;
+    const auto* io = bus.io().raw();
+    out.hofs = read16(io + 0x10u + bg_index * 4u);
+    out.vofs = read16(io + 0x12u + bg_index * 4u);
+    out.kind = BgKind::kRoomMap;
+    out.authenticated = true;
+    return true;
+}
+
+bool layer_matches_native(const GbaBus& bus, int bg, const BgState& background) {
+    if (!background.enabled || background.kind == BgKind::kHardwareWrapped ||
+        background.kind == BgKind::kUnavailable) return true;
+    int valid = 0;
+    int matching = 0;
+    for (int y = 0; y < 160; y += 32) {
+        for (int x = 0; x < 240; x += 32) {
+            const auto expected = expected_entry(background, x, y);
+            if (!expected) continue;
+            const auto actual = native_vram_entry(bus, bg, x, y);
+            if (!actual) return false;
+            ++valid;
+            if (*expected == *actual) ++matching;
+        }
+    }
+    return valid >= 3 && matching == valid;
+}
+
+bool verify_native_samples(const GbaBus& bus, const std::array<BgState, 4>& backgrounds) {
+    for (int bg = 0; bg < 4; ++bg)
+        if (!layer_matches_native(bus, bg, backgrounds[bg])) return false;
+    return true;
+}
+
+enum class ScenePhase { kNoRoom, kPlay, kTransition };
+
+// Derived only from this frame's guest state. A save-state load or rollback
+// therefore rebuilds correct margins on its first complete frame.
+ScenePhase scene_phase(const std::uint8_t* iwram) {
+    const auto at = [&](std::uint32_t address) {
+        return iwram + (address - kIwramBase);
+    };
+    const std::uint16_t mode = read16(at(kMainGameMode));
+    const std::uint16_t sub = read16(at(kSubGameMode));
+    if (mode != 1 || *at(kCurrentArea) >= 7 || *at(kIsLoadingFile) != 0 ||
+        read32(at(kBackgroundsData) + 0x18u) != 0x02026000u)
+        return ScenePhase::kNoRoom;
+    const bool overlay = *at(kPauseScreenFlag) != 0 ||
+                         read16(at(kCurrentCutscene)) != 0;
+    if (sub == 2 && *at(kColorFadingStage) == 0)
+        return overlay ? ScenePhase::kNoRoom : ScenePhase::kPlay;
+    // 0 load, 1 fade-in, 3 fade-out, 4 SA-X elevator, 5 dying. Above 5 is
+    // debug/unknown. Sub mode 3 may legitimately carry the pause/cutscene flag
+    // while the old room is still on screen; elsewhere a set flag is a menu.
+    if (sub > 5) return ScenePhase::kNoRoom;
+    if (overlay && sub != 3) return ScenePhase::kNoRoom;
+    return ScenePhase::kTransition;
+}
+
+// Fade-out, load, door tunnel and fade-in. Describe every layer independently
+// of the frame-start DISPCNT; the PPU gates each scanline itself. A layer that
+// cannot be proven against native VRAM stays unavailable instead of borrowing
+// the previous room's description.
+void build_transition_background(const GbaBus& bus, int bg, BgState& out) {
+    const auto* iwram = bus.iwram_ptr();
+    const std::uint8_t bg0 = iwram[kCurrentRoomEntry - kIwramBase + 1u];
+    const bool back_layer = bg == 3 &&
+        ((read16(bus.io().raw() + 0x0Eu) >> 8) & 0x1Fu) == 6u;
+    const bool fog_layer = bg == 0 && (bg0 & (kBgRle | kBgLz77)) == kBgLz77;
+    if (back_layer || fog_layer) {
+        out = {};
+        out.enabled = out.authenticated = true;
+        out.kind = BgKind::kHardwareWrapped;
+        return;
+    }
+    if (!build_background(bus, bg, 0x0F00u, out) ||
+        !layer_matches_native(bus, bg, out)) {
+        out.kind = BgKind::kUnavailable;
+        out.authenticated = false;
+    }
+}
+
+bool room_sides_available(const std::array<BgState, 4>& backgrounds,
+                          std::uint32_t extra_left, std::uint32_t extra_right,
+                          bool& left_ok, bool& right_ok) {
+    left_ok = right_ok = true;
+    bool have_map = false;
+    for (const auto& bg : backgrounds) {
+        if (bg.kind != BgKind::kRoomMap) continue;
+        have_map = true;
+        const int x_delta = wrap_delta(int(bg.hofs) - (bg.base_x & 511), 512);
+        const int left_world = bg.base_x + x_delta - int(extra_left);
+        const int right_world = bg.base_x + x_delta + 239 + int(extra_right);
+        if (left_world < 0) left_ok = false;
+        if (right_world >= int(bg.width) * 16) right_ok = false;
+    }
+    if (!have_map) left_ok = right_ok = true;
+    return true;
+}
+
+bool cache_hud(const GbaBus& bus, std::uint32_t extra_left,
+               std::uint32_t extra_right, bool left_ok, bool right_ok) {
+    g_scene.hud = {};
+    g_scene.hud_count = 0;
+    g_scene.minimap_x = 214;
+    if (!g_hud_layout_verified) return false;
+    const auto* oam = bus.oam_ptr();
+    const auto attr = [&](unsigned slot, unsigned field) {
+        return read16(oam + slot * 8u + field * 2u);
+    };
+    const auto matches = [&](unsigned slot, std::uint16_t a0,
+                             std::uint16_t a1, std::uint16_t a2) {
+        return attr(slot, 0) == a0 && attr(slot, 1) == a1 && attr(slot, 2) == a2;
+    };
+    if (!matches(0, 0x4002, 0x8000, 0x3050) ||
+        !matches(1, 0x4002, 0x8020, 0x3054))
+        return false;
+    unsigned slot = 2;
+    if (matches(slot, 0x0002, 0x4044, 0x3058)) ++slot;
+    if (matches(slot, 0x0002, 0x4054, 0x305A)) ++slot;
+    const unsigned icon_slot = slot;
+    if (!matches(slot, 0x000A, 0x00DE, 0x60C5) &&
+        !matches(slot, 0x000A, 0x00DE, 0x60C6))
+        return false;
+    ++slot;
+    if (!matches(slot, 0x00FA, 0x80D6, 0x60DC)) return false;
+    const unsigned count = slot + 1;
+    if (count > g_scene.hud.size()) return false;
+
+    const int left_shift = left_ok && extra_left >= 4 ? int(extra_left - 4) : 0;
+    const int right_shift = right_ok && extra_right >= 10 ? int(extra_right - 10) : 0;
+    for (unsigned i = 0; i < count; ++i) {
+        auto& entry = g_scene.hud[i];
+        entry.attr0 = attr(i, 0);
+        entry.attr1 = attr(i, 1);
+        entry.attr2 = attr(i, 2);
+        const int native_x = int(entry.attr1 & 0x1FFu);
+        entry.x = native_x + (i < icon_slot ? -left_shift : right_shift);
+    }
+    g_scene.hud_count = count;
+    g_scene.minimap_x = g_scene.hud[slot].x;
+    return true;
+}
+
+void fail_closed() {
+    g_scene.valid = false;
+    g_scene.hud_count = 0;
+    g_scene.minimap_x = 214;
+    g_hud_side_bus = nullptr;
+    g_hud_side_epoch = std::numeric_limits<std::uint64_t>::max();
+    gba::g_ws_authored_margin_layers = 0;
+    gba::g_ws_pillarbox = 1;
+    gba::g_ws_pillarbox_left = 0;
+    gba::g_ws_pillarbox_right = 0;
+    gba::g_ws_obj_native_clip = 1;
+    gba::g_ws_obj_margin_window_passthrough = 0;
+}
+
+int tilemap_run_provider(int bg, int hardware_x, int screen_y, std::uint16_t* out_entry,
+                        unsigned* columns) {
+    if (columns) *columns = 8;
+    if (!g_scene.valid || !g_scene.bus || bg < 0 || bg > 3 ||
+        (g_scene.global_epoch && g_runtime_state_epoch != g_scene.epoch))
+        return gba::kWsTilemapUnavailable;
+    const auto& background = g_scene.backgrounds[bg];
+    if (!background.enabled || !background.authenticated ||
+        background.kind == BgKind::kUnavailable)
+        return gba::kWsTilemapUnavailable;
+    if (background.kind == BgKind::kHardwareWrapped)
+        return gba::kWsTilemapKeepWrapped;
+    if (!out_entry) return gba::kWsTilemapUnavailable;
+    // Haze/water rooms vary BGxHOFS/VOFS per scanline. The PPU takes the fine
+    // pixel position from live IO, so choose the tile from the same values.
+    const auto* io = g_scene.bus->io().raw();
+    const auto* scroll = io + 0x10u + std::size_t(bg) * 4u;
+    const auto entry = expected_entry(background, hardware_x, screen_y,
+                                      read16(scroll), read16(scroll + 2), columns);
+    if (!entry) return gba::kWsTilemapUnavailable;
+    *out_entry = *entry;
+    return gba::kWsTilemapReplace;
+}
+
+int tilemap_provider(int bg, int hardware_x, int screen_y, std::uint16_t* out_entry) {
+    return tilemap_run_provider(bg, hardware_x, screen_y, out_entry, nullptr);
+}
+
+int hud_obj_x_provider(int oam_index, std::uint16_t attr0,
+                       std::uint16_t attr1, std::uint16_t attr2, int* out_x) {
+    if (!g_scene.valid || !g_scene.bus || !out_x || oam_index < 0 ||
+        unsigned(oam_index) >= g_scene.hud_count ||
+        (g_scene.global_epoch && g_runtime_state_epoch != g_scene.epoch))
+        return 0;
+    const auto& entry = g_scene.hud[unsigned(oam_index)];
+    if (entry.attr0 != attr0 || entry.attr1 != attr1 || entry.attr2 != attr2)
+        return 0;
+    *out_x = entry.x;
+    return 1;
+}
+
+void trace_status(int status, std::uint8_t area, std::uint8_t room,
+                  const char* reason) {
+    if (!std::getenv("MF_WIDESCREEN_TRACE")) return;
+    const std::string next_reason = reason ? reason : "scene policy";
+    if (status == g_last_trace_status && next_reason == g_last_trace_reason) return;
+    g_last_trace_status = status;
+    g_last_trace_reason = next_reason;
+    std::fprintf(stderr, "mf_widescreen: %s area=%u room=%u (%s)\n",
+                 status ? "gameplay margins authorized" : "margins pillarboxed",
+                 area, room, next_reason.c_str());
+}
+
+} // namespace
+
+void mf_widescreen_set_rom(const std::uint8_t* rom, std::size_t size) {
+    g_rom = rom;
+    g_rom_size = size;
+    g_common_tilemap_offset = 0;
+    g_common_tilemap_found = false;
+    g_hud_layout_verified = false;
+    g_scene = {};
+    g_registered_buses = {};
+    g_hud_side_bus = nullptr;
+    g_hud_side_epoch = std::numeric_limits<std::uint64_t>::max();
+    g_last_trace_status = -1;
+    g_last_trace_reason.clear();
+    g_last_mode_key = ~std::uint64_t{0};
+    if (!rom || size < kCommonTilemapBytes) return;
+
+    const bool usa_layout = mf_has_usa_coop_layout(rom, size);
+    bool mars_layout = false;
+    if (!usa_layout && mf_is_mars_rom(rom, size)) {
+        mars_layout = true;
+        for (const auto& range : kRenderRanges) {
+            if (range.offset + range.size > size ||
+                gba::sha1(rom + range.offset, range.size).bytes != range.sha1) {
+                mars_layout = false;
+                break;
+            }
+        }
+    }
+    if (!usa_layout && !mars_layout) {
+        std::fprintf(stderr, "mf_widescreen: unverified ROM layout; margins will pillarbox\n");
+        return;
+    }
+    if (kHudDrawOamOffset + kHudDrawOamSize <= size) {
+        const auto hud_sha1 = gba::sha1(rom + kHudDrawOamOffset, kHudDrawOamSize).bytes;
+        g_hud_layout_verified = hud_sha1 == kHudUsaSha1 || hud_sha1 == kHudMarsSha1;
+    }
+
+    std::size_t matches = 0;
+    std::size_t matched_offset = 0;
+    const auto* found = std::search(rom, rom + size,
+        kCommonTilemapSignature.begin(), kCommonTilemapSignature.end());
+    while (found != rom + size) {
+        const std::size_t offset = static_cast<std::size_t>(found - rom);
+        if (offset + kCommonTilemapBytes <= size &&
+            std::memcmp(rom + offset, kCommonTilemapSignature.data(),
+                        kCommonTilemapSignature.size()) == 0 &&
+            gba::sha1(rom + offset, kCommonTilemapBytes).bytes == kCommonTilemapSha1) {
+            ++matches;
+            matched_offset = offset;
+        }
+        found = std::search(found + 1, rom + size,
+            kCommonTilemapSignature.begin(), kCommonTilemapSignature.end());
+    }
+    if (matches == 1) {
+        g_common_tilemap_offset = matched_offset;
+        g_common_tilemap_found = true;
+    }
+    std::fprintf(stderr, "mf_widescreen: %s layout, common tilemap %s\n",
+                 mars_layout ? "MARS" : "USA/Debug",
+                 g_common_tilemap_found ? "verified" : "unavailable");
+}
+
+void mf_widescreen_register_bus(GbaBus* bus) {
+    if (!bus) return;
+    for (auto*& registered : g_registered_buses) {
+        if (registered == bus) return;
+        if (!registered) { registered = bus; return; }
+    }
+}
+
+#if defined(MF_DEV_TOOLS)
+std::string mf_widescreen_debug_json() {
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+        "{\"ok\":true,\"valid\":%d,\"pillarbox\":%d,\"authored\":%d,\"obj_clip\":%d,\"bg\":[",
+        g_scene.valid ? 1 : 0, gba::g_ws_pillarbox,
+        gba::g_ws_authored_margin_layers, gba::g_ws_obj_native_clip);
+    std::string out = buf;
+    for (int i = 0; i < 4; ++i) {
+        const auto& bg = g_scene.backgrounds[i];
+        std::snprintf(buf, sizeof(buf),
+            "%s{\"enabled\":%d,\"auth\":%d,\"kind\":%d,\"w\":%u,\"h\":%u,\"base_x\":%d,\"base_y\":%d,\"hofs\":%u,\"vofs\":%u}",
+            i ? "," : "", bg.enabled ? 1 : 0, bg.authenticated ? 1 : 0,
+            static_cast<int>(bg.kind), bg.width, bg.height, bg.base_x, bg.base_y,
+            bg.hofs, bg.vofs);
+        out += buf;
+    }
+    return out + "]}";
+}
+#endif
+
+bool mf_widescreen_minimap_x(const GbaBus* bus, int* out_x) {
+    if (!bus || !out_x || !g_scene.valid || g_scene.bus != bus || !g_scene.hud_count)
+        return false;
+    *out_x = g_scene.minimap_x;
+    return true;
+}
+
+void mf_widescreen_init(std::uint32_t, std::uint32_t) {
+    gba::g_ws_tilemap_provider = &tilemap_provider;
+    gba::g_ws_tilemap_run = {&tilemap_provider, &tilemap_run_provider};
+    gba::g_ws_obj_attr_x_provider = &hud_obj_x_provider;
+    fail_closed();
+}
+
+void mf_widescreen_frame(const gbarecomp::ExtendedViewFrameInfo* frame) {
+    if (!frame) { fail_closed(); return; }
+    GbaBus* bus = nullptr;
+    bool registry_scene = false;
+    for (auto* candidate : g_registered_buses) {
+        if (candidate && candidate->io().raw() == frame->io) {
+            bus = candidate;
+            registry_scene = true;
+            break;
+        }
+    }
+    if (!bus) {
+        bus = gbarecomp::active_bus();
+        if (bus && bus->io().raw() == frame->io) {
+            // Netplay binds the current presentation instance while devices
+            // render. This remains authoritative after rollback even though
+            // the startup registry still contains the previous instances.
+            registry_scene = true;
+        } else {
+            bus = nullptr;
+        }
+    }
+    g_scene.bus = bus;
+    g_scene.epoch = frame->state_epoch;
+    g_scene.global_epoch = !registry_scene;
+    if (!bus || !g_common_tilemap_found || bus->rom_ptr() != g_rom ||
+        bus->rom_size() != g_rom_size || frame->extra_left + frame->extra_right == 0 ||
+        !frame->io || frame->io_size < 0x60u) {
+        fail_closed();
+        return;
+    }
+
+    const auto* iwram = bus->iwram_ptr();
+    const std::uint8_t area = iwram[kCurrentArea - kIwramBase];
+    const std::uint8_t room = iwram[kCurrentArea - kIwramBase + 1u];
+    const std::uint16_t mode = read16(iwram + (kMainGameMode - kIwramBase));
+    const std::uint16_t phase = read16(iwram + (kSubGameMode - kIwramBase));
+    const std::uint64_t mode_key = std::uint64_t(mode) << 32 |
+                                   std::uint64_t(phase) << 16 |
+                                   std::uint64_t(area);
+    if (std::getenv("MF_WIDESCREEN_TRACE") && mode_key != g_last_mode_key) {
+        g_last_mode_key = mode_key;
+        std::fprintf(stderr, "mf_widescreen: frame=%llu state mode=%u phase=%u area=%u room=%u "
+                             "pause=%u pause_phase=%u pause_tab=%u loading=%u cutscene=%u fade=%u\n",
+                     static_cast<unsigned long long>(frame->frame_count),
+                     mode, phase, area, room,
+                     iwram[kPauseScreenFlag - kIwramBase],
+                     iwram[0x03000B85u - kIwramBase],
+                     iwram[0x03001484u + 0x28u - kIwramBase],
+                     iwram[kIsLoadingFile - kIwramBase],
+                     read16(iwram + (kCurrentCutscene - kIwramBase)),
+                     iwram[kColorFadingStage - kIwramBase]);
+    }
+    const ScenePhase scene = scene_phase(iwram);
+    const std::uint16_t dispcnt = read16(frame->io);
+    if (scene == ScenePhase::kNoRoom || (dispcnt & 0x7u) != 0) {
+        fail_closed();
+        trace_status(0, area, room, "menu/layout gate");
+        return;
+    }
+
+    g_scene.backgrounds = {};
+    g_scene.valid = false;
+    bool left_ok = true, right_ok = true;
+    if (scene == ScenePhase::kTransition) {
+        for (int bg = 0; bg < 4; ++bg)
+            build_transition_background(*bus, bg, g_scene.backgrounds[bg]);
+        if (g_hud_side_bus == bus && g_hud_side_epoch == frame->state_epoch) {
+            left_ok = g_hud_side_left;
+            right_ok = g_hud_side_right;
+        }
+    } else {
+        bool have_authenticated_layer = false;
+        for (int bg = 0; bg < 4; ++bg) {
+            auto& background = g_scene.backgrounds[bg];
+            if (!build_background(*bus, bg, dispcnt, background)) {
+                background.kind = BgKind::kUnavailable;
+                background.authenticated = false;
+            }
+            if (background.enabled && background.authenticated)
+                have_authenticated_layer = true;
+        }
+        if (!have_authenticated_layer) {
+            fail_closed();
+            trace_status(0, area, room, "no authenticated background");
+            return;
+        }
+        if (!verify_native_samples(*bus, g_scene.backgrounds)) {
+            fail_closed();
+            trace_status(0, area, room, "native tile parity");
+            return;
+        }
+        room_sides_available(g_scene.backgrounds, frame->extra_left,
+                             frame->extra_right, left_ok, right_ok);
+        g_hud_side_bus = bus;
+        g_hud_side_epoch = frame->state_epoch;
+        g_hud_side_left = left_ok;
+        g_hud_side_right = right_ok;
+    }
+    g_scene.valid = true;
+    gba::g_ws_authored_margin_layers = 1;
+    gba::g_ws_pillarbox = 0;
+    // Known room-map edges are continued into the margins by the provider.
+    // Side availability still controls HUD docking, not black bars.
+    gba::g_ws_pillarbox_left = 0;
+    gba::g_ws_pillarbox_right = 0;
+    // During authorized gameplay, the stock signed OAM X path is the correct
+    // way to reveal enemies/projectiles that are just beyond the native edge.
+    // Unsupported scenes remain clipped and pillarboxed.
+    gba::g_ws_obj_native_clip = 0;
+    // Fusion's normal room window enables OBJ only inside native X [0,240).
+    // Authorized margins are real room space, so ordinary guest OAM must not
+    // be discarded by that native WINOUT mask. Unsupported scenes reset this.
+    gba::g_ws_obj_margin_window_passthrough = 1;
+    cache_hud(*bus, frame->extra_left, frame->extra_right, left_ok, right_ok);
+    trace_status(1, area, room, scene == ScenePhase::kPlay
+                                    ? "native tile parity"
+                                    : "room transition");
+}

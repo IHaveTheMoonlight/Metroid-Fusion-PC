@@ -1,0 +1,315 @@
+# Changelog
+
+## 1.3.3 — 2026-11-30
+
+- Fixed the online lobby’s Max Players selector so hosts can choose 2, 3, or 4 players.
+
+## 1.3.2 — 2026-11-28
+
+- Added high-resolution Samus sprite packs (`MFS2` 2×–4× tiles and `MFS3` full-body unbounded 2×–4× sprites) alongside full `MFS1` (1×) compatibility, including `--scale 2..4`, `--downscale-1x`, and `--frames` in `tools/samus/samus_sheets.py`, automatic 1× downsampling fallback, hardware-accurate foreground occlusion/blending/widescreen compositing, sticky VBlank-DMA tile/OAM matching, and hi-res co-op teammate rendering.
+- Simplified Display settings to expose Window Scale only (removing the Scale2x/3x/4x internal-resolution upscaling toggle from the launcher and in-game Graphics menu so native 1× GBA rendering stays crisp at any window scale).
+
+## 1.3.1 — 2026-11-28
+
+- Added custom Samus sprite sheets and palettes for gameplay animations in the USA, compatible debug and MARS randomizer ROMs.
+- Each co-op player can bring their own Samus artwork. Packs are shared through the lobby before play and do not affect saves or rollback.
+- Included a blank sprite sheet template generator and pack builder.
+
+## 1.3.0 — 2026-11-27
+
+- Loads your GBA ROM at runtime. Existing ROM selections, saves and settings stay in place when you update.
+- Supports the original USA ROM and compatible debug and MARS randomizer builds in online co-op. Everyone in the room needs the same ROM and launcher version.
+
+- Stopped rendering co-op frames twice after switching from widescreen to native width, including when an adaptive window narrows to 3:2.
+- Reduced widescreen co-op CPU use by reusing native background samples for the center of the frame.
+- Reduced hybrid co-op CPU use during play and rollback by skipping redundant checks at the end of an instruction batch.
+- Sped up co-op snapshot saves and restores by copying EEPROM buffers in one operation.
+- Gave local co-op frames priority when a newly arrived rollback correction could run past their deadline.
+- Kept local co-op frames responsive when a two-frame rollback is already in progress.
+- Reduced rendering CPU use by skipping backgrounds hidden for a whole scanline and reusing window settings across uniform rows.
+- Reduced audio mixing CPU use in co-op by reusing Direct Sound channel gains and grouping playback bookkeeping during rollback.
+- Reduced rollback snapshot work by copying register arrays in bulk and writing link state directly into the save buffer.
+- Reduced repeated instruction decoding when co-op players run different ARM or Thumb code at nearby addresses.
+- Co-op leaves extra room for local frames after rollback runs late and gives corrections more time as unconfirmed inputs build up.
+- Reduced interpreter CPU use during hybrid play and co-op rollback by sharing the ARM status word directly with the recompiled runtime.
+- Reduced interpreter work during co-op by reusing checked ARM and Thumb instructions from RAM and ordinary cartridge reads.
+- Reduced CPU work in GBA timers and reused sample-boundary calculations when both Direct Sound channels share a timer.
+- Reduced native and widescreen sprite rendering work by clipping off-screen columns before sampling them.
+- Reduced co-op interpreter work by skipping inactive ARM register copies when the instruction only uses the active registers.
+- Reduced native and widescreen rendering work on scanlines with no eligible alpha blend targets.
+- Reused emulator buffers when starting a co-op rollback, reducing allocation work while the local timeline is parked.
+- Reduced co-op CPU use by keeping controller polling inside safe instruction batches.
+- Reduced wireless-link CPU use by sharing the next radio deadline across consoles.
+- Reused the blended frame texture across extra display refreshes between game frames.
+- Reduced internal scaling work when matching neighboring scanlines let the renderer duplicate a row directly.
+- Sped up 2x through 4x internal scaling by packing pixels before upscaling on compatible renderers.
+- Reduced 3x internal scaling work by duplicating whole scanlines and applying corner corrections only where needed.
+- Skipped redundant background clears when an opaque game frame fills a software-rendered window.
+- Drew backdrop-only scanlines directly, including native rows hidden by display windows.
+- Reduced the CPU work needed to sample affine and bitmap backgrounds.
+- Reduced the CPU cost of alpha blending, brightness effects, and final color conversion. Skipped second-layer tracking on scanlines that cannot blend.
+- Rendered native tiled backgrounds in priority order so covered pixels can be skipped while keeping the second layer needed for alpha blending.
+- Skipped transparent texels before compositing native background tiles, reducing the cost of sparse alpha scenes.
+- Grouped wrapped widescreen margin tiles and skipped transparent texels when compositing widescreen tile spans.
+- Reduced CPU time for native and widescreen sprite rendering by reusing tile addresses across adjacent pixels.
+- Reduced co-op interpreter CPU use by reusing decoded memory instructions after checking that the transfer cannot invoke a callback.
+- Reduced co-op interpreter overhead by moving interrupt callback setup off the ordinary instruction path.
+- Reduced repeated instruction decoding in co-op by giving ARM and Thumb code separate cache banks.
+- Reduced co-op interpreter CPU use by reusing cached instruction safety classifications and checking live memory addresses on each access.
+- Reduced co-op interpreter CPU use by copying only the registers used by common Thumb arithmetic and memory instructions.
+- Reduced interpreter CPU work in hybrid play and co-op replay by skipping the diagnostic trace check on ordinary memory reads.
+- Reduced co-op CPU work while drawing ahead during a rollback by skipping remote input rows that have yet to arrive.
+- Reduced co-op interpreter CPU use by advancing the program counter directly after common Thumb instructions.
+- Reduced co-op replay CPU work by copying back fewer registers after common ARM instructions.
+- Reduced co-op instruction checks by deciding whether to reuse a decode when fetching the opcode.
+- Skipped a redundant BIOS-prefetch check when co-op reuses a decoded instruction from RAM or ROM.
+- Reduced co-op interpreter CPU work by copying fewer input registers for simple ARM loads and stores and skipping unused timing diagnostic writes.
+- Sped up co-op simulation and replay by running checked ARM and Thumb arithmetic directly on the live registers.
+- Reduced CPU work in solo and co-op by simplifying how the interpreter selects arithmetic and logic operations.
+- Reduced co-op interpreter work by skipping condition evaluation for unconditional arithmetic and logic.
+- Reduced co-op interpreter overhead when checked loads read working RAM.
+- Reduced co-op CPU work by running checked loads and stores directly on the active registers.
+- Reduced CPU work when checking instructions for co-op execution.
+- Reduced ARM and Thumb instruction fetch overhead in co-op.
+
+## 1.2.26 — 2026-11-27
+
+- Reduced native and widescreen rendering CPU use with smaller scanline pixel buffers.
+- Reduced co-op frame spikes on busy CPUs by leaving more time before the next local frame when replaying late inputs.
+- Aligned co-op startup more closely so guests spend less time predicting inputs from players who are still loading.
+- Reduced Save and Leave CPU work by replaying the final frames only as their real inputs arrive.
+
+## 1.2.25 — 2026-11-27
+
+- Reduced CPU use in native and widescreen rendering by skipping redundant scanline buffer initialization.
+- Fixed a co-op freeze when a delayed controller input fell outside the recent retransmission window.
+- Used native code for verified instructions copied into RAM during hybrid co-op, with interpreter fallback for changed instructions.
+- Reduced CPU work when looking up GBA memory access timing.
+
+## 1.2.24 — 2026-11-27
+
+- Reduced CPU work when saving and restoring online co-op rollback snapshots.
+- Reserved time for local co-op frames when late inputs need to be replayed.
+- Reduced native-resolution rendering work by skipping fully transparent background tile rows.
+- Reduced widescreen CPU work by reusing background tiles and converting only the final pixel to display color.
+- Reduced widescreen room-map lookups by reusing tile entries across margin pixels.
+- Reduced widescreen window masking and black-margin drawing work.
+- Reduced widescreen sprite work by skipping sprites outside the current scanline.
+
+## 1.2.23 — 2026-11-27
+
+- Reduced online co-op memory use by sizing rollback history to the prediction window.
+- Fixed a co-op Save and Leave timeout when late input arrived after a player had already simulated past the agreed save frame.
+- Reduced repeated rollback work in three- and four-player co-op when one player's input arrives later than the others.
+- Co-op now schedules Save and Leave as soon as the request is confirmed, including during rollback.
+
+## 1.2.22 — 2026-11-27
+
+- Reduced interpreter CPU work for instructions that load or store several registers at once.
+- Reduced co-op CPU work by letting the release compiler optimize calls between the interpreter, scheduler, and emulated devices.
+- Smoothed co-op frame spacing after CPU hitches by limiting how quickly delayed frames catch up.
+
+## 1.2.21 — 2026-11-27
+
+- Reduced co-op CPU work by looking up common Thumb instruction checks in a small table.
+- Reduced graphics timing overhead by advancing the display clock in batches.
+- Reduced co-op CPU work by reusing the decoded ARM instruction when running code from internal RAM.
+- Reduced interpreter CPU work by copying register arrays in bulk.
+- Reduced sprite rendering CPU work by skipping off-screen rows and simplifying pixel sampling.
+
+## 1.2.20 — 2026-11-27
+
+- Reduced co-op frame overhead by keeping both rollback timelines in memory and switching between them without round-tripping through save states.
+- Sped up startup by scanning for the optional shadow audio mixer only when enabled.
+- Reduced native rendering work by converting the final pixel to RGB after compositing.
+- Reduced native renderer CPU use by decoding each background tile once per scanline and sharing window masks across layers.
+- Reduced CPU work in co-op by speeding up the scheduler's guest instruction and memory checks.
+- Reduced CPU cost for hybrid ROMs by making cached ARM and Thumb instruction lookups cheaper.
+- Kept local co-op frames moving through shorter rollbacks and grouped late remote inputs to reduce repeated corrections.
+- Reduced guest memory access CPU cost by inlining address mapping and checking cartridge devices only at their mapped addresses.
+- Reduced co-op scheduler CPU work by inlining interrupt status and dispatch suspension checks.
+- Reduced CPU work when checking whether hybrid ROM instructions can run as native code.
+- Reduced copies and register initialization for interpreted instructions in hybrid ROMs.
+- Reduced co-op CPU spikes by deferring speculative replays when the prediction window is full and remote input is still missing.
+- Smoothed co-op frame pacing when one player falls behind and restored the normal frame rate as the session catches up.
+
+## 1.2.19 — 2026-11-26
+
+- Reduced co-op startup work by skipping rollback for guest button changes on shared menus and keeping interpolation within the real frame deadline.
+
+## 1.2.18 — 2026-11-26
+
+- Reduced the CPU cost of replaying late co-op inputs. New controls are sent before older input repairs, and a fast connection no longer ends retransmission while another player is still missing inputs or shared save data.
+- Reduced CPU switching in co-op when another console is halted and waiting for a hardware event.
+- Co-op keeps sampling controls and presenting frames during deeper rollback while the corrected simulation catches up. Save and leave stops each player at the agreed shared save frame.
+- Reduced repeated native dispatch lookups and CPU switching when running modified ROMs in co-op.
+
+## 1.2.17 — 2026-11-26
+
+- Replaced Sleep in the pause menu with Quit. Sleep froze the game permanently and played loud noise. On the original USA ROM, the L button now reads QUIT, and choosing Yes closes the game like closing the window; progress since your last save is not kept, as before.
+- In online co-op, Quit works like Esc → Save and leave: the shared game is saved and the session ends for everyone, and the same host can resume it later.
+- ROMs that change the pause menu, such as MARS / Randovania seeds with Warp, are left exactly as they are.
+
+## 1.2.16 — 2026-11-26
+
+- Fixed the real cause of the audio pop on every room transition and every time the pause menu opens or closes. The fast BIOS path billed each long decompression as one block of time, so several of the sound driver's DMA interrupts merged into one. The driver counts those interrupts to rewind its sound buffer, so it lost count, and the right-channel stream ran off the end of the buffer and played unrelated memory for a frame. Interrupts are now delivered during these calls, as on real hardware. A sweep of 19 room loads with pause cycles went from 162 corrupted audio frames to 0.
+- Removed the 1.2.14/1.2.15 output smoothing filters. They only softened the pop and also dulled loud, normal sound.
+
+## 1.2.15 — 2026-11-26
+
+- Added a second slew guard after the resampler/DRC stage. The default Windows audio path still produced an audible 7,099-step room-transition transient even after guest-side smoothing; the delivered bridge output is now limited to 4,062.
+- Guest mixer state remains bit-identical, and the direct output path remains limited to 7,680.
+
+## 1.2.14 — 2026-11-26
+
+- Fixed the brief click/pop during solo room transitions. A host-only DAC slew limiter now smooths abrupt full-scale DirectSound effect starts without changing guest mixer state, timing, saves or netplay.
+- Captured the same deterministic door transition before and after: the largest host-output step dropped from 30,336 to 7,680 in direct mode and from 21,954 to 7,099 through the default audio bridge.
+
+## 1.2.13 — 2026-11-26
+
+- Fixed the widescreen back layer not being drawn in margins. Stock Fusion gives BG3 priority 3; authentication had incorrectly rejected odd priorities, leaving black side borders and empty gaps.
+- Room transitions now rebuild margins from the current room every frame instead of reusing the previous room's maps. Fade-out, door tunnel and fade-in stay wide without black borders or stale background tiles.
+- Pause fades and mid-transition save-state restores remain wide; menus and unknown layouts still pillarbox.
+- Water/fog BG0 layers using a smaller live hardware ring now wrap correctly in margins instead of disappearing.
+- Docked HUD sprites are cropped to columns the native 240px screen could show, removing the white minimap edge line.
+- Adaptive view is capped at 304px so rooms never repeat a stretched edge column.
+
+## 1.2.12 — 2026-11-26
+
+- Fixed a stray off-screen Samus/OAM fragment appearing in the top-right corner. Margin passthrough now applies only to sprites that cross a native viewport edge.
+- Known room-map edges now continue into widescreen margins instead of exposing the backdrop through missing border tiles.
+- Room transitions hold the last authorized wide scene while the next room loads, removing transient left/right black bars. Saves, rollback restores, pauses, cutscenes and unknown layouts still fail closed.
+- Added regression coverage for off-screen OAM fragments, room-edge fill and transient scene holding.
+
+## 1.2.11 — 2026-11-26
+
+- Fixed enemies and bullets disappearing in widescreen margins. Authorized gameplay now lets ordinary OBJ pixels pass Fusion's native room-window mask while unsupported scenes still fail closed.
+- Kept the selected widescreen surface stable through netplay room loads, rollback restores and incomplete mirror frames; native fallback frames are centered instead of temporarily shrinking to 240×160.
+- Added **Adaptive / Stretch to window** beside **Native** and **16:9 fixed** in the launcher, solo settings and netplay display controls. Fixed 16:9 remains 284×160; adaptive follows the live window aspect up to the authored renderer limit.
+- Repositioned Fusion's validated health, ammo, blinking icon and minimap OAM groups toward the widescreen edges. Native rendering, guest OAM and netplay state are unchanged.
+- Fog/steam and other authenticated raw/LZ77 BG0/BG3 maps now wrap immediately in widescreen. A bad raw layer is suppressed on its own instead of pillarboxing the whole room.
+- Co-op remote players, projectiles and minimap labels now follow the mirror's explicit per-side clip policy, including after rollback.
+
+## 1.2.10 — 2026-11-25
+
+- Fixed live 16:9 switching cropping or stretching the picture on maximized windows. Native and widescreen modes now change the SDL logical layout cleanly without relaunching.
+- Added the widescreen control to the launcher's Display settings: **Aspect ratio** cycles between **Native** and **16:9 fixed**.
+
+## 1.2.9 — 2026-11-25
+
+- Added true 16:9 widescreen for the stock USA ROM, Fusion Debug, and verified MARS/Randovania layouts. The renderer authors 22 extra room pixels on each side from the live decompressed room maps instead of stretching the picture.
+- The native 240×160 center, camera, game speed, saves and netplay simulation stay unchanged. Menus, unsupported effect rooms and unverified ROM layouts pillarbox automatically.
+- Widescreen works in solo play and two- to four-player online co-op. Native and widescreen players can share a match with identical checkpoints.
+
+## 1.2.8 — 2026-11-25
+
+- Pressing Esc (or Guide / right-stick click on a controller) during online multiplayer now opens the in-game settings overlay instead of closing the game. Includes live graphics, audio, controller layout, frame interpolation, and Save and leave controls while keeping the match running.
+- Fixed sprite edge texture artifacts on remote players when moving and jumping by building Samus's tile sheet and palette directly from the current frame's graphics descriptors instead of 1-frame-stale OBJ VRAM.
+- Fixed Player 2–4 color palettes: Player 1 keeps authentic Samus colors, and Players 2–4 use clean luminance-preserving hue shifts that keep black sprite outlines and highlights crisp.
+- Lower-latency online play: enabled 0-frame immediate local input rollback for 3- and 4-player rooms (matching 2-player), eliminated per-rollback session heap allocations by reusing the staging buffer, shortened remote correction wait windows, and batched rollback replay ticks.
+
+## 1.2.7 — 2026-11-25
+
+- Online co-op now seats two to four players. The host picks the room size, at least two players must join, and everyone must be ready before the host starts.
+- The lobby relay and launcher seat table handle four players. Each player keeps their own controller and camera.
+- Shared story progress, pickups, map tiles, broken blocks, enemies and save stations now follow every seated player, not just a pair.
+- Save and leave waits for all seated players to confirm the same checkpoint before the shared campaign is written.
+
+## 1.2.6 — 2026-11-25
+
+- Lobby tokens refresh automatically after a site restart or deploy, so an open launcher can rejoin without signing out.
+- Idle started rooms release their relay port after 30 minutes without traffic.
+- Guests no longer re-ready themselves after the player clears Ready.
+- A/B swap now still works after a custom controller remap.
+- Alt+Enter reaches the fullscreen hotkey again while the menu is closed.
+- Drag the edges or corners of the game window in solo play and co-op. The picture keeps its original aspect ratio.
+- Modified ROMs use native code for more unchanged Thumb instructions, including stack transfers and arithmetic. Co-op also supports the verified Fusion Debug build and compatible expanded MARS ROMs.
+- Co-op uses stock native dispatch for verified USA ROMs with only title, header-checksum or padding changes.
+- Co-op spends less time replaying late inputs and writes confirmed campaign autosaves in the background.
+
+## 1.2.5 — 2026-11-25
+
+- Co-op applies each player's local controls immediately and rolls back locally when remote input arrives late.
+- Removed synchronous lobby requests from gameplay to prevent recurring freezes.
+- Keep the agreed save-and-leave frame available even when confirmation arrives late.
+
+## 1.2.4 — 2026-11-24
+
+- Added co-op for supported MARS and Randovania Metroid Fusion seeds. Both players need the same patched USA ROM. Pickups, upgrades and story flags are shared, and each seed has its own campaign save.
+- Send freshly sampled online inputs immediately while throttling repeat packets.
+- Compress shared campaign transfers to shorten the wait when resuming a lobby.
+
+## 1.2.3 — 2026-11-24
+
+- Shortened online rollback hitches by reusing the loaded cartridge instead of rescanning the ROM on each correction.
+- Added redundancy and bounded retries for rollback control packets so lost packets recover sooner.
+- Reduced per-frame snapshot work by sharing the serialized state between the frame digest and the rollback buffer.
+- Fixed a lobby startup stall when the last acknowledgement of a shared save transfer gets lost.
+
+## 1.2.2 — 2026-11-24
+
+- Smoother online play. Each client draws only its own screen, skips drawing replayed rollback frames, and keeps smaller snapshots for recovery.
+- The pause map shows your teammate as 1 or 2, even in another room. It names their area when they are on a different deck. Nearby teammates also appear on the HUD minimap.
+- The agreed save-and-leave boundary stays available if packet loss delays confirmation.
+
+## 1.2.1 — 2026-11-24
+
+- Two-player campaign co-op lets you see each other and damage the same enemies in a shared room, or explore separate rooms. Abilities and tank upgrades are shared.
+- Either player can use a save station to save the shared campaign while both keep playing. Starting another lobby from the same host resumes both players in their saved rooms.
+- Shift+F1 saves both players together and leaves the session.
+- The in-game Continue option can load a save made by either player.
+- Shared story progress, security clearance, explored map tiles and permanently broken blocks now follow both players across rooms and saved sessions.
+
+## 1.2.0 — 2026-11-24
+
+- Added a two-player campaign co-op preview. Players have independent controls and cameras, can take different doors, and see each other and their shots when they share a room.
+- Shared enemies take damage from either player. Campaign abilities and tank upgrades are shared, with separate health and ammo use.
+- The host chooses the starting cartridge file. Bring the original USA ROM and the same launcher build. Later bosses and story sequences are still being tested.
+
+## 1.1.5 — 2026-11-24
+
+- Online sessions send a much smaller startup snapshot and skip redundant CPU state copies while running.
+- Fixed rollback pacing that could slow the game when the same missing input was checked repeatedly.
+- Both players need version 1.1.5 to connect. Netplay emulates a GBA link cable, and the original Fusion campaign is single-player.
+
+## 1.1.4 — 2026-11-24
+
+- Guests in online lobbies now become ready automatically. The host can start once both players join.
+
+## 1.1.3 — 2026-11-24
+
+- Enable Skip new-game intro in the in-game System menu before starting a new file.
+- Debug and modified ROMs default to hybrid solo play, using verified native code and interpreting the remaining instructions.
+
+## 1.1.2 — 2026-11-24
+
+- Select debug builds and modified GBA ROMs using Browse For ROM. Alternate cartridges run in solo compatibility mode and keep separate saves and save states.
+- Restored the GBA sprite mosaic effect used by enemy spawn and death animations.
+
+## 1.1.1 — 2026-11-24
+
+- Online hosting uses the uwucammie relay without asking for an IP address or local port.
+- In-game display, graphics and audio settings are saved as you change them.
+- Remap gamepad buttons, sticks and triggers in the launcher, or reset to the defaults.
+- Press F or enable Show FPS in the Display menu to see real game FPS and total display FPS.
+- Improved frame pacing and audio buffering, with headroom to reduce clipping.
+- New installs default to native resolution with interpolation off. Existing graphics settings are kept.
+
+## 1.1.0 — 2026-11-24
+
+- The launcher now updates the game for you: when a new version is out, an Update button appears next to Settings, with these notes and a one-click install.
+- In-game settings menu: press Esc, the controller's Home/Guide button, or click the right stick. It covers display, graphics, audio, save states and controller layout.
+- New graphics options in game: screen model (GBA LCD colors), internal resolution and frame interpolation can be changed live.
+- Fixed 2x, 3x and 4x internal resolution drawing the game squashed into the top of the window. 2x is the default, so this affected most players.
+- Every connected controller works at once, and pads can be plugged in or out mid-game.
+- The launcher can be used with a controller: any button highlights PLAY, then press A.
+- Fixed Start not highlighting PLAY in the launcher.
+- Controller remapping and an A/B swap (Nintendo button positions) through gamepad.ini or the in-game Controls page.
+- The launcher's stick deadzone slider now applies in game.
+- Fullscreen is always borderless.
+- The mouse pointer resting over the in-game menu no longer fights controller navigation.
+- Removed leftover launcher artwork from another console.
+
+## 1.0.0 — 2026-11-24
+
+- First release: native Windows build with launcher, 1x–4x internal resolution, frame interpolation, save states and two-player link-cable netplay through uwucammie.com.

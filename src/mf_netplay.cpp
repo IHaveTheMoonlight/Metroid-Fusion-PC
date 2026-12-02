@@ -1,0 +1,1021 @@
+// mf_netplay.cpp — Metroid Fusion PC online backend.
+//
+// Uses the uwucammie.com account system for sign-in (the same device-code
+// flow the other Cammie games use) and a small HTTPS lobby + UDP relay for
+// two-player co-op sessions. The shared recomp-net WebSocket backend is
+// deliberately bypassed: this pin of recomp-net has no TLS client, while the
+// account service is HTTPS.
+//
+// The launcher contract is still recomp-ui's RecompLauncherCNetplayCallbacks,
+// so the existing lobby browser, sign-in page and seat table are reused.
+
+#include "launcher_seam.h"
+#include "runtime.h"
+#include "mini_json.h"
+#include "mf_skin_pack.h"
+
+#include <SDL.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winhttp.h>
+#else
+#include <curl/curl.h>
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace gbarecomp_seam {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+namespace json = gbarecomp::json;
+using json::Value;
+
+constexpr const char* kDefaultApiBase = "https://uwucammie.com/api";
+constexpr const char* kProject = "metroid-fusion";
+constexpr const char* kVersion = "1.3.3";   // also the self-update version
+constexpr int kMinPlayers = 2;
+constexpr int kMaxPlayers = 4;
+
+std::string api_base() {
+    if (const char* e = std::getenv("MF_API_BASE"); e && *e) return e;
+    return kDefaultApiBase;
+}
+
+// Optional per-request download progress (bytes received so far), set by the
+// caller on its own thread around one http_request call.
+thread_local void (*t_http_progress)(void* ctx, std::size_t bytes) = nullptr;
+thread_local void* t_http_progress_ctx = nullptr;
+
+struct HttpResponse {
+    long status = 0;
+    std::string body;
+    std::string error;
+    bool ok() const { return status >= 200 && status < 300; }
+};
+
+#if defined(_WIN32)
+std::wstring wide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring out(static_cast<std::size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+HttpResponse http_request(const std::string& method, const std::string& url,
+                          const std::string& body, const std::string& bearer,
+                          long timeout_seconds = 12, std::size_t max_bytes = SIZE_MAX) {
+    HttpResponse out;
+    URL_COMPONENTS parts{};
+    parts.dwStructSize = sizeof(parts);
+    parts.dwSchemeLength = static_cast<DWORD>(-1);
+    parts.dwHostNameLength = static_cast<DWORD>(-1);
+    parts.dwUrlPathLength = static_cast<DWORD>(-1);
+    const std::wstring wurl = wide(url);
+    if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &parts)) {
+        out.error = "Invalid online URL";
+        return out;
+    }
+    const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+    std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
+    if (parts.dwExtraInfoLength) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+    HINTERNET session = WinHttpOpen(L"MetroidFusionPC/1.0",
+                                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) {
+        out.error = "Could not initialize WinHTTP";
+        return out;
+    }
+    WinHttpSetTimeouts(session, 5000, 5000, timeout_seconds * 1000,
+                       timeout_seconds * 1000);
+    HINTERNET connection = WinHttpConnect(session, host.c_str(), parts.nPort, 0);
+    if (!connection) {
+        WinHttpCloseHandle(session);
+        out.error = "Could not reach uwucammie.com";
+        return out;
+    }
+    const DWORD flags = parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
+    const std::wstring wmethod = wide(method);
+    HINTERNET request = WinHttpOpenRequest(connection, wmethod.c_str(), path.c_str(),
+                                           nullptr, WINHTTP_NO_REFERER,
+                                           WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!request) {
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        out.error = "Could not create the online request";
+        return out;
+    }
+    std::wstring headers = L"Accept: application/json\r\n"
+                           L"Content-Type: application/json\r\n"
+                           L"Origin: https://uwucammie.com\r\n";
+    if (!bearer.empty()) headers += L"Authorization: Bearer " + wide(bearer) + L"\r\n";
+    WinHttpAddRequestHeaders(request, headers.c_str(), static_cast<DWORD>(-1),
+                             WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    BOOL ok = WinHttpSendRequest(request,
+                                 WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                 body.empty() ? WINHTTP_NO_REQUEST_DATA : (LPVOID)body.data(),
+                                 static_cast<DWORD>(body.size()),
+                                 static_cast<DWORD>(body.size()), 0);
+    if (ok) ok = WinHttpReceiveResponse(request, nullptr);
+    if (ok) {
+        DWORD status = 0, size = sizeof(status);
+        WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size,
+                            WINHTTP_NO_HEADER_INDEX);
+        out.status = static_cast<long>(status);
+        DWORD available = 0;
+        do {
+            available = 0;
+            if (!WinHttpQueryDataAvailable(request, &available) || available == 0) break;
+            if (available > max_bytes - out.body.size()) {
+                out.error = "Online response was too large";
+                break;
+            }
+            std::string chunk(available, '\0');
+            DWORD read = 0;
+            if (!WinHttpReadData(request, chunk.data(), available, &read) || read == 0) break;
+            chunk.resize(read);
+            out.body += chunk;
+            if (t_http_progress) t_http_progress(t_http_progress_ctx, out.body.size());
+        } while (available > 0);
+    } else {
+        out.error = "Could not reach uwucammie.com";
+    }
+    WinHttpCloseHandle(request);
+    WinHttpCloseHandle(connection);
+    WinHttpCloseHandle(session);
+    return out;
+}
+#else
+struct ResponseBody {
+    std::string& data;
+    std::size_t max_bytes;
+};
+
+size_t write_body(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    auto& out = *static_cast<ResponseBody*>(userdata);
+    const auto bytes = size * nmemb;
+    if (bytes > out.max_bytes - out.data.size()) return 0;
+    out.data.append(ptr, bytes);
+    if (t_http_progress) t_http_progress(t_http_progress_ctx, out.data.size());
+    return bytes;
+}
+
+void ensure_curl() {
+    static std::once_flag once;
+    std::call_once(once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+}
+
+HttpResponse http_request(const std::string& method, const std::string& url,
+                          const std::string& body, const std::string& bearer,
+                          long timeout_seconds = 12, std::size_t max_bytes = SIZE_MAX) {
+    ensure_curl();
+    HttpResponse out;
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        out.error = "could not initialize HTTPS";
+        return out;
+    }
+    struct curl_slist* headers = nullptr;
+    headers = curl_slist_append(headers, "Accept: application/json");
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, "User-Agent: MetroidFusionPC/1.0");
+    // The uwucammie site rejects state-changing requests without its Origin.
+    headers = curl_slist_append(headers, "Origin: https://uwucammie.com");
+    std::string auth;
+    if (!bearer.empty()) {
+        auth = "Authorization: Bearer " + bearer;
+        headers = curl_slist_append(headers, auth.c_str());
+    }
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_body);
+    ResponseBody destination{out.body, max_bytes};
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &destination);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_seconds);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    if (method == "POST") {
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
+    }
+    const CURLcode rc = curl_easy_perform(curl);
+    if (rc != CURLE_OK) out.error = curl_easy_strerror(rc);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &out.status);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    return out;
+}
+#endif
+
+std::string quote(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    out.push_back('"');
+    for (unsigned char c : s) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                out += buf;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string error_from(const HttpResponse& r) {
+    if (!r.error.empty()) return r.error;
+    Value v;
+    std::string parse_error;
+    if (json::parse(r.body, v, &parse_error)) {
+        std::string e = v.str("error");
+        if (e.empty()) e = v.str("reason");
+        if (e.empty()) e = v.str("message");
+        if (!e.empty()) return e;
+    }
+    if (r.status == 401) return "Sign in with uwucammie to play online";
+    if (r.status == 404) return "The online service is unavailable";
+    if (r.status == 0) return "Could not reach uwucammie.com";
+    return "Online request failed (" + std::to_string(r.status) + ")";
+}
+
+std::string read_file(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+void write_file(const std::filesystem::path& path, const std::string& data) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (out) out.write(data.data(), static_cast<std::streamsize>(data.size()));
+}
+
+struct Member {
+    int slot = 0;
+    std::string name;
+    std::string account;
+    bool ready = false;
+    bool host = false;
+    bool has_skin = false;
+};
+
+struct LobbyRoom {
+    std::string code;
+    std::string name;
+    int players = 0;
+    int max_slots = 2;
+};
+
+struct State {
+    std::filesystem::path directory;
+    std::filesystem::path store_path;
+    std::string local_name = "Player";
+    std::string account_name;
+    std::string account_id;
+
+    std::string session_id;
+    std::string session_secret;
+    std::string token;
+    long long token_expires = 0;
+
+    // device-code login
+    bool login_pending = false;
+    std::string device_id;
+    std::string device_secret;
+    std::string user_code;
+    std::string verification_uri;
+    long long poll_after = 0;
+    int poll_interval = 2;
+    int account_state = RECOMP_LAUNCHER_ACCOUNT_GUEST;
+    std::string account_error;
+
+    // lobby
+    bool in_room = false;
+    bool host = false;
+    int seat = 0;
+    int max_slots = kMinPlayers;
+    std::string code;
+    std::string relay;
+    uint32_t session = 0;
+    std::string bind_endpoint;
+    bool started = false;
+    bool local_ready = false;
+    bool auto_ready_sent = false;
+    bool launch_pending = false;
+    std::vector<Member> members;
+    std::string last_error;
+    std::string lobby_url = "uwucammie.com";
+    long long next_poll_ms = 0;
+    long long next_list_ms = 0;
+    std::vector<LobbyRoom> rooms;
+
+    RecompLauncherCNetplayCallbacks callbacks{};
+};
+
+State g;
+
+long long now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               Clock::now().time_since_epoch())
+        .count();
+}
+
+void save_store() {
+    std::string s = "{\n";
+    s += "  \"session_id\": " + quote(g.session_id) + ",\n";
+    s += "  \"session_secret\": " + quote(g.session_secret) + ",\n";
+    s += "  \"account_name\": " + quote(g.account_name) + ",\n";
+    s += "  \"account_id\": " + quote(g.account_id) + ",\n";
+    s += "  \"local_name\": " + quote(g.local_name) + ",\n";
+    s += "  \"token\": " + quote(g.token) + ",\n";
+    s += "  \"token_expires\": " + std::to_string(g.token_expires) + "\n";
+    s += "}\n";
+    write_file(g.store_path, s);
+}
+
+void load_store() {
+    const std::string text = read_file(g.store_path);
+    if (text.empty()) return;
+    Value v;
+    std::string err;
+    if (!json::parse(text, v, &err)) return;
+    g.session_id = v.str("session_id");
+    g.session_secret = v.str("session_secret");
+    g.account_name = v.str("account_name");
+    g.account_id = v.str("account_id");
+    g.local_name = v.str("local_name", "Player");
+    g.token = v.str("token");
+    g.token_expires = v.integer("token_expires", 0);
+    if (g.token.empty() || g.token_expires <= std::time(nullptr)) g.token.clear();
+    if (!g.session_id.empty() && !g.session_secret.empty())
+        g.account_state = RECOMP_LAUNCHER_ACCOUNT_WAITING;
+}
+
+bool authenticate_session() {
+    if (g.session_id.empty() || g.session_secret.empty()) return false;
+    const std::string body =
+        "{\"project\":" + quote(kProject) + ",\"session_id\":" +
+        quote(g.session_id) + ",\"session_secret\":" + quote(g.session_secret) + "}";
+    const HttpResponse r =
+        http_request("POST", api_base() + "/mf/auth", body, {});
+    if (!r.ok()) {
+        if (r.status == 401) {
+            g.account_state = RECOMP_LAUNCHER_ACCOUNT_GUEST;
+            g.account_name.clear();
+            g.account_id.clear();
+            g.session_id.clear();
+            g.session_secret.clear();
+            g.token.clear();
+            save_store();
+        } else {
+            g.account_state = RECOMP_LAUNCHER_ACCOUNT_FAILED;
+            g.account_error = error_from(r);
+        }
+        return false;
+    }
+    Value v;
+    std::string err;
+    if (!json::parse(r.body, v, &err)) {
+        g.account_state = RECOMP_LAUNCHER_ACCOUNT_FAILED;
+        g.account_error = "Bad response from uwucammie.com";
+        return false;
+    }
+    g.token = v.str("token");
+    g.token_expires = v.integer("expires", 0);
+    g.account_name = v.str("name", g.account_name);
+    g.account_id = v.str("account_id", g.account_id);
+    g.account_state = g.token.empty() ? RECOMP_LAUNCHER_ACCOUNT_GUEST
+                                      : RECOMP_LAUNCHER_ACCOUNT_SIGNED_IN;
+    g.account_error.clear();
+    save_store();
+    return !g.token.empty();
+}
+
+bool ensure_token() {
+    if (!g.token.empty() && g.token_expires > std::time(nullptr)) return true;
+    if (authenticate_session()) return true;
+    if (g.account_state == RECOMP_LAUNCHER_ACCOUNT_GUEST)
+        g.last_error = "Sign in with uwucammie to play online";
+    else if (!g.account_error.empty())
+        g.last_error = g.account_error;
+    return false;
+}
+
+// A lobby token is in-memory on the site, so a site restart invalidates it
+// before its wall-clock expiry. Retry a 401 once with the stored long-lived
+// game session, then continue with the new token.
+HttpResponse mf_api_request(const std::string& method, const std::string& path,
+                            const std::string& body, long timeout_seconds = 12, std::size_t max_bytes = SIZE_MAX) {
+    if (!ensure_token()) return {};
+    const std::string url = api_base() + path;
+    HttpResponse response = http_request(method, url, body, g.token, timeout_seconds, max_bytes);
+    if (response.status == 401 && !g.session_id.empty()) {
+        g.token.clear();
+        g.token_expires = 0;
+        if (authenticate_session())
+            response = http_request(method, url, body, g.token, timeout_seconds, max_bytes);
+    }
+    return response;
+}
+
+void parse_members(const Value& v, bool is_host, int local_seat) {
+    g.members.clear();
+    const Value* arr = v.get("members");
+    if (!arr || !arr->is_array()) return;
+    for (const auto& row : arr->array) {
+        Member m;
+        m.slot = static_cast<int>(row.integer("seat", 0));
+        m.name = row.str("name", "Player");
+        m.account = row.str("account", "");
+        m.ready = row.flag("ready", false);
+        m.has_skin = row.flag("samus_skin", false);
+        m.host = row.flag("host", false) || m.slot == 0;
+        g.members.push_back(std::move(m));
+    }
+    std::sort(g.members.begin(), g.members.end(),
+              [](const Member& a, const Member& b) { return a.slot < b.slot; });
+    // Keep a stable local entry even before the first status poll.
+    if (g.members.empty()) {
+        Member m;
+        m.slot = local_seat;
+        m.name = g.account_name.empty() ? g.local_name : g.account_name;
+        m.host = is_host;
+        m.ready = g.local_ready;
+        g.members.push_back(m);
+    }
+    for (auto& m : g.members)
+        if (m.slot == local_seat) g.local_ready = m.ready;
+}
+
+bool poll_room() {
+    if (!g.in_room) return false;
+    const HttpResponse r = mf_api_request(
+        "GET", "/mf/lobby/room?code=" + g.code, {}, 8);
+    if (!r.ok()) {
+        g.last_error = error_from(r);
+        if (r.status == 404) g.in_room = false;
+        return false;
+    }
+    Value v;
+    std::string err;
+    if (!json::parse(r.body, v, &err)) return false;
+    g.started = v.flag("started", false);
+    g.relay = v.str("relay", g.relay);
+    g.session = static_cast<uint32_t>(v.integer("session_id", g.session));
+    if (g.session == 0) g.session = 1;
+    g.max_slots = std::clamp(static_cast<int>(v.integer("max_slots", g.max_slots)),
+                             kMinPlayers, kMaxPlayers);
+    // The server compacts wire seats when the host starts.
+    g.seat = std::clamp(static_cast<int>(v.integer("seat", g.seat)), 0, kMaxPlayers - 1);
+    parse_members(v, g.host, g.seat);
+    if (g.started) g.launch_pending = true;
+    return true;
+}
+
+int cb_account_available(void*) { return 1; }
+
+int cb_account_login_begin(void*) {
+    if (g.account_state == RECOMP_LAUNCHER_ACCOUNT_SIGNED_IN) return 0;
+    const std::string body =
+        "{\"project\":" + quote(kProject) + ",\"version\":" + quote(kVersion) + "}";
+    const HttpResponse r = http_request("POST", api_base() + "/game-auth/start", body, {});
+    if (!r.ok()) {
+        g.account_state = RECOMP_LAUNCHER_ACCOUNT_FAILED;
+        g.account_error = error_from(r);
+        return -1;
+    }
+    Value v;
+    std::string err;
+    if (!json::parse(r.body, v, &err)) {
+        g.account_state = RECOMP_LAUNCHER_ACCOUNT_FAILED;
+        g.account_error = "Bad response from uwucammie.com";
+        return -1;
+    }
+    g.device_id = v.str("device_id");
+    g.device_secret = v.str("device_secret");
+    g.user_code = v.str("user_code");
+    g.verification_uri = v.str("verification_uri");
+    g.poll_interval = std::max(2, static_cast<int>(v.integer("interval", 2)));
+    g.poll_after = now_ms();
+    g.login_pending = true;
+    g.account_state = RECOMP_LAUNCHER_ACCOUNT_WAITING;
+    g.account_error.clear();
+    if (!g.verification_uri.empty()) SDL_OpenURL(g.verification_uri.c_str());
+    return 0;
+}
+
+int cb_account_state(void*) { return g.account_state; }
+const char* cb_account_handle(void*) {
+    return g.account_name.empty() ? g.local_name.c_str() : g.account_name.c_str();
+}
+const char* cb_account_username(void*) {
+    return g.account_name.empty() ? "" : g.account_name.c_str();
+}
+const char* cb_account_error(void*) { return g.account_error.c_str(); }
+
+int cb_account_sign_out(void*) {
+    g.login_pending = false;
+    g.session_id.clear();
+    g.session_secret.clear();
+    g.token.clear();
+    g.account_name.clear();
+    g.account_id.clear();
+    g.account_state = RECOMP_LAUNCHER_ACCOUNT_GUEST;
+    g.account_error.clear();
+    save_store();
+    return 0;
+}
+
+int cb_account_set_handle(void*, const char* handle) {
+    if (handle && *handle) {
+        g.local_name = handle;
+        save_store();
+    }
+    return 0;
+}
+
+void pump_login() {
+    if (!g.login_pending) return;
+    const long long now = now_ms();
+    if (now < g.poll_after) return;
+    g.poll_after = now + g.poll_interval * 1000LL;
+    const std::string body =
+        "{\"device_id\":" + quote(g.device_id) + ",\"device_secret\":" +
+        quote(g.device_secret) + "}";
+    const HttpResponse r = http_request("POST", api_base() + "/game-auth/poll", body, {}, 8);
+    if (r.status == 401) {
+        // Not approved yet is 200 {"status":"pending"}; 401 means the attempt
+        // expired or was already consumed.
+        g.login_pending = false;
+        g.account_state = RECOMP_LAUNCHER_ACCOUNT_FAILED;
+        g.account_error = error_from(r);
+        return;
+    }
+    if (!r.ok()) {
+        g.account_error = error_from(r);
+        return;
+    }
+    Value v;
+    std::string err;
+    if (!json::parse(r.body, v, &err)) return;
+    if (v.str("status") == "pending") return;
+    if (v.str("status") != "approved") return;
+    g.session_id = v.str("session_id");
+    g.session_secret = v.str("session_secret");
+    g.account_name = v.str("name", "Player");
+    g.account_id = v.str("account_id");
+    g.login_pending = false;
+    if (authenticate_session()) {
+        g.account_state = RECOMP_LAUNCHER_ACCOUNT_SIGNED_IN;
+        g.account_error.clear();
+    } else {
+        g.account_state = RECOMP_LAUNCHER_ACCOUNT_FAILED;
+        if (g.account_error.empty()) g.account_error = "Could not finish sign-in";
+    }
+}
+
+const char* cb_default_url(void*) { return g.lobby_url.c_str(); }
+void cb_set_url(void*, const char* url) {
+    if (url && *url) g.lobby_url = url;
+}
+int cb_connect(void*) { return ensure_token() ? 0 : -1; }
+int cb_connected(void*) {
+    return g.account_state == RECOMP_LAUNCHER_ACCOUNT_SIGNED_IN ? 1 : 0;
+}
+int cb_connecting(void*) { return 0; }
+int cb_set_ready(void*, int ready);
+
+void cb_pump(void*) {
+    pump_login();
+    if (g.account_state == RECOMP_LAUNCHER_ACCOUNT_WAITING && !g.login_pending &&
+        !g.session_id.empty()) {
+        authenticate_session();
+    }
+    if (g.in_room && now_ms() >= g.next_poll_ms) {
+        g.next_poll_ms = now_ms() + 1000;
+        if (poll_room() && !g.host && !g.started && !g.local_ready &&
+            !g.auto_ready_sent) {
+            if (cb_set_ready(nullptr, 1) == 0) g.auto_ready_sent = true;
+        }
+    }
+}
+
+void cb_set_player_name(void*, const char* name) {
+    if (name && *name) {
+        g.local_name = name;
+        save_store();
+    }
+}
+const char* cb_player_name(void*) {
+    if (g.account_state == RECOMP_LAUNCHER_ACCOUNT_SIGNED_IN && !g.account_name.empty())
+        return g.account_name.c_str();
+    return g.local_name.c_str();
+}
+
+void cb_request_list(void*) {
+    g.rooms.clear();
+    const HttpResponse r = mf_api_request("GET", "/mf/lobby/list", {}, 8);
+    if (!r.ok()) {
+        g.last_error = error_from(r);
+        return;
+    }
+    Value v;
+    std::string err;
+    if (!json::parse(r.body, v, &err)) return;
+    const Value* arr = v.get("rooms");
+    if (!arr || !arr->is_array()) return;
+    for (const auto& row : arr->array) {
+        LobbyRoom room;
+        room.code = row.str("code");
+        room.name = row.str("name", "Metroid Fusion");
+        room.players = static_cast<int>(row.integer("players", 1));
+        room.max_slots = static_cast<int>(row.integer("max_slots", 2));
+        if (!room.code.empty() && room.players < room.max_slots)
+            g.rooms.push_back(std::move(room));
+    }
+}
+int cb_list_count(void*) { return static_cast<int>(g.rooms.size()); }
+int cb_list_get(void*, int index, RecompLauncherCNetplayLobby* out) {
+    if (!out || index < 0 || index >= static_cast<int>(g.rooms.size())) return 0;
+    std::memset(out, 0, sizeof(*out));
+    const auto& room = g.rooms[static_cast<std::size_t>(index)];
+    std::snprintf(out->lobby_id, sizeof(out->lobby_id), "%s", room.code.c_str());
+    std::snprintf(out->name, sizeof(out->name), "%s", room.name.c_str());
+    std::snprintf(out->game_name, sizeof(out->game_name), "Metroid Fusion");
+    std::snprintf(out->game_version, sizeof(out->game_version), "%s", kVersion);
+    out->player_count = room.players;
+    out->max_slots = room.max_slots;
+    out->latency_ms = 40;
+    return 1;
+}
+
+constexpr const char* kRelayBind = "0.0.0.0:0";
+
+int cb_create(void*, const char* lobby_name, char* host_endpoint,
+              const char* password, const RecompLauncherCSettings*, int lan_only,
+              int max_slots) {
+    (void)password;
+    if (lan_only) {
+        g.last_error = "Use Online for Metroid Fusion link play";
+        return -1;
+    }
+    if (!ensure_token()) return -1;
+    max_slots = std::clamp(max_slots <= 0 ? kMinPlayers : max_slots,
+                           kMinPlayers, kMaxPlayers);
+    const std::string body =
+        "{\"name\":" + quote(lobby_name && *lobby_name ? lobby_name : g.local_name) +
+        ",\"max_slots\":" + std::to_string(max_slots) +
+        ",\"bind\":" + quote(kRelayBind) + ",\"version\":" + quote(kVersion) + "}";
+    const HttpResponse r = mf_api_request("POST", "/mf/lobby/create", body);
+    if (!r.ok()) {
+        g.last_error = error_from(r);
+        return -1;
+    }
+    Value v;
+    std::string err;
+    if (!json::parse(r.body, v, &err)) {
+        g.last_error = "Bad response from the lobby";
+        return -1;
+    }
+    g.code = v.str("code");
+    g.relay = v.str("relay");
+    g.session = static_cast<uint32_t>(v.integer("session_id", 0));
+    g.seat = static_cast<int>(v.integer("seat", 0));
+    g.max_slots = std::clamp(static_cast<int>(v.integer("max_slots", max_slots)),
+                             kMinPlayers, kMaxPlayers);
+    g.host = true;
+    g.in_room = true;
+    g.started = false;
+    g.launch_pending = false;
+    g.local_ready = false;
+    g.auto_ready_sent = false;
+    g.members.clear();
+    g.bind_endpoint = kRelayBind;
+    g.next_poll_ms = 0;
+    if (g.code.empty() || g.relay.empty() || g.session == 0) {
+        g.last_error = "The lobby returned an incomplete room";
+        g.in_room = false;
+        return -1;
+    }
+    if (host_endpoint) std::snprintf(host_endpoint, 64, "%s", g.relay.c_str());
+    return 0;
+}
+
+int cb_join(void*, const char* lobby_id, const char* password, char* guest_bind) {
+    (void)password;
+    if (!lobby_id || !*lobby_id) {
+        g.last_error = "Enter a room code";
+        return -1;
+    }
+    const std::string body =
+        "{\"code\":" + quote(lobby_id) + ",\"name\":" + quote(g.local_name) +
+        ",\"bind\":" + quote(kRelayBind) + ",\"version\":" + quote(kVersion) + "}";
+    const HttpResponse r = mf_api_request("POST", "/mf/lobby/join", body);
+    if (!r.ok()) {
+        g.last_error = error_from(r);
+        return -1;
+    }
+    Value v;
+    std::string err;
+    if (!json::parse(r.body, v, &err)) {
+        g.last_error = "Bad response from the lobby";
+        return -1;
+    }
+    g.code = v.str("code");
+    g.relay = v.str("relay");
+    g.session = static_cast<uint32_t>(v.integer("session_id", 0));
+    g.seat = std::clamp(static_cast<int>(v.integer("seat", 1)), 0, kMaxPlayers - 1);
+    g.max_slots = std::clamp(static_cast<int>(v.integer("max_slots", kMinPlayers)),
+                             kMinPlayers, kMaxPlayers);
+    g.host = false;
+    g.in_room = true;
+    g.started = false;
+    g.launch_pending = false;
+    g.local_ready = false;
+    g.auto_ready_sent = false;
+    g.members.clear();
+    g.bind_endpoint = kRelayBind;
+    g.next_poll_ms = 0;
+    if (g.code.empty() || g.relay.empty() || g.session == 0) {
+        g.last_error = "The lobby returned an incomplete room";
+        g.in_room = false;
+        return -1;
+    }
+    if (guest_bind) std::snprintf(guest_bind, 64, "%s", kRelayBind);
+    return 0;
+}
+
+int cb_leave(void*) {
+    if (g.in_room) {
+        const std::string body = "{\"code\":" + quote(g.code) + "}";
+        (void)mf_api_request("POST", "/mf/lobby/leave", body, 5);
+    }
+    g.in_room = false;
+    g.host = false;
+    g.started = false;
+    g.launch_pending = false;
+    g.local_ready = false;
+    g.auto_ready_sent = false;
+    g.members.clear();
+    g.code.clear();
+    g.relay.clear();
+    g.session = 0;
+    g.max_slots = kMinPlayers;
+    return 0;
+}
+
+int cb_in_lobby(void*) { return g.in_room ? 1 : 0; }
+int cb_is_host(void*) { return g.host ? 1 : 0; }
+int cb_member_count(void*) {
+    return static_cast<int>(g.members.size());
+}
+int cb_member_get(void*, int index, RecompLauncherCNetplayMember* out) {
+    if (!out || index < 0 || index >= static_cast<int>(g.members.size())) return 0;
+    std::memset(out, 0, sizeof(*out));
+    const auto& m = g.members[static_cast<std::size_t>(index)];
+    out->slot = m.slot;
+    std::snprintf(out->display_name, sizeof(out->display_name), "%s", m.name.c_str());
+    std::snprintf(out->account, sizeof(out->account), "%s", m.account.c_str());
+    out->ready = m.ready ? 1 : 0;
+    out->is_host = m.host ? 1 : 0;
+    out->is_local = m.slot == g.seat ? 1 : 0;
+    out->latency_ms = out->is_local ? -1 : 40;
+    return 1;
+}
+int cb_move_member(void*, int, int) { return -1; }
+int cb_local_ready(void*) { return g.local_ready ? 1 : 0; }
+int cb_all_ready(void*) {
+    if (g.members.size() < static_cast<std::size_t>(kMinPlayers)) return 0;
+    if (g.members.size() > static_cast<std::size_t>(g.max_slots)) return 0;
+    for (const auto& m : g.members)
+        if (!m.ready) return 0;
+    return 1;
+}
+int cb_set_ready(void*, int ready) {
+    if (!g.in_room || !ensure_token()) return -1;
+    std::string body =
+        "{\"code\":" + quote(g.code) + ",\"ready\":" +
+        (ready ? "true" : "false");
+    if (ready && !mf_local_skin_bytes().empty()) {
+        constexpr char hex[] = "0123456789abcdef";
+        body += ",\"samus_skin\":\"";
+        body.reserve(body.size() + 2 * mf_local_skin_bytes().size() + 2);
+        for (unsigned char byte : mf_local_skin_bytes()) {
+            body.push_back(hex[byte >> 4]);
+            body.push_back(hex[byte & 15]);
+        }
+        body.push_back('"');
+    }
+    body.push_back('}');
+    const long timeout = mf_local_skin_bytes().size() > 65536 ? 20 : 8;
+    const HttpResponse r = mf_api_request("POST", "/mf/lobby/ready", body, timeout);
+    if (!r.ok()) {
+        g.last_error = error_from(r);
+        return -1;
+    }
+    g.local_ready = ready != 0;
+    for (auto& m : g.members)
+        if (m.slot == g.seat) m.ready = g.local_ready;
+    return 0;
+}
+int cb_request_start(void*, const RecompLauncherCSettings*) {
+    if (!g.in_room || !g.host) return -1;
+    const std::string body = "{\"code\":" + quote(g.code) + "}";
+    const HttpResponse r = mf_api_request("POST", "/mf/lobby/start", body);
+    if (!r.ok()) {
+        g.last_error = error_from(r);
+        return -1;
+    }
+    Value room;
+    std::string err;
+    if (json::parse(r.body, room, &err) && room.flag("started", false)) {
+        g.started = true;
+        g.launch_pending = true;
+        g.seat = std::clamp(static_cast<int>(room.integer("seat", g.seat)),
+                            0, kMaxPlayers - 1);
+        g.max_slots = std::clamp(static_cast<int>(room.integer("max_slots", g.max_slots)),
+                                 kMinPlayers, kMaxPlayers);
+        parse_members(room, g.host, g.seat);
+    }
+    // If the response was incomplete, confirm via the next room poll.
+    g.next_poll_ms = 0;
+    return 0;
+}
+int cb_launch_pending(void*) { return g.launch_pending ? 1 : 0; }
+void cb_clear_launch_pending(void*) { g.launch_pending = false; }
+
+int cb_fill_launch(void*, RecompLauncherCNetplayLaunch* out) {
+    if (!out || !g.in_room || !g.started) return 0;
+    std::memset(out, 0, sizeof(*out));
+    out->enabled = 1;
+    out->local_slot = g.seat;
+    out->input_player = -1;
+    std::snprintf(out->bind_hostport, sizeof(out->bind_hostport), "%s", g.bind_endpoint.c_str());
+    std::snprintf(out->peer_hostport, sizeof(out->peer_hostport), "%s", g.relay.c_str());
+    out->session_id = g.session;
+    out->input_delay = 6;
+    out->input_prediction = 6;
+    // The server compacts seats to 0..N-1 before flipping started, so the
+    // member list is the exact wire-seat set for this match.
+    const int players = std::clamp(static_cast<int>(g.members.size()),
+                                   kMinPlayers, kMaxPlayers);
+    out->max_slots = std::clamp(g.max_slots, kMinPlayers, kMaxPlayers);
+    out->player_count = players;
+    out->occupied_mask = (1u << players) - 1u;
+    out->force_input_relay = 0;
+    out->force_turn = 0;
+    out->rollback = 1;
+    out->lobby_kind = 0;
+    out->is_spectator = 0;
+    out->spectator_wire_slot = 0;
+    out->guest_memcard = 0;
+    out->host_spectates = 0;
+    out->slot_port_valid = 1;
+    for (int seat = 0; seat < players; ++seat)
+        out->slot_port[seat] = seat;
+    return 1;
+}
+
+const char* cb_last_error(void*) { return g.last_error.c_str(); }
+void cb_clear_last_error(void*) { g.last_error.clear(); }
+int cb_input_delay_get(void*) { return 6; }
+int cb_input_delay_set(void*, int) { return 0; }
+int cb_rollback_get(void*) { return 1; }
+int cb_rollback_set(void*, int) { return 0; }
+int cb_input_prediction_get(void*) { return 6; }
+int cb_input_prediction_set(void*, int) { return 0; }
+int cb_lobby_max_slots(void*) { return g.in_room ? g.max_slots : 0; }
+
+RecompLauncherCNetplayCallbacks make_callbacks() {
+    RecompLauncherCNetplayCallbacks c{};
+    c.ctx = &g;
+    c.default_url = cb_default_url;
+    c.set_lobby_url = cb_set_url;
+    c.connect = cb_connect;
+    c.connected = cb_connected;
+    c.pump = cb_pump;
+    c.set_player_name = cb_set_player_name;
+    c.player_name = cb_player_name;
+    c.request_list = cb_request_list;
+    c.list_count = cb_list_count;
+    c.list_get = cb_list_get;
+    c.server_relay_only = [](void*) { return 1; };
+    c.create = cb_create;
+    c.join = cb_join;
+    c.leave = cb_leave;
+    c.in_lobby = cb_in_lobby;
+    c.is_host = cb_is_host;
+    c.member_count = cb_member_count;
+    c.member_get = cb_member_get;
+    c.move_member = cb_move_member;
+    c.local_ready = cb_local_ready;
+    c.all_ready = cb_all_ready;
+    c.set_ready = cb_set_ready;
+    c.request_start = cb_request_start;
+    c.launch_pending = cb_launch_pending;
+    c.clear_launch_pending = cb_clear_launch_pending;
+    c.fill_launch = cb_fill_launch;
+    c.last_error = cb_last_error;
+    c.clear_last_error = cb_clear_last_error;
+    c.input_delay_get = cb_input_delay_get;
+    c.input_delay_set = cb_input_delay_set;
+    c.force_input_relay_get = [] (void*) { return 0; };
+    c.force_input_relay_set = [] (void*, int) { return 0; };
+    c.lobby_max_slots = cb_lobby_max_slots;
+    c.force_turn_get = [] (void*) { return 0; };
+    c.force_turn_set = [] (void*, int) { return 0; };
+    c.rollback_get = cb_rollback_get;
+    c.rollback_set = cb_rollback_set;
+    c.input_prediction_get = cb_input_prediction_get;
+    c.input_prediction_set = cb_input_prediction_set;
+    c.connecting = cb_connecting;
+    c.account_available = cb_account_available;
+    c.account_login_begin = cb_account_login_begin;
+    c.account_state = cb_account_state;
+    c.account_handle = cb_account_handle;
+    c.account_username = cb_account_username;
+    c.account_error = cb_account_error;
+    c.account_sign_out = cb_account_sign_out;
+    c.account_set_handle = cb_account_set_handle;
+    return c;
+}
+
+}  // namespace
+
+// Shared with mf_update.cpp (same HTTPS stack, same trust store).
+bool mf_http_get(const std::string& url, long timeout_seconds, std::string* body,
+                 long* status, std::string* error,
+                 void (*on_bytes)(void* ctx, std::size_t bytes), void* ctx) {
+    t_http_progress = on_bytes;
+    t_http_progress_ctx = ctx;
+    HttpResponse r = http_request("GET", url, "", "", timeout_seconds);
+    t_http_progress = nullptr;
+    t_http_progress_ctx = nullptr;
+    if (body) *body = std::move(r.body);
+    if (status) *status = r.status;
+    if (error) *error = r.error;
+    return r.error.empty() && r.status != 0;
+}
+
+void mf_download_peer_skins() {
+    mf_clear_peer_skins();
+    for (const auto& member : g.members) {
+        if (member.slot < 0 || member.slot >= kMaxPlayers || member.slot == g.seat ||
+            !member.has_skin) continue;
+        const auto result = mf_api_request("GET", "/mf/lobby/samus-skin?code=" + g.code +
+            "&seat=" + std::to_string(member.slot), {}, 12, MfSkinPack::max_bytes);
+        MfSkinPack pack;
+        if (result.ok() && pack.load(result.body))
+            mf_set_peer_skin(static_cast<unsigned>(member.slot), std::move(pack));
+        else
+            std::fprintf(stderr, "[mf] could not load player %d's Samus skin\n", member.slot + 1);
+    }
+}
+
+const char* mf_app_version() { return kVersion; }
+
+void mf_configure_updater(RecompLauncherCGameInfo& gi, const std::filesystem::path& directory);
+
+int mf_configure_netplay(RecompLauncherCGameInfo& gi,
+                         const gbarecomp::RunOptions& opts,
+                         const std::string& directory) {
+    if (!opts.netplay) return -1;
+    g.directory = std::filesystem::path(directory.empty() ? std::filesystem::current_path().string() : directory);
+    g.store_path = g.directory / "online.json";
+    load_store();
+    g.callbacks = make_callbacks();
+    gi.netplay = &g.callbacks;
+    mf_configure_updater(gi, g.directory);
+    gi.netplay_supported = 1;
+    std::fprintf(stderr, "[mf] online backend ready (account=%s)\n",
+                 g.account_state == RECOMP_LAUNCHER_ACCOUNT_SIGNED_IN
+                     ? "signed-in" : "guest");
+    return 0;
+}
+
+}  // namespace gbarecomp_seam

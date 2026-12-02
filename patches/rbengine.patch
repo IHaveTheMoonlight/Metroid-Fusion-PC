@@ -1,0 +1,234 @@
+diff --git a/include/retcomm_rbengine/snap_ring.h b/include/retcomm_rbengine/snap_ring.h
+index 3368f64..3ed812b 100644
+--- a/include/retcomm_rbengine/snap_ring.h
++++ b/include/retcomm_rbengine/snap_ring.h
+@@ -56,8 +56,16 @@ int      rbe_snap_ring_has(const RbeSnapRing *r, uint32_t tick);
+ /* Take ownership of data on success (caller must not free). Overwrites an
+  * existing entry for the same tick. */
+ int rbe_snap_ring_store(RbeSnapRing *r, uint32_t tick, uint8_t *data, size_t size);
++/* Copy a body and optional prefix. Inputs must be outside the ring. Storage
++ * can be reused after eviction or drop_after and is freed by clear/destroy. */
++int rbe_snap_ring_store_copy(RbeSnapRing *r, uint32_t tick,
++                             const uint8_t *prefix, size_t prefix_size,
++                             const uint8_t *body, size_t body_size);
+ 
+ const uint8_t *rbe_snap_ring_peek(const RbeSnapRing *r, uint32_t tick, size_t *size_out);
++/* Newest snapshot at or before max_tick, with the same lifetime as peek. */
++const uint8_t *rbe_snap_ring_peek_floor(const RbeSnapRing *r, uint32_t max_tick,
++                                       uint32_t *tick_out, size_t *size_out);
+ 
+ /* Serialize via vtable then store. */
+ int rbe_snap_ring_save(RbeSnapRing *r, uint32_t tick, const RbeSnapVTable *vt);
+diff --git a/src/snap/rbe_snap_ring.c b/src/snap/rbe_snap_ring.c
+index 24ca679..64fc2cd 100644
+--- a/src/snap/rbe_snap_ring.c
++++ b/src/snap/rbe_snap_ring.c
+@@ -8,6 +8,7 @@ typedef struct RbeSnapSlot {
+     uint32_t tick;
+     uint8_t *data;
+     size_t   size;
++    size_t   reusable_capacity;
+ } RbeSnapSlot;
+ 
+ struct RbeSnapRing {
+@@ -22,6 +23,7 @@ static void slot_clear(RbeSnapSlot *s)
+     free(s->data);
+     s->data = NULL;
+     s->size = 0;
++    s->reusable_capacity = 0;
+     s->tick = 0;
+     s->valid = 0;
+ }
+@@ -92,66 +94,76 @@ int rbe_snap_ring_has(const RbeSnapRing *r, uint32_t tick)
+     return find_slot(r, tick) >= 0;
+ }
+ 
+-int rbe_snap_ring_store(RbeSnapRing *r, uint32_t tick, uint8_t *data, size_t size)
++static uint32_t slot_for_store(const RbeSnapRing *r, uint32_t tick)
+ {
+-    int existing;
+-    RbeSnapSlot *s;
+-    if (!r || !data || !size)
+-        return 0;
+-
+-    existing = find_slot(r, tick);
+-    if (existing >= 0) {
+-        s = &r->slots[existing];
+-        free(s->data);
+-        s->data = data;
+-        s->size = size;
+-        s->tick = tick;
+-        s->valid = 1;
+-        return 1;
+-    }
++    const int existing = find_slot(r, tick);
++    if (existing >= 0)
++        return (uint32_t)existing;
+ 
+     if (r->count < r->depth) {
+-        uint32_t i;
+-        for (i = 0; i < r->depth; i++) {
++        for (uint32_t i = 0; i < r->depth; ++i) {
+             uint32_t idx = (r->head + i) % r->depth;
+-            if (!r->slots[idx].valid) {
+-                s = &r->slots[idx];
+-                s->data = data;
+-                s->size = size;
+-                s->tick = tick;
+-                s->valid = 1;
+-                r->count++;
+-                r->head = (idx + 1u) % r->depth;
+-                return 1;
+-            }
++            if (!r->slots[idx].valid)
++                return idx;
+         }
+     }
+ 
+-    {
+-        uint32_t i;
+-        int victim = -1;
+-        uint32_t oldest = 0xffffffffu;
+-        for (i = 0; i < r->depth; i++) {
+-            if (!r->slots[i].valid)
+-                continue;
+-            if (r->slots[i].tick <= oldest) {
+-                oldest = r->slots[i].tick;
+-                victim = (int)i;
+-            }
+-        }
+-        if (victim < 0) {
+-            free(data);
++    uint32_t victim = 0;
++    for (uint32_t i = 1; i < r->depth; ++i) {
++        if (r->slots[i].tick <= r->slots[victim].tick)
++            victim = i;
++    }
++    return victim;
++}
++
++static void commit_slot(RbeSnapRing *r, uint32_t idx, uint32_t tick, size_t size)
++{
++    RbeSnapSlot *s = &r->slots[idx];
++    if (!s->valid || s->tick != tick)
++        r->head = (idx + 1u) % r->depth;
++    if (!s->valid)
++        ++r->count;
++    s->size = size;
++    s->tick = tick;
++    s->valid = 1;
++}
++
++int rbe_snap_ring_store(RbeSnapRing *r, uint32_t tick, uint8_t *data, size_t size)
++{
++    if (!r || !data || !size)
++        return 0;
++    const uint32_t idx = slot_for_store(r, tick);
++    RbeSnapSlot *s = &r->slots[idx];
++    free(s->data);
++    s->data = data;
++    s->reusable_capacity = 0;
++    commit_slot(r, idx, tick, size);
++    return 1;
++}
++
++int rbe_snap_ring_store_copy(RbeSnapRing *r, uint32_t tick,
++                             const uint8_t *prefix, size_t prefix_size,
++                             const uint8_t *body, size_t body_size)
++{
++    if (!r || !body || !body_size || (prefix_size && !prefix) ||
++        prefix_size > SIZE_MAX - body_size)
++        return 0;
++
++    const size_t size = prefix_size + body_size;
++    const uint32_t idx = slot_for_store(r, tick);
++    RbeSnapSlot *s = &r->slots[idx];
++    if (s->reusable_capacity < size) {
++        uint8_t *storage = (uint8_t *)realloc(s->data, size);
++        if (!storage)
+             return 0;
+-        }
+-        s = &r->slots[victim];
+-        free(s->data);
+-        s->data = data;
+-        s->size = size;
+-        s->tick = tick;
+-        s->valid = 1;
+-        r->head = ((uint32_t)victim + 1u) % r->depth;
+-        return 1;
++        s->data = storage;
++        s->reusable_capacity = size;
+     }
++    if (prefix_size)
++        memcpy(s->data, prefix, prefix_size);
++    memcpy(s->data + prefix_size, body, body_size);
++    commit_slot(r, idx, tick, size);
++    return 1;
+ }
+ 
+ const uint8_t *rbe_snap_ring_peek(const RbeSnapRing *r, uint32_t tick, size_t *size_out)
+@@ -167,6 +179,25 @@ const uint8_t *rbe_snap_ring_peek(const RbeSnapRing *r, uint32_t tick, size_t *s
+     return r->slots[idx].data;
+ }
+ 
++const uint8_t *rbe_snap_ring_peek_floor(const RbeSnapRing *r, uint32_t max_tick,
++                                       uint32_t *tick_out, size_t *size_out)
++{
++    const RbeSnapSlot *best = NULL;
++    uint32_t i;
++    if (r) {
++        for (i = 0; i < r->depth; ++i) {
++            const RbeSnapSlot *slot = &r->slots[i];
++            if (slot->valid && slot->tick <= max_tick && (!best || slot->tick > best->tick))
++                best = slot;
++        }
++    }
++    if (tick_out)
++        *tick_out = best ? best->tick : 0u;
++    if (size_out)
++        *size_out = best ? best->size : 0u;
++    return best ? best->data : NULL;
++}
++
+ int rbe_snap_ring_save(RbeSnapRing *r, uint32_t tick, const RbeSnapVTable *vt)
+ {
+     uint8_t *data = NULL;
+@@ -212,7 +243,10 @@ uint32_t rbe_snap_ring_drop_after(RbeSnapRing *r, uint32_t tick)
+         if (!r->slots[i].valid)
+             continue;
+         if (r->slots[i].tick > tick) {
+-            slot_clear(&r->slots[i]);
++            if (r->slots[i].reusable_capacity)
++                r->slots[i].valid = 0;
++            else
++                slot_clear(&r->slots[i]);
+             if (r->count)
+                 r->count--;
+             n++;
+diff --git a/tests/snap_ring_test.c b/tests/snap_ring_test.c
+index 9f67a1c..75d9504 100644
+--- a/tests/snap_ring_test.c
++++ b/tests/snap_ring_test.c
+@@ -83,6 +83,22 @@ int main(void)
+     CHECK(rbe_snap_ring_count(r) == 0u, "clear");
+     rbe_snap_ring_destroy(r);
+ 
++    r = rbe_snap_ring_create(1);
++    const uint8_t prefix[] = {1, 2};
++    const uint8_t body[] = {3, 4};
++    CHECK(rbe_snap_ring_store_copy(r, 20, prefix, 2, body, 2), "copy joined snapshot");
++    peek = rbe_snap_ring_peek(r, 20, &n);
++    CHECK(peek && n == 4 && memcmp(peek, "\x01\x02\x03\x04", 4) == 0, "copied bytes");
++    CHECK(rbe_snap_ring_drop_after(r, 19) == 1, "drop copied snapshot");
++    CHECK(!rbe_snap_ring_has(r, 20), "dropped snapshot is invisible");
++    CHECK(rbe_snap_ring_store_copy(r, 21, NULL, 0, body, 2), "reuse dropped storage");
++    CHECK(rbe_snap_ring_peek(r, 21, &n) == peek && n == 2, "same allocation after drop");
++    CHECK(rbe_snap_ring_store_copy(r, 22, prefix, 2, body, 2), "reuse evicted storage");
++    CHECK(rbe_snap_ring_peek(r, 22, &n) == peek && n == 4, "same allocation after eviction");
++    CHECK(!rbe_snap_ring_store_copy(r, 23, prefix, SIZE_MAX, body, 2), "reject length overflow");
++    CHECK(rbe_snap_ring_has(r, 22) && rbe_snap_ring_count(r) == 1, "failed store preserves history");
++    rbe_snap_ring_destroy(r);
++
+     r = rbe_snap_ring_create(0);
+     CHECK(r != NULL && rbe_snap_ring_depth(r) == RBE_SNAP_RING_DEFAULT_DEPTH,
+           "create(0) uses default depth");

@@ -1,0 +1,23 @@
+[game]
+name = "GBA BIOS (Open)"
+short_name = "gba_bios"
+[program]
+name = "GBA BIOS (Open)"
+id = "BIOS"
+load_address = 0x00000000
+size = 0x00004000
+entry_pc = 0x00000000
+codegen_shards = 2
+static_resume_all = true
+[identity]
+sha1 = "598c0b2c6c5d15bbba218773574c9e7856d141f3"
+[bios]
+sha1 = "598c0b2c6c5d15bbba218773574c9e7856d141f3"
+
+# The IRQ trampoline at 0x20 loads the user handler and returns through LR
+# (set to 0x30), but the finder split the body at 0x30. Seed the return path
+# so the user IRQ handler can return natively.
+[[extra_func]]
+addr = 0x00000030
+mode = "arm"
+name = "bios_irq_return"

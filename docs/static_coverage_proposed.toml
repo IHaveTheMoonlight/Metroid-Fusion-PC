@@ -1,0 +1,217 @@
+# ============================================================================
+# PROPOSAL — NOT APPLIED — REQUIRES HUMAN REVIEW
+# ============================================================================
+# File:    docs/static_coverage_proposed.toml
+# Game:    Metroid Fusion (USA), AMTE, SHA-1
+#          ca33f4348c2c05dd330d37b97e2c5a69531dfe87
+# Author:  static-coverage analysis, 2026-11-24
+#
+# This file is NOT auto-merged and has NOT been written into game.toml.
+# It is a *replacement block* for the 0x0300xxxx entries currently in
+# game.toml. Before merging, remove the existing [[code_copy]],
+# [[extra_func]] and [[resume_range]] entries whose sound sources point at
+# 0x08003ECC / 0x08003D78 / 0x08003E1C and whose modes are "arm":
+# those decode the THUMB veneer bytes as ARM and do not run correctly.
+# See docs/STATIC_COVERAGE.md §4 and §7.
+#
+# Validation (clean base with no 0x0300xxxx entries + symbols overlay +
+# this file):
+#   22,859 functions (baseline 22,809; +50)
+#   191,435 dispatch entries (baseline 190,820; +615)
+#   no duplicate (addr, host) dispatch entries in the copied ranges
+#   0x08004A3C emitted via the sMusicCommandFunctionPointers jump table
+# ============================================================================
+
+# ----------------------------------------------------------------------------
+# 1. IWRAM IRQ dispatcher
+#    src/init_helpers.c: LoadInterruptCode()
+#    DmaTransfer(3, InterruptCode, gInterruptCode, sizeof(gInterruptCode), 16)
+#    ROM source: asm/intr_main.s, InterruptCode @ 0x08000104 (ARM)
+#    IWRAM: gInterruptCode @ 0x03000BE8, 0x200 bytes DMA'd.
+#    Only 0x12C bytes are executable (the routine and its literal pool end at
+#    ROM 0x08000230); the trailing 0xD4 bytes are the start of AgbMain.
+#    Scoping `size` to the executable extent keeps any future finder walk or
+#    resume expansion out of AgbMain. (In the current finder, 0x12C and 0x200
+#    happen to produce the same 73 dispatch entries.)
+# ----------------------------------------------------------------------------
+[[code_copy]]
+runtime_start = 0x03000BE8
+source_start  = 0x08000104
+size          = 0x0000012C
+name          = "gInterruptCode"
+note          = "LoadInterruptCode DMA of ROM 0x08000104; executable extent 0x12C, although the DMA writes 0x200 bytes"
+
+[[extra_func]]
+addr = 0x03000BE8
+mode = "arm"
+name = "gInterruptCode_entry"
+note = "IWRAM copy of ROM InterruptCode @ 0x08000104"
+
+[[extra_func]]
+addr = 0x03000CE4
+mode = "arm"
+name = "gInterruptCode_irq_return"
+note = "IRQ return PC from InterruptCode+0xFC (ROM 0x08000200); the generated host is split at 0x03000CD8, so static_resume_all does not synthesize this entry"
+
+# ----------------------------------------------------------------------------
+# 2. IWRAM software mixer A
+#    src/audio_wrappers.c: InitializeAudio()
+#    DMA3_COPY_16(CallSoundCodeA, gSoundCodeA, sizeof(gSoundCodeA) / 2)
+#    ROM source starts at the THUMB veneer CallSoundCodeA @ 0x08003EBC.
+#    The ARM mixer SoundCodeA is 0x10 bytes later, at 0x08003ECC
+#    (IWRAM 0x03003668). Size 0x658 ends exactly at CallGetNoteFrequency
+#    (ROM 0x08004514).
+# ----------------------------------------------------------------------------
+[[code_copy]]
+runtime_start = 0x03003658
+source_start  = 0x08003EBC
+size          = 0x00000658
+name          = "gSoundCodeA"
+note          = "InitializeAudio DMA of CallSoundCodeA (THUMB veneer) + SoundCodeA (ARM mixer)"
+
+[[extra_func]]
+addr = 0x03003658
+mode = "thumb"
+name = "gSoundCodeA_veneer"
+note = "IWRAM copy of ROM CallSoundCodeA @ 0x08003EBC; this address is THUMB, not ARM"
+
+# The ARM mixer at 0x03003668 is discovered automatically from the veneer's
+# `add r4,pc,#0; bx r4`. Kept commented so it does not add a second seed:
+# [[extra_func]]
+# addr = 0x03003668
+# mode = "arm"
+# name = "gSoundCodeA_mixer"
+# note = "IWRAM copy of ROM SoundCodeA @ 0x08003ECC (veneer target)"
+
+# ----------------------------------------------------------------------------
+# 3. IWRAM software mixer B
+#    DMA3_COPY_16(CallSoundCodeB, gSoundCodeB, sizeof(gSoundCodeB) / 2)
+#    THUMB veneer @ 0x08003D68, ARM SoundCodeB @ 0x08003D78 (+0x10).
+#    Size 0xA4 ends exactly at CallSoundCodeC (ROM 0x08003E0C).
+# ----------------------------------------------------------------------------
+[[code_copy]]
+runtime_start = 0x03003CB4
+source_start  = 0x08003D68
+size          = 0x000000A4
+name          = "gSoundCodeB"
+note          = "InitializeAudio DMA of CallSoundCodeB (THUMB veneer) + SoundCodeB (ARM mixer)"
+
+[[extra_func]]
+addr = 0x03003CB4
+mode = "thumb"
+name = "gSoundCodeB_veneer"
+note = "IWRAM copy of ROM CallSoundCodeB @ 0x08003D68; this address is THUMB, not ARM"
+
+# [[extra_func]]
+# addr = 0x03003CC4
+# mode = "arm"
+# name = "gSoundCodeB_mixer"
+# note = "IWRAM copy of ROM SoundCodeB @ 0x08003D78 (veneer target)"
+
+# ----------------------------------------------------------------------------
+# 4. IWRAM software mixer C
+#    DMA3_COPY_16(CallSoundCodeC, gSoundCodeC, sizeof(gSoundCodeC) / 2)
+#    THUMB veneer @ 0x08003E0C, ARM SoundCodeC @ 0x08003E1C (+0x10).
+#    Size 0xB0 ends exactly at CallSoundCodeA (ROM 0x08003EBC).
+# ----------------------------------------------------------------------------
+[[code_copy]]
+runtime_start = 0x03003D5C
+source_start  = 0x08003E0C
+size          = 0x000000B0
+name          = "gSoundCodeC"
+note          = "InitializeAudio DMA of CallSoundCodeC (THUMB veneer) + SoundCodeC (ARM mixer)"
+
+[[extra_func]]
+addr = 0x03003D5C
+mode = "thumb"
+name = "gSoundCodeC_veneer"
+note = "IWRAM copy of ROM CallSoundCodeC @ 0x08003E0C; this address is THUMB, not ARM"
+
+# [[extra_func]]
+# addr = 0x03003D6C
+# mode = "arm"
+# name = "gSoundCodeC_mixer"
+# note = "IWRAM copy of ROM SoundCodeC @ 0x08003E1C (veneer target)"
+
+# ----------------------------------------------------------------------------
+# 5. New-file-intro HBlank handler
+#    src/new_file_intro.c:
+#      DMA3_COPY_32(NewFileIntroSamusGettingCuredNervousSystemHblank,
+#                   CUTSCENE_DATA.hBlankCode,
+#                   sizeof(CUTSCENE_DATA.hBlankCode) / sizeof(u32));
+#      CUTSCENE_DATA.hBlankCodePointer = CUTSCENE_DATA.hBlankCode + 1;
+#    CUTSCENE_DATA.hBlankCode is gNonGameplayRam + 0x4EC = 0x03001970.
+#    The ROM function is 0x20 bytes (0x0808C9CC..0x0808C9EC); the DMA
+#    copies 0x50 bytes, but the rest is the next ROM function and is
+#    never executed from RAM. Using 0x20 avoids decoding that neighbour.
+# ----------------------------------------------------------------------------
+[[code_copy]]
+runtime_start = 0x03001970
+source_start  = 0x0808C9CC
+size          = 0x00000020
+name          = "gCutsceneHBlankCode"
+note          = "NewFileIntroSamusGettingCuredNervousSystemInit DMA of CUTSCENE_DATA.hBlankCode (gNonGameplayRam + 0x4EC)"
+
+[[extra_func]]
+addr = 0x03001970
+mode = "thumb"
+name = "gCutsceneHBlankCode_entry"
+note = "HBlank callback CUTSCENE_DATA.hBlankCode + 1; IWRAM copy of ROM 0x0808C9CC"
+
+# ----------------------------------------------------------------------------
+# 6. MIDI command dispatch table — covers the missed 0x08004A3C (GOTO)
+#    src/data/audio.c: const MusicFunc_T sMusicCommandFunctionPointers[30]
+#    Consumed by UpdateTrack (0x08001860):
+#      ldr r0,=0x080A5698; ... ldr r1,[r1]; bl __call_via_r1
+#    Entry 0 (FINE=0xB1) is 0x080021F1; entry 1 (GOTO=0xB2) is
+#    0x08004A3C (0x08004A3D with the THUMB bit); entry 2 (PATT=0xB3) is
+#    0x08004A7C. All 30 targets are THUMB.
+#
+#    Preferred over a single [[extra_func]] because it covers the whole
+#    switch and documents the boundary. If a jump table is undesirable,
+#    the minimal fallback is:
+#      [[extra_func]]
+#      addr = 0x08004A3C
+#      mode = "thumb"
+#      name = "AudioCommand_Goto"
+# ----------------------------------------------------------------------------
+[[jump_table]]
+addr         = 0x080A5698
+stride       = 4
+count        = 30
+format       = "abs32"
+entries_mode = "auto"
+name         = "sMusicCommandFunctionPointers"
+note         = "30 MIDI command handlers indexed by UpdateTrack; entry 1 is 0x08004A3C (AudioCommand_Goto)"
+
+# ============================================================================
+# OPTIONAL STOPGAP — NOT INCLUDED ABOVE, NOT RECOMMENDED
+# ============================================================================
+# 0x03007D10, 0x03007D1C, 0x03007D24, 0x03007D28, 0x03007D60,
+# 0x03007D64 and 0x03007D7C are NOT IRQ helpers and are NOT fixed IWRAM
+# code copies. They are stack-resident copies of SramCheckInternal:
+#
+#   src/sram/sram.c: SramCheck() copies 0x30 bytes of SramCheckInternal
+#   (ROM 0x08004C94) into a local `u16 code[0x60]` and calls code + 1.
+#   The destination is SP-relative, so its address changes with call depth
+#   (0x03007D10 in one SramCheck frame, 0x03007D24/0x60/... in another).
+#
+# A fixed [[extra_func]] + source_addr is syntactically valid for one
+# observed placement, for example:
+#
+# [[extra_func]]
+# addr = 0x03007D10
+# mode = "thumb"
+# source_addr = 0x08004C94
+# name = "ram_SramCheckInternal_7D10"
+# note = "observed SramCheck stack copy; placement is SP-dependent"
+#
+# But the same address can hold a different frame's data on another call
+# path; a wrong static host would execute SramCheckInternal bytes where the
+# guest did not copy them. The observed placements are also run-dependent
+# (0x03007D1C appeared in one 19k run and not in another). Leave these
+# interpreter-bridged until the recompiler/runtime can recognise stack
+# copies dynamically; the measured cost is one SramCheckInternal loop,
+# dominated by the 0x7E00-byte compare at 0x03007D60 (about 3 x 10^5
+# interpreted instructions per full save verification, not per frame).
+# ============================================================================

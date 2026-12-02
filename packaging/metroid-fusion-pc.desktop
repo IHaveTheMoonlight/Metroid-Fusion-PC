@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Metroid Fusion PC
+GenericName=Metroid Fusion Recompilation
+Comment=Experimental PC recompilation of Metroid Fusion (USA)
+Exec=MetroidFusionPC
+Icon=metroid-fusion-pc
+Terminal=false
+Categories=Game;Emulator;
+Keywords=metroid;fusion;gba;recomp;
+StartupWMClass=MetroidFusionPC
