@@ -143,32 +143,6 @@ is uploaded to the site.
 
 `build/`, `dist/`, `.deps/` and `refs/` are gitignored.
 
-## Releasing an update
-
-The launcher updates itself from `latest.json` on the site (see
-[`src/mf_update.cpp`](src/mf_update.cpp)). To ship a new version:
-
-1. Bump `kVersion` in `src/mf_netplay.cpp`, the `Version` line in
-   [`packaging/README-WINDOWS.md`](packaging/README-WINDOWS.md), and add a
-   `## x.y.z — date` section to [`CHANGELOG.md`](CHANGELOG.md). The changelog
-   lines become the launcher's "What's new" list.
-2. `./tools/build_windows.sh`, then `python3 tools/make_release.py`. It writes
-   `dist/release/<version>/` with the per-file tree, `latest.json` and the
-   versioned zip, all from the same `dist/windows` tree. The release step
-   refuses to overwrite an existing version; bump the version or pass
-   `--force` for a deliberate local retry.
-3. Upload `files/` to `/srv/uwucammie/downloads/metroid-fusion/releases/<version>/files/`
-   and the zip to `.../metroid-fusion/downloads/`, then check the hashes on
-   the server.
-4. Update `site/metroid-fusion/index.html` (version, zip link, hash,
-   changelog) and deploy it.
-5. Copy `latest.json` to `.../metroid-fusion/downloads/latest.json` **last**.
-   That flip is what players' launchers see; restoring the previous file
-   rolls the update back.
-
-Set `MF_UPDATE_URL` to test against a local server, or `MF_NO_UPDATE_CHECK=1`
-to skip the check.
-
 ## Linux development build
 
 The Linux build is only a development tool for this Windows release. It needs
