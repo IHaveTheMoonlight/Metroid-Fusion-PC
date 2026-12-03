@@ -20,7 +20,10 @@ any package produced from it. The user must supply their own legally obtained
 | **SDL2** | Sam Lantinga and contributors, https://libsdl.org | zlib | Window, input, audio and file-dialog backend. Dynamically linked as a system library; not bundled in the Linux package. Full text: `licenses/SDL2-ZLIB.txt`. |
 | **Dear ImGui** | Omar Cornut and contributors, https://github.com/ocornut/imgui | MIT | Immediate-mode UI used by the launcher and runtime overlays. Copyright (c) 2014-2025 Omar Cornut. Full text: `licenses/DEAR-IMGUI-MIT.txt`. |
 | **toml++** | Mark Gillard, https://github.com/marzer/tomlplusplus | MIT | TOML parser used for `game.toml` and launcher settings. Full text: `licenses/TOMLPLUSPLUS-MIT.txt`. |
+| **stb_vorbis** | Sean Barrett and contributors, https://github.com/nothings/stb | Public Domain / MIT | OGG Vorbis decoder used by the custom-music preview and runtime overlay. The bundled `src/stb_vorbis.c` carries its own public-domain/MIT header. |
 | **Lato** | Łukasz Dziedzic | SIL Open Font License 1.1 | Launcher UI font. |
+| **Rajdhani** | Indian Type Foundry, https://github.com/google/fonts/tree/main/ofl/rajdhani | SIL Open Font License 1.1 | Launcher body font (Navigation Room theme). Full text: `assets/fonts/Rajdhani-OFL.txt`. |
+| **Share Tech Mono** | Carrois Type Design (Ralph du Carrois), https://github.com/google/fonts/tree/main/ofl/sharetechmono | SIL Open Font License 1.1 | Launcher heading and tagline font. Full text: `assets/fonts/ShareTechMono-OFL.txt`. |
 | **Noto Sans Symbols 2** / **Noto Color Emoji flags** | The Noto Project Authors | SIL Open Font License 1.1 | Symbol fallback and flag sheet. |
 | **OpenMoji** | OpenMoji Project | CC BY-SA 4.0 | Emoji fallback glyphs. |
 | **libcurl** | Daniel Stenberg and contributors, https://curl.se | curl license | Optional runtime dependency used by the launcher's netplay support. Dynamically linked; not bundled. |

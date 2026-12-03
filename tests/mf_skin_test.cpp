@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <vector>
 
@@ -22,6 +23,7 @@
 } } while (0)
 
 bool mf_has_usa_coop_layout(const std::uint8_t*, std::size_t) { return true; }
+bool mf_is_usa_debug_rom(const std::uint8_t*, std::size_t) { return false; }
 void mf_widescreen_init(std::uint32_t, std::uint32_t) {}
 void mf_widescreen_frame(const gbarecomp::ExtendedViewFrameInfo*) {}
 void mf_widescreen_register_bus(gba::GbaBus*) {}
@@ -657,5 +659,27 @@ int main() {
     CHECK(std::equal(blue.begin(), blue.end(), hi_coop.begin() + (64 * 480 + 161) * 3));
     CHECK(session->save_state() == before);
     gba::clear_hires_obj_presentation();
+
+    if (const char* pack_path = std::getenv("MF_TEST_SKIN_PACK")) {
+        if (pack_path[0]) {
+            std::ifstream f(pack_path, std::ios::binary | std::ios::ate);
+            CHECK(static_cast<bool>(f));
+            const auto size = f.tellg();
+            CHECK(size > 0);
+            std::string bytes(static_cast<std::size_t>(size), '\0');
+            f.seekg(0);
+            CHECK(static_cast<bool>(f.read(bytes.data(), size)));
+            MfSkinPack pack;
+            CHECK(pack.load(bytes));
+            CHECK(pack.scale() >= 1 && pack.scale() <= 4);
+            CHECK(pack.find(MfSkinPack::palette_key | palette) != nullptr);
+            if (pack.find(tile) != nullptr) {
+                CHECK(pack.find_1x(tile) != nullptr);
+            }
+            std::printf("External skin pack loaded: %zu bytes, %ux\n",
+                        bytes.size(), pack.scale());
+        }
+    }
+
     std::puts("Samus skins: 1x MFS1 & 2x/3x/4x MFS2 hi-res sprites, occlusion, and co-op verified");
 }

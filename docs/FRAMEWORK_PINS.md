@@ -86,3 +86,4 @@ uses the local framework working trees. See `dist/release/1.2.26/latest.json`
 for the shipped file hashes.
 
 1.3.3 includes recomp-ui commit `a6732d8` for two- to four-player GBA lobbies.
+1.3.4 adds the Custom Sprites launcher surface and the matching `RecompLauncherCSprites` seam fields in the local GBARecomp/recomp-ui working trees.

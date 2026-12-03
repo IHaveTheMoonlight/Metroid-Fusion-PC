@@ -57,6 +57,17 @@ void decoder_bounds() {
     CHECK(!decode_lz77_map(overlap.data(), 5, 8, out));
 }
 
+void wide_obj_x_range() {
+    const auto previous_scene = g_scene;
+    g_scene.valid = true;
+    int out = 0;
+    CHECK(wide_obj_x_provider(0x100, &out) == 1 && out == 0x100);
+    CHECK(wide_obj_x_provider(0x11F, &out) == 1 && out == 0x11F);
+    CHECK(wide_obj_x_provider(0x0FF, &out) == 0);
+    CHECK(wide_obj_x_provider(0x120, &out) == 0);
+    g_scene = previous_scene;
+}
+
 void room_edge_fill() {
     BgState bg;
     bg.enabled = bg.authenticated = true;
@@ -462,6 +473,7 @@ void real_fog_assets(const char* path) {
 int main(int argc, char** argv) {
     decoder_bounds();
     water_ring_authentication();
+    wide_obj_x_range();
     room_edge_fill();
     wrapped_layer_authentication();
     hud_placement();

@@ -1,5 +1,6 @@
 #include "launcher_seam.h"
 #include "launcher_ini.h"
+#include "mf_options.h"
 
 void game_write_launcher_setting(const char* path, const char* key,
                                  const char* value) {
@@ -8,5 +9,9 @@ void game_write_launcher_setting(const char* path, const char* key,
 
 int game_launcher_preboot(std::vector<std::string>& args,
                          const gbarecomp::RunOptions& options) {
+    mf_options_init(args.empty() ? nullptr : args[0].c_str());
+    int option_count = 0;
+    const RecompLauncherCGameOption* game_options = mf_game_options(&option_count);
+    gbarecomp_seam::set_launcher_game_options(game_options, option_count);
     return gbarecomp_launcher_preboot(args, options);
 }

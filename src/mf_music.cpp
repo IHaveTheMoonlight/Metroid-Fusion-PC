@@ -1,0 +1,502 @@
+// mf_music.cpp - launcher-facing custom music/SFX list and music.ini persistence.
+//
+// Playback lives in mf_music_playback.cpp so the launcher-only test targets do
+// not need the Vorbis decoder or guest-bus symbols.
+
+#include "mf_music.h"
+
+#include <array>
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <SDL.h>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
+#include "recomp_launcher.h"
+
+#define STB_VORBIS_HEADER_ONLY
+#include "stb_vorbis.c"
+
+namespace {
+
+
+std::array<std::string, MF_MUSIC_TRACK_COUNT> g_paths;
+bool g_loaded = false;
+
+const char* ini_path() { return "music.ini"; }
+
+std::string trim(std::string s) {
+    if (s.size() >= 3 && static_cast<unsigned char>(s[0]) == 0xEF &&
+        static_cast<unsigned char>(s[1]) == 0xBB &&
+        static_cast<unsigned char>(s[2]) == 0xBF)
+        s.erase(0, 3);
+    std::size_t begin = 0;
+    while (begin < s.size() &&
+           std::isspace(static_cast<unsigned char>(s[begin])))
+        ++begin;
+    std::size_t end = s.size();
+    while (end > begin &&
+           std::isspace(static_cast<unsigned char>(s[end - 1])))
+        --end;
+    s = s.substr(begin, end - begin);
+    if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') ||
+                          (s.front() == '\'' && s.back() == '\''))) {
+        s = s.substr(1, s.size() - 2);
+    }
+    return s;
+}
+
+void load_locked() {
+    if (g_loaded) return;
+    g_loaded = true;
+    for (auto& path : g_paths) path.clear();
+
+    std::FILE* f = std::fopen(ini_path(), "r");
+    if (!f) return;
+    char line[2048];
+    bool in_music = false;
+    while (std::fgets(line, sizeof(line), f)) {
+        std::string text = trim(line);
+        if (text.empty() || text[0] == ';' || text[0] == '#') continue;
+        if (text.front() == '[' && text.back() == ']') {
+            in_music = text == "[Music]";
+            continue;
+        }
+        if (!in_music) continue;
+        const std::size_t eq = text.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = trim(text.substr(0, eq));
+        if (key.empty() ||
+            !std::all_of(key.begin(), key.end(),
+                         [](unsigned char c) { return std::isdigit(c) != 0; }))
+            continue;
+        const long index = std::strtol(key.c_str(), nullptr, 10);
+        if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) continue;
+        std::string value = trim(text.substr(eq + 1));
+        if (!value.empty()) g_paths[static_cast<std::size_t>(index)] = value;
+    }
+    std::fclose(f);
+}
+
+void save_locked() {
+    std::FILE* f = std::fopen(ini_path(), "w");
+    if (!f) return;
+    std::fputs("; Metroid Fusion custom music and sound effect replacements.\n", f);
+    std::fputs("; Keys are sound ids: 0-99 songs, 100-744 sound effects.\n", f);
+    std::fputs("; OGG Vorbis (.ogg) is the recommended format.\n", f);
+    std::fputs("[Music]\n", f);
+    for (int i = 0; i < MF_MUSIC_TRACK_COUNT; ++i) {
+        const std::string& path = g_paths[static_cast<std::size_t>(i)];
+        if (path.empty()) continue;
+        std::fprintf(f, "%d = %s\n", i, path.c_str());
+    }
+    std::fclose(f);
+}
+
+SDL_AudioDeviceID g_preview_device = 0;
+int g_preview_track = -1;
+std::string g_rom_hint;
+std::atomic<int> g_preview_pending{-1};
+std::atomic<int> g_preview_ready{-1};
+std::atomic<bool> g_preview_cancel{false};
+std::atomic<std::uintptr_t> g_preview_process{0};
+std::thread g_preview_thread;
+
+std::string read_first_line(const char* path) {
+    std::FILE* f = std::fopen(path, "r");
+    if (!f) return {};
+    char line[1024] = {};
+    if (!std::fgets(line, sizeof(line), f)) {
+        std::fclose(f);
+        return {};
+    }
+    std::fclose(f);
+    std::string text = trim(line);
+    return text;
+}
+
+std::string exe_dir() {
+#if defined(_WIN32)
+    char path[MAX_PATH * 4] = {};
+    const DWORD n = GetModuleFileNameA(nullptr, path, sizeof(path));
+    if (n > 0 && n < sizeof(path)) {
+        std::error_code ec;
+        const std::filesystem::path p(path);
+        return p.has_parent_path() ? p.parent_path().string()
+                                   : std::filesystem::current_path(ec).string();
+    }
+#endif
+    std::error_code ec;
+    return std::filesystem::current_path(ec).string();
+}
+
+std::string preview_cache_path(int index) {
+    char name[64];
+    std::snprintf(name, sizeof(name), "track_%03d.wav", index);
+    return (std::filesystem::path(exe_dir()) / "music_preview_cache" / name)
+        .string();
+}
+
+bool load_audio_mono(const std::string& path, std::vector<int16_t>& mono,
+                     int& rate) {    std::string ext;
+    const std::size_t dot = path.find_last_of('.');
+    if (dot != std::string::npos) ext = path.substr(dot);
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return (char)std::tolower(c); });
+
+    if (ext == ".wav") {
+        SDL_AudioSpec spec{};
+        Uint8* data = nullptr;
+        Uint32 bytes = 0;
+        if (!SDL_LoadWAV(path.c_str(), &spec, &data, &bytes) || !data)
+            return false;
+        if (spec.format != AUDIO_S16SYS || spec.channels != 1) {
+            SDL_FreeWAV(data);
+            return false;
+        }
+        const std::size_t frames = bytes / sizeof(int16_t);
+        mono.assign(reinterpret_cast<const int16_t*>(data),
+                    reinterpret_cast<const int16_t*>(data) + frames);
+        rate = spec.freq;
+        SDL_FreeWAV(data);
+        return !mono.empty() && rate > 0;
+    }
+
+    int channels = 0;
+    short* decoded = nullptr;
+    const int frames =
+        stb_vorbis_decode_filename(path.c_str(), &channels, &rate, &decoded);
+    if (frames < 0 || !decoded || channels <= 0 || rate <= 0) {
+        if (decoded) std::free(decoded);
+        return false;
+    }
+    mono.resize(static_cast<std::size_t>(frames));
+    if (channels == 1) {
+        std::memcpy(mono.data(), decoded,
+                    static_cast<std::size_t>(frames) * sizeof(int16_t));
+    } else {
+        for (int i = 0; i < frames; ++i) {
+            int sum = 0;
+            for (int c = 0; c < channels; ++c)
+                sum += decoded[static_cast<std::size_t>(i) * channels + c];
+            mono[static_cast<std::size_t>(i)] =
+                static_cast<int16_t>(sum / channels);
+        }
+    }
+    std::free(decoded);
+    return !mono.empty();
+}
+
+std::vector<int16_t> resample_linear(const std::vector<int16_t>& input,
+                                     int source_rate, int target_rate) {
+    if (source_rate == target_rate || input.empty()) return input;
+    const std::size_t frames = input.size();
+    const std::size_t out_frames = static_cast<std::size_t>(
+        std::llround(static_cast<double>(frames) * target_rate / source_rate));
+    std::vector<int16_t> output(out_frames);
+    const double step = static_cast<double>(source_rate) / target_rate;
+    for (std::size_t i = 0; i < out_frames; ++i) {
+        const double pos = static_cast<double>(i) * step;
+        const std::size_t a = std::min<std::size_t>(
+            static_cast<std::size_t>(pos), frames - 1);
+        const std::size_t b = std::min<std::size_t>(a + 1, frames - 1);
+        const double frac = pos - static_cast<double>(a);
+        const double mixed = input[a] + (input[b] - input[a]) * frac;
+        output[i] = static_cast<int16_t>(std::clamp(
+            static_cast<int>(std::llround(mixed)), -32768, 32767));
+    }
+    return output;
+}
+
+bool play_audio_mono(const std::vector<int16_t>& mono, int rate, int index) {
+    if (mono.empty() || rate <= 0) return false;
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+        std::fprintf(stderr, "[mf_music] SDL audio unavailable: %s\n",
+                     SDL_GetError());
+        std::fflush(stderr);
+        return false;
+    }
+
+    SDL_AudioSpec want{};
+    SDL_AudioSpec got{};
+    want.freq = rate;
+    want.format = AUDIO_S16SYS;
+    want.channels = 1;
+    want.samples = 1024;
+    want.callback = nullptr;
+    want.userdata = nullptr;
+    SDL_AudioDeviceID device =
+        SDL_OpenAudioDevice(nullptr, 0, &want, &got,
+                            SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
+    if (!device) {
+        std::fprintf(stderr, "[mf_music] preview device open failed: %s\n",
+                     SDL_GetError());
+        std::fflush(stderr);
+        return false;
+    }
+    if (got.format != AUDIO_S16SYS || got.channels != 1) {
+        SDL_CloseAudioDevice(device);
+        return false;
+    }
+
+    std::vector<int16_t> pcm =
+        resample_linear(mono, rate, static_cast<int>(got.freq));
+    if (pcm.empty()) {
+        SDL_CloseAudioDevice(device);
+        return false;
+    }
+    SDL_QueueAudio(device, pcm.data(),
+                   static_cast<Uint32>(pcm.size() * sizeof(int16_t)));
+    SDL_PauseAudioDevice(device, 0);
+    g_preview_device = device;
+    g_preview_track = index;
+    return true;
+}
+
+bool play_audio_file(const std::string& path, int index) {
+    std::vector<int16_t> mono;
+    int rate = 0;
+    if (!load_audio_mono(path, mono, rate)) return false;
+    return play_audio_mono(mono, rate, index);
+}
+
+void stop_preview_impl();
+
+void render_original_preview(int index, std::string output, std::string rom) {
+    std::filesystem::create_directories(
+        std::filesystem::path(output).parent_path());
+    std::string exe_path;
+#if defined(_WIN32)
+    char exe[MAX_PATH * 4] = {};
+    GetModuleFileNameA(nullptr, exe, sizeof(exe));
+    exe_path = exe;
+#else
+    std::error_code ec;
+    exe_path = (std::filesystem::current_path(ec) / "MetroidFusionRecomp").string();
+#endif
+    std::string cmd = "\"";
+    cmd += exe_path;
+    cmd += "\" --preview-music ";
+    cmd += std::to_string(index);
+    cmd += " --preview-out \"";
+    cmd += output;
+    // Songs render 10 s; sound effects stop early once the effect ends.
+    cmd += index >= MF_SOUND_FIRST_SFX ? "\" --preview-seconds 6 --no-window"
+                                       : "\" --preview-seconds 10 --no-window";
+    if (!rom.empty()) {
+        cmd += " --rom \"";
+        cmd += rom;
+        cmd += "\"";
+    }
+    const std::string bios = read_first_line("bios.cfg");
+    if (!bios.empty()) {
+        cmd += " --bios \"";
+        cmd += bios;
+        cmd += "\"";
+    }
+
+    bool ok = false;
+#if defined(_WIN32)
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<char> mutable_cmd(cmd.begin(), cmd.end());
+    mutable_cmd.push_back('\0');
+    const std::string dir = exe_dir();
+    if (CreateProcessA(exe_path.c_str(), mutable_cmd.data(), nullptr, nullptr, FALSE,
+                       CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi)) {
+        g_preview_process.store(reinterpret_cast<std::uintptr_t>(pi.hProcess));
+        if (g_preview_cancel.load()) TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD code = 1;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        g_preview_process.store(0);
+        ok = code == 0;
+    }
+#else
+    ok = std::system(cmd.c_str()) == 0;
+#endif
+    if (!g_preview_cancel.load() && ok &&
+        std::filesystem::exists(output)) {
+        g_preview_ready.store(index);
+    } else {
+        g_preview_pending.store(-1);
+    }
+    g_preview_cancel.store(false);
+}
+
+void stop_preview_impl() {
+    g_preview_cancel.store(true);
+    const std::uintptr_t process = g_preview_process.exchange(0);
+#if defined(_WIN32)
+    if (process)
+        TerminateProcess(reinterpret_cast<HANDLE>(process), 1);
+#endif
+    if (g_preview_thread.joinable()) g_preview_thread.join();
+    g_preview_pending.store(-1);
+    g_preview_ready.store(-1);
+    g_preview_cancel.store(false);
+    if (g_preview_device) {
+        if (SDL_WasInit(SDL_INIT_AUDIO)) {
+            SDL_ClearQueuedAudio(g_preview_device);
+            SDL_CloseAudioDevice(g_preview_device);
+        }
+        g_preview_device = 0;
+    }
+    g_preview_track = -1;
+}
+
+int previewing_impl() {
+    const int pending = g_preview_pending.load();
+    if (pending >= 0) {
+        const int ready = g_preview_ready.load();
+        if (ready >= 0) {
+            g_preview_ready.store(-1);
+            g_preview_pending.store(-1);
+            if (g_preview_thread.joinable()) g_preview_thread.join();
+            if (play_audio_file(preview_cache_path(ready), ready)) return ready;
+            return -1;
+        }
+        return pending;
+    }
+    if (g_preview_track < 0 || !g_preview_device) return -1;
+    if (SDL_GetQueuedAudioSize(g_preview_device) == 0) {
+        stop_preview_impl();
+        return -1;
+    }
+    return g_preview_track;
+}
+
+int preview_track_impl(void*, int index) {
+    if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return 0;
+    static bool exit_hook_registered = false;
+    if (!exit_hook_registered) {
+        exit_hook_registered = true;
+        std::atexit([] { stop_preview_impl(); });
+    }
+    load_locked();
+    stop_preview_impl();
+
+    const std::string path = g_paths[static_cast<std::size_t>(index)];
+    if (!path.empty())
+        return play_audio_file(path, index) ? 1 : 0;
+
+    const std::string cached = preview_cache_path(index);
+    if (std::filesystem::exists(cached)) {
+        if (play_audio_file(cached, index)) return 1;
+        std::error_code ec;
+        std::filesystem::remove(cached, ec);
+    }
+
+    if (g_preview_thread.joinable()) g_preview_thread.join();
+    g_preview_pending.store(index);
+    g_preview_ready.store(-1);
+    g_preview_cancel.store(false);
+    g_preview_track = index;
+    std::string rom = g_rom_hint;
+    if (rom.empty()) rom = read_first_line("rom.cfg");
+    g_preview_thread = std::thread(render_original_preview, index, cached, rom);
+    return 1;
+}
+
+void set_rom_path_impl(void*, const char* path) {
+    g_rom_hint = path ? path : "";
+}
+
+void stop_preview_cb(void*) { stop_preview_impl(); }
+int previewing_cb(void*) { return previewing_impl(); }
+
+const char* provider_name(void*, int index) {
+    const MfSoundEntry* entry = mf_sound_entry(index);
+    return entry ? entry->name : nullptr;
+}
+
+const char* provider_category_name(void*, int category) {
+    const MfSoundCategory* c = mf_sound_category(category);
+    return c ? c->name : nullptr;
+}
+
+int provider_category_is_sfx(void*, int category) {
+    const MfSoundCategory* c = mf_sound_category(category);
+    return c ? c->is_sfx : 0;
+}
+
+int provider_track_category(void*, int index) {
+    const MfSoundEntry* entry = mf_sound_entry(index);
+    return entry ? entry->category : -1;
+}
+
+const char* provider_path(void*, int index) {
+    if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return nullptr;
+    return g_paths[static_cast<std::size_t>(index)].c_str();
+}
+
+void provider_set(void*, int index, const char* path) {
+    if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return;
+    std::string value = path ? trim(path) : std::string();
+    if (g_paths[static_cast<std::size_t>(index)] == value) return;
+    if (g_preview_track == index) stop_preview_impl();
+    g_paths[static_cast<std::size_t>(index)] = value;
+    save_locked();
+}
+
+}  // namespace
+
+extern "C" const void* mf_music_launcher_provider(void) {
+    mf_music_reload();
+    static const RecompLauncherCMusic provider = {
+        nullptr,
+        MF_MUSIC_TRACK_COUNT,
+        provider_name,
+        provider_path,
+        provider_set,
+        preview_track_impl,
+        stop_preview_cb,
+        previewing_cb,
+        set_rom_path_impl,
+        mf_sound_category_count(),
+        provider_category_name,
+        provider_category_is_sfx,
+        provider_track_category,
+    };
+    return &provider;
+}
+
+extern "C" void mf_music_reload(void) {
+    g_loaded = false;
+    load_locked();
+}
+
+extern "C" int mf_music_track_count(void) {
+    load_locked();
+    return MF_MUSIC_TRACK_COUNT;
+}
+
+extern "C" const char* mf_music_track_name(int index) {
+    return provider_name(nullptr, index);
+}
+
+extern "C" const char* mf_music_track_path(int index) {
+    if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return nullptr;
+    load_locked();
+    return g_paths[static_cast<std::size_t>(index)].c_str();
+}
+
+extern "C" void mf_music_set_track_path(int index, const char* path) {
+    provider_set(nullptr, index, path);
+}
