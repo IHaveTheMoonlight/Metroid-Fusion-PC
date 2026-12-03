@@ -29,7 +29,9 @@ cmake -S "$ROOT" -B "$BUILD" -G Ninja \
 cmake --build "$BUILD" --target MetroidFusionRecomp --parallel "${MF_BUILD_JOBS:-$(nproc)}"
 
 # Older builds staged the removed custom cover art; never ship it again.
-rm -f "$BUILD/assets/img/boxart.tga" "$BUILD/assets/img/brand_mark.tga"
+# (brand_mark.tga is intentionally ours now: the CMake POST_BUILD step copies
+# the game's X-parasite mark over recomp-ui's generic one.)
+rm -f "$BUILD/assets/img/boxart.tga"
 
 rm -rf "$DIST"
 mkdir -p "$DIST/bios" "$DIST/saves"

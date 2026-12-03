@@ -234,3 +234,16 @@ name         = "sProcessProjectileFunctionPointers"
 addr = 0x08004CC4
 mode = "thumb"
 note = "SramCheck: native compare, replaces stack-copied SramCheckInternal"
+
+# Custom Music/SFX (mf_music_playback.cpp). Both hooks only observe and never
+# skip the guest body; they are enabled from the solo audio mix callback, so
+# netplay sessions never run them.
+[[mod_function_hook]]
+addr = 0x080045A8
+mode = "thumb"
+note = "InitTrack: records sound (re)starts for replacement retriggering"
+
+[[mod_function_hook]]
+addr = 0x080047A8
+mode = "thumb"
+note = "UpdateAudio: mutes replaced sounds before the sequencer keys notes"

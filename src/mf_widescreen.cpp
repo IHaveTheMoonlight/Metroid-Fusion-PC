@@ -409,8 +409,18 @@ bool build_background(const GbaBus& bus, int bg_index, std::uint16_t dispcnt,
     }
     if (bg_index == 0 && !(properties & kBgRle) && (properties & kBgLz77))
         return build_wrapped_background(bus, bg_index, out);
-    // BG1/BG2 raw maps are not part of the verified stock loader contract.
-    if ((properties & kBgRle) == 0) return false;
+    // BG1/BG2 normally use a decompressed room map. When that map is not part
+    // of the verified loader contract (raw/scrolling/moving backgrounds), let
+    // the PPU keep sampling the hardware-wrapped tilemap in the margins rather
+    // than leaving the extra space black.
+    const auto hardware_fallback = [&out]() {
+        out = {};
+        out.enabled = true;
+        out.authenticated = true;
+        out.kind = BgKind::kHardwareWrapped;
+        return true;
+    };
+    if ((properties & kBgRle) == 0) return hardware_fallback();
 
     const auto* descriptor = iwram + (kBackgroundsData - kIwramBase) +
                              std::size_t(bg_index) * 8u;
@@ -420,20 +430,20 @@ bool build_background(const GbaBus& bus, int bg_index, std::uint16_t dispcnt,
     if (!out.width || !out.height || out.width > 128 || out.height > 128 ||
         std::size_t(out.width) * out.height > 0x1800u ||
         map_address != kExpectedMapAddresses[bg_index])
-        return false;
+        return hardware_fallback();
     const std::size_t map_bytes = std::size_t(out.width) * out.height * 2u;
     out.map = ewram_at(bus, map_address, map_bytes);
-    if (!out.map) return false;
+    if (!out.map) return hardware_fallback();
 
     const std::uint32_t tilemap_address = read32(iwram + (kTilemapPointers - kIwramBase));
-    if ((tilemap_address & 1u) || tilemap_address < 2u) return false;
+    if ((tilemap_address & 1u) || tilemap_address < 2u) return hardware_fallback();
     const std::uint8_t* tilemap_header = nullptr;
     std::size_t tilemap_region_bytes = 0;
     if (!memory_view(bus, tilemap_address - 2u, tilemap_header, tilemap_region_bytes) ||
         tilemap_region_bytes < 2u)
-        return false;
+        return hardware_fallback();
     // RoomLoadTileset stores pTilemap one u16 past the "02 00" header.
-    if (read16(tilemap_header) != 2u) return false;
+    if (read16(tilemap_header) != 2u) return hardware_fallback();
     out.tilemap = tilemap_header + 2u;
     out.tilemap_bytes = tilemap_region_bytes - 2u;
 
@@ -625,6 +635,20 @@ int tilemap_provider(int bg, int hardware_x, int screen_y, std::uint16_t* out_en
     return tilemap_run_provider(bg, hardware_x, screen_y, out_entry, nullptr);
 }
 
+int wide_obj_x_provider(int raw_x, int* out_x) {
+    if (!g_scene.valid || !out_x) return 0;
+    // 9-bit OAM cannot express +256..+287: native hardware decodes those raw
+    // values as negative and treats them as far off-screen left. Fusion's
+    // sprite writer uses exactly that gap for objects whose left edge is just
+    // past the native 240px viewport, so in authorized gameplay margins read
+    // the same raw values as positive right-margin columns instead.
+    if (raw_x >= 0x100 && raw_x < 0x120) {
+        *out_x = raw_x;
+        return 1;
+    }
+    return 0;
+}
+
 int hud_obj_x_provider(int oam_index, std::uint16_t attr0,
                        std::uint16_t attr1, std::uint16_t attr2, int* out_x) {
     if (!g_scene.valid || !g_scene.bus || !out_x || oam_index < 0 ||
@@ -753,6 +777,7 @@ void mf_widescreen_init(std::uint32_t, std::uint32_t) {
     gba::g_ws_tilemap_provider = &tilemap_provider;
     gba::g_ws_tilemap_run = {&tilemap_provider, &tilemap_run_provider};
     gba::g_ws_obj_attr_x_provider = &hud_obj_x_provider;
+    gba::g_ws_obj_x_provider = &wide_obj_x_provider;
     fail_closed();
 }
 
@@ -844,9 +869,26 @@ void mf_widescreen_frame(const gbarecomp::ExtendedViewFrameInfo* frame) {
             return;
         }
         if (!verify_native_samples(*bus, g_scene.backgrounds)) {
-            fail_closed();
-            trace_status(0, area, room, "native tile parity");
-            return;
+            // Scrolling/animated backgrounds can legitimately diverge from the
+            // room-map snapshot between samples. The hardware tilemap is still
+            // the native source of truth, so keep sampling it wrapped in the
+            // margins instead of pillarboxing the whole frame.
+            bool any_enabled = false;
+            for (auto& background : g_scene.backgrounds) {
+                if (!background.enabled) continue;
+                background.kind = BgKind::kHardwareWrapped;
+                background.authenticated = true;
+                any_enabled = true;
+            }
+            if (!any_enabled) {
+                fail_closed();
+                trace_status(0, area, room, "no enabled background");
+                return;
+            }
+            if (std::getenv("MF_WIDESCREEN_TRACE"))
+                std::fprintf(stderr,
+                    "mf_widescreen: tile parity fallback to hardware wrap area=%u room=%u\n",
+                    area, room);
         }
         room_sides_available(g_scene.backgrounds, frame->extra_left,
                              frame->extra_right, left_ok, right_ok);

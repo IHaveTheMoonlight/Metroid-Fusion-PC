@@ -39,7 +39,7 @@ and enable **System → Skip new-game intro** before starting a new file.
 
 - Native Windows x64 launcher with automatic updates and release notes.
 - Crisp integer Window Scale (1x–6x) over native 1x GBA pixel art, plus custom Samus sprite packs (`MFS1` 1x and `MFS2` 2x–4x with automatic 1x downsampling).
-- True 16:9 widescreen for USA, Debug and verified MARS/Randovania ROMs. Extra room pixels are rendered from the live room maps; the native center is never stretched.
+- True 16:9 widescreen for USA, Debug and verified MARS/Randovania ROMs. Extra room pixels are rendered from the live room maps; the native center is never stretched. Edge sprites stay active into the margins, and beam shots/missiles are no longer retired at the native screen edge.
 - Frame interpolation at 90/120/144/165/240 Hz or the display refresh rate. The GBA game still runs at
   59.7275 Hz; only the presentation rate changes.
 - Borderless fullscreen (Alt+Enter), LCD screen models (Raw, Unlit,
@@ -49,6 +49,22 @@ and enable **System → Skip new-game intro** before starting a new file.
 - In-game settings menu (Esc, Guide/Home, or right-stick click) for display,
   graphics, audio, save states and controller layout, usable with a pad.
 - Controller remapping and A/B swap through `gamepad.ini`.
+- **Custom Music/SFX:** the **Custom Music/SFX** button under Controller
+  Settings lists the game's songs and sound effects in two tabs, grouped into
+  categories (Sector Music, Boss Music, Ambience, Jingles & Fanfares, Samus,
+  Weapons & Explosions, Enemies & Creatures, Voice Announcements and more) with
+  a category filter and name/`#id` search. Each row can load an OGG Vorbis
+  (`.ogg`) replacement, preview the replacement or the original sound, and clear
+  the replacement. Replacements loop when the original loops and play once when
+  it does not. Mappings persist in `music.ini` (keys are sound ids: 0-99 songs,
+  100-744 sound effects); only the replaced sound is muted, everything else
+  plays normally. Netplay sessions always use the cartridge audio.
+- **Custom Sprites:** the **Custom Sprites** button under Custom Music/SFX installs
+  an `MFS1`/`MFS2`/`MFS3` Samus pack or builds one from a 1x-4x tile atlas and
+  `palettes.txt` for the Fusion, Varia, Gravity and SA-X suits. It can decode
+  the current ROM into an editable 2x atlas with a tile guide. The pack is
+  stored as `samus.mfs` beside the EXE and applies on the next PLAY. See
+  `docs/SAMUS_SKIN_FORMAT.md` for the format and manifest workflow.
 - Save states: F1–F9 load, Shift+F1–F9 save, or slots 1–9 from the menu.
 - Normal battery saves at `saves/metroid_fusion_usa.sav`.
 - Two- to four-player campaign co-op through uwucammie.com.

@@ -3,7 +3,7 @@ Metroid Fusion PC
 
 A Windows launcher for your own Metroid Fusion Game Boy Advance ROM.
 
-Version 1.3.3
+Version 1.3.4
 Windows 10 or 11, 64-bit.
 
 
@@ -26,13 +26,23 @@ Each alternate ROM has separate save files in saves/compatibility/.
 Custom Samus sprites
 --------------------
 
-Put a compiled samus.mfs pack next to MetroidFusionPC.exe, then reopen the
-launcher. It is used in solo play and shared with your room when you ready up.
-Remove the file and restart to use the ROM's art. Native 1x (MFS1),
-high-resolution 2x-4x tile (MFS2), and full-body hi-res (MFS3) packs are
-supported. The sprite sheet builder is in tools\samus (use --scale 2, 3, or 4
-with template for higher-res tiles, or --frames for full-body MFS3 sprites).
-The website has instructions and the supported layouts.
+Open Controller Settings, then press Custom Sprites (under Custom Music/SFX).
+
+- Browse pack... installs an MFS1, MFS2 or MFS3 samus.mfs pack. The previous
+  pack is kept as samus.mfs.bak.
+- Atlas from ROM... decodes the current ROM into an editable 2x samus.bmp,
+  writes palettes.txt with the Fusion, Varia, Gravity and SA-X banks, and
+  writes tiles.txt with the tile-range guide.
+- Create blank atlas... starts from a magenta sheet instead.
+- Build samus.mfs compiles a 1x-4x BMP/PNG/JPEG atlas plus palettes.txt.
+- Remove pack restores the ROM's art (and keeps a backup).
+
+Magenta pixels/tiles keep the cartridge art; other pixels must be grayscale
+palette indices (n * 17 for n = 0..15). Index 0 is transparent. The clean
+per-frame sheets and swatches in samus_sprites are art references; full-body
+PNG sheets need a frames.json manifest. The CLI builder is in tools\samus
+(use --frames for full-body MFS3 sprites). Packs apply on the next PLAY and
+are shared with your room when you ready up.
 
 
 Controls

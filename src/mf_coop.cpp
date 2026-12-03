@@ -100,9 +100,13 @@ int verify_mars_rom(const Byte* bytes, std::size_t size) {
     return 1;
 }
 
+// Non-zero = supported for co-op. The value names the ROM in the launcher
+// (see LauncherModel::compatibility_netplay_kind): 1 randomizer (MARS),
+// 2 Fusion Debug, 3 other USA-layout image (e.g. padded retail dump).
 int verify_alternate_rom(const Byte* bytes, std::size_t size) {
     if (verify_mars_rom(bytes,size)) return 1;
-    return mf_has_usa_coop_layout(bytes,size);
+    if (!mf_has_usa_coop_layout(bytes,size)) return 0;
+    return mf_is_usa_debug_rom(bytes,size) ? 2 : 3;
 }
 
 void write16(Byte* bytes, Word value) {

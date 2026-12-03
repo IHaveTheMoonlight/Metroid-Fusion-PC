@@ -20,13 +20,21 @@
   - **Palette bank** (`(key & 0x80000000) != 0`): 32 bytes (16 little-endian RGB555 words, bit 15 must be `0`)
 
 ### `MFS3` (Multi-resolution `1×–4×` with full-body unbounded frame overrides)
-- **Header (12 bytes):**
+- **Header (8 bytes):**
   - Bytes `0..3`: ASCII `"MFS3"`
   - Byte `4`: `scale` (`1`, `2`, `3`, or `4`)
-  - Bytes `5..7`: reserved, must be `0x00, 0x00, 0x00`
-  - Bytes `8..11`: little-endian `uint32` `record_count` (tile & palette records in `MFS2` format)
-- **Tile & Palette Records:** `record_count` strictly ascending `MFS2` records (used for Morph Ball, Screw Attack, Arm Cannon, palettes, and fallback).
-- **Full-Body Frame Section:** `uint32` `frame_count` followed by `frame_count` records sorted strictly ascending by `oam_rom_offset` (uint32, `0x28f93c..0x2b505a`), each carrying `width`, `height` (in `scale` pixels, max `256×256`), signed `offset_x`, `offset_y` (in `scale` pixels relative to Samus's anchor), `flags`, and `ceil(width / 2) * height` 4bpp row-major pixel bytes. Renders Samus's body without GBA tile-grid cropping while keeping the real GBA Arm Cannon OAM layer intact.
+  - Byte `5`: reserved, must be `0x00`
+  - Bytes `6..7`: little-endian `uint16` `sprite_count`
+- **Full-Body Sprites:** `sprite_count` records, each:
+  - `uint16 width`, `uint16 height` (in `scale` pixels, max `256×256`)
+  - `ceil(width / 2) * height` bytes of 4bpp row-major pixel data (low nibble = even pixel)
+- **Frame Bindings:** `uint32 binding_count`, then `binding_count` records sorted strictly ascending by `oam_rom_offset`:
+  - `uint32 oam_rom_offset` (must be `0x280000..0x31ffff`, even)
+  - `uint16 sprite_id` (index into the sprite list)
+  - `int16 offset_x`, `int16 offset_y` (in `scale` pixels relative to Samus's anchor)
+  - `uint8 flags` (bit 0 = horizontal flip, bit 1 = vertical flip)
+  - `uint8 replace_tile_end` (`1..128`; the full-body renderer blanks/replaces this many body tiles)
+- **Tile & Palette Records:** the remaining bytes are `MFS2`-format records (tile and palette overrides) used for Morph Ball, Screw Attack, Arm Cannon, palettes, and fallback. `MFS3` renders Samus's body without GBA tile-grid cropping while keeping the real GBA Arm Cannon OAM layer intact.
 
 ## Validation Rules (Enforced by Both C++ Loader and Online Lobby Server)
 - Maximum pack size: **4 MiB** (`4,194,304` bytes).
@@ -46,4 +54,32 @@ python3 tools/samus/samus_sheets.py compile work/samus.bmp --palettes work/palet
 
 # Or author at 2x/3x/4x and downsample directly into a native 1x MFS1 pack
 python3 tools/samus/samus_sheets.py compile work/samus.bmp --palettes work/palettes.txt --downscale-1x -o samus.mfs
+
+# Compile a full-body MFS3 pack from a frames.json manifest
+python3 tools/samus/samus_sheets.py compile work/samus.bmp --palettes work/palettes.txt --frames work/frames.json -o samus.mfs
 ```
+
+## Launcher workflow
+Open **Controller Settings → Custom Sprites** (the button sits under
+**Custom Music**).
+
+- **Browse pack...** installs any `MFS1`/`MFS2`/`MFS3` file as `samus.mfs`
+  beside the EXE. The previous pack is kept as `samus.mfs.bak`.
+- **Atlas from ROM...** decodes the cartridge tiles into a 2x `samus.bmp`,
+  writes `palettes.txt` with the Fusion, Varia, Gravity and SA-X banks
+  prefilled, and writes `tiles.txt` with the tile-range guide. Edit the tiles
+  you want to change, then **Build samus.mfs**.
+- **Create blank atlas...** does the same with a magenta sheet for artists who
+  prefer to start from scratch.
+- **Build samus.mfs** accepts a BMP, PNG or JPEG tile atlas at 1x–4x plus an optional
+  `palettes.txt`. Magenta pixels/tiles keep the cartridge art; other pixels
+  must be grayscale palette indices (`n * 17`, `n = 0..15`). Index 0 is
+  transparent, so a partially painted tile can use magenta for transparent
+  pixels.
+- **Remove pack** restores the cartridge sprites and keeps a backup.
+
+The clean per-frame PNGs in `samus_sprites/` are art references and palette
+swatches. To turn a full-body PNG sheet into `samus.mfs`, author a
+`frames.json` manifest that binds each frame to a Samus OAM offset and compile
+it with the `--frames` command above; the launcher can then install the
+resulting `MFS3` pack.

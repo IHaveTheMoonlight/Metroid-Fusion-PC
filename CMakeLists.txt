@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
 project(MetroidFusionRecomp C CXX)
 enable_testing()
+if(WIN32)
+    enable_language(RC)
+endif()
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -35,7 +38,13 @@ list(FILTER RUNTIME_DEFINES EXCLUDE REGEX "^GBARECOMP_SRC_DIR=")
 set_property(TARGET gbarecomp_runtime PROPERTY COMPILE_DEFINITIONS ${RUNTIME_DEFINES} GBARECOMP_SRC_DIR="gbarecomp")
 
 add_executable(MetroidFusionRecomp src/main.cpp src/mf_solo.cpp src/mf_widescreen.cpp
-    src/mf_quit.cpp src/mf_skin.cpp "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
+    src/mf_quit.cpp src/mf_skin.cpp src/mf_music_playback.cpp
+    "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
+if(WIN32)
+    target_sources(MetroidFusionRecomp PRIVATE src/app.rc)
+    set_source_files_properties(src/app.rc PROPERTIES
+        COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/src")
+endif()
 # Test-only guest-RAM writes over --tcp. Never enable for release builds.
 option(MF_DEV_TOOLS "Development TCP commands (never ship)" OFF)
 if(MF_DEV_TOOLS)
@@ -54,7 +63,7 @@ if(GBARECOMP_NETPLAY)
 endif()
 
 include("${RECOMP_UI_ROOT}/recomp_ui.cmake")
-add_library(game_launcher_ui STATIC src/game_launcher_boot.cpp src/mf_netplay.cpp src/mf_update.cpp src/mf_skin_pack.cpp)
+add_library(game_launcher_ui STATIC src/game_launcher_boot.cpp src/mf_options.cpp src/mf_netplay.cpp src/mf_update.cpp src/mf_skin_pack.cpp src/mf_text_no_freeze.cpp src/mf_music.cpp src/mf_sound_catalog.cpp src/mf_sprites.cpp src/stb_vorbis.c)
 target_compile_definitions(game_launcher_ui PRIVATE MF_CUSTOM_NETPLAY=1 RECOMP_UI_HAS_NETPLAY_HOST=1)
 if(WIN32)
     # WinHTTP is part of Windows; no libcurl DLL to ship.
@@ -63,7 +72,8 @@ else()
     find_package(CURL REQUIRED)
     target_link_libraries(game_launcher_ui PUBLIC CURL::libcurl)
 endif()
-target_include_directories(game_launcher_ui PRIVATE "${GBARECOMP_ROOT}/src/runtime" "${GBARECOMP_ROOT}/src/gba")
+target_include_directories(game_launcher_ui PRIVATE "${GBARECOMP_ROOT}/src/runtime" "${GBARECOMP_ROOT}/src/gba"
+    "${RECOMP_UI_ROOT}/src")
 recomp_target_launcher_ui(game_launcher_ui CONSOLE gba)
 # recomp-ui gates its netplay callbacks on this define. The actual transport
 # is our uwucammie HTTPS backend in mf_netplay.cpp; the shared recomp-net
@@ -74,11 +84,58 @@ target_include_directories(game_launcher_ui PRIVATE ${SDL2_INCLUDE_DIR})
 target_link_libraries(game_launcher_ui PUBLIC ${SDL2_LIBRARY})
 target_link_libraries(MetroidFusionRecomp PRIVATE game_launcher_ui)
 recomp_stage_launcher_assets(MetroidFusionRecomp CONSOLE gba)
+# The game's own X-parasite brand mark replaces recomp-ui's generic SNES mark.
+# Runs after the shared staging above so copy_if_different keeps this one.
+add_custom_command(TARGET MetroidFusionRecomp POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/img/brand_mark.tga"
+        "$<TARGET_FILE_DIR:MetroidFusionRecomp>/assets/img/brand_mark.tga"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/img/icon.png"
+        "$<TARGET_FILE_DIR:MetroidFusionRecomp>/assets/img/icon.png"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/img/title_logo.png"
+        "$<TARGET_FILE_DIR:MetroidFusionRecomp>/assets/img/title_logo.png"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/img/zack.png"
+        "$<TARGET_FILE_DIR:MetroidFusionRecomp>/assets/img/zack.png"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/img/fusion_cart.png"
+        "$<TARGET_FILE_DIR:MetroidFusionRecomp>/assets/img/fusion_cart.png"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/img/fusion_cart_unknown.png"
+        "$<TARGET_FILE_DIR:MetroidFusionRecomp>/assets/img/fusion_cart_unknown.png"
+    # Navigation Room theme fonts (SIL OFL 1.1, licenses alongside).
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:MetroidFusionRecomp>/assets/fonts"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Rajdhani-SemiBold.ttf"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Rajdhani-OFL.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/ShareTechMono-Regular.ttf"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/ShareTechMono-OFL.txt"
+        "$<TARGET_FILE_DIR:MetroidFusionRecomp>/assets/fonts/"
+    VERBATIM)
 
 add_executable(launcher_contract tests/launcher_contract.cpp)
 target_compile_definitions(launcher_contract PRIVATE RECOMP_LAUNCHER)
 target_include_directories(launcher_contract PRIVATE "${GBARECOMP_ROOT}/src/runtime" "${RECOMP_UI_ROOT}/src" "${RECOMP_UI_ROOT}/src/common")
 target_link_libraries(launcher_contract PRIVATE game_launcher_ui gbarecomp_gba)
+
+add_executable(mf_sprites_test tests/mf_sprites_test.cpp)
+target_include_directories(mf_sprites_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${RECOMP_UI_ROOT}/src")
+target_link_libraries(mf_sprites_test PRIVATE game_launcher_ui)
+
+add_executable(mf_music_playback_test tests/mf_music_playback_test.cpp
+    src/mf_music_playback.cpp src/stb_vorbis.c)
+target_include_directories(mf_music_playback_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${GBARECOMP_ROOT}/src/armv4t"
+    "${GBARECOMP_ROOT}/src/runtime")
+set(MF_TEST_MUSIC_OGG "" CACHE FILEPATH "Optional OGG file for the custom music overlay test")
+if(MF_TEST_MUSIC_OGG)
+    add_test(NAME mf_music_playback_test COMMAND mf_music_playback_test "${MF_TEST_MUSIC_OGG}" "${MF_TEST_MUSIC_OGG}")
+endif()
 
 add_executable(mf_widescreen_tests tests/mf_widescreen_test.cpp
     "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
