@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.5 — 2026-12-03
+
+- Unified the online co-op build identity across all clients so everyone on the latest launcher update can connect together cleanly.
+
 ## 1.3.4 — 2026-12-02
 
 - Added **Custom Sprites** under **Custom Music/SFX** in Controller Settings. It installs `MFS1`/`MFS2`/`MFS3` Samus packs or builds one from a 1x-4x BMP/PNG tile atlas plus `palettes.txt`.
