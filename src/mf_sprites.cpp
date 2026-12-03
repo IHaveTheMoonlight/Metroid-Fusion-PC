@@ -33,6 +33,9 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#elif defined(__linux__)
+#include <limits.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -81,6 +84,14 @@ std::filesystem::path exe_dir() {
     char path[MAX_PATH * 4] = {};
     const DWORD n = GetModuleFileNameA(nullptr, path, sizeof(path));
     if (n > 0 && n < sizeof(path)) {
+        const std::filesystem::path p(path);
+        if (p.has_parent_path()) return p.parent_path();
+    }
+#elif defined(__linux__)
+    char path[PATH_MAX] = {};
+    const ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (n > 0) {
+        path[n] = '\0';
         const std::filesystem::path p(path);
         if (p.has_parent_path()) return p.parent_path();
     }

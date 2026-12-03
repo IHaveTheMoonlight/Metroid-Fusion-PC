@@ -23,6 +23,9 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#elif defined(__linux__)
+#include <limits.h>
+#include <unistd.h>
 #endif
 
 #include "recomp_launcher.h"
@@ -137,6 +140,14 @@ std::string exe_dir() {
         const std::filesystem::path p(path);
         return p.has_parent_path() ? p.parent_path().string()
                                    : std::filesystem::current_path(ec).string();
+    }
+#elif defined(__linux__)
+    char path[PATH_MAX] = {};
+    const ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (n > 0) {
+        path[n] = '\0';
+        const std::filesystem::path p(path);
+        if (p.has_parent_path()) return p.parent_path().string();
     }
 #endif
     std::error_code ec;
