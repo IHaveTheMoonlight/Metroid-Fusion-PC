@@ -45,7 +45,7 @@ using json::Value;
 
 constexpr const char* kDefaultApiBase = "https://uwucammie.com/api";
 constexpr const char* kProject = "metroid-fusion";
-constexpr const char* kVersion = "1.3.6";   // also the self-update version
+constexpr const char* kVersion = "1.3.7";   // also the self-update version
 constexpr int kMinPlayers = 2;
 constexpr int kMaxPlayers = 4;
 
