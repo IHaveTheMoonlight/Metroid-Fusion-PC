@@ -67,10 +67,24 @@ async def main():
         listing = await r.json()
         assert any(room["code"] == code for room in listing["rooms"])
 
-        r = await client.post("/api/mf/lobby/join", headers=hb, json={"code": code, "name": "Ridley"})
+        assert listing["rooms"][0]["relay"] == created["relay"]
+        assert listing["rooms"][0]["host_rtt"] == -1
+
+        # Signed-in guests show their account name even when the launcher
+        # sends no name (older builds did, and everyone became "Player").
+        r = await client.post("/api/mf/lobby/join", headers=hb, json={"code": code, "name": ""})
         assert r.status == 200, await r.text()
         joined = await r.json()
         assert joined["seat"] == 1 and joined["session_id"] == created["session_id"]
+        assert [m["name"] for m in joined["members"]] == ["Cammie", "Ridley"]
+        assert all(m["rtt"] == -1 for m in joined["members"])
+
+        # Each player reports its own relay round trip with the room poll.
+        r = await client.get(f"/api/mf/lobby/room?code={code}&rtt=37", headers=ha)
+        assert r.status == 200
+        r = await client.get(f"/api/mf/lobby/room?code={code}&rtt=9999", headers=hb)
+        polled = await r.json()
+        assert [m["rtt"] for m in polled["members"]] == [37, -1]
 
         def make_mfs1(entries):
             out = bytearray(b"MFS1")
@@ -180,6 +194,11 @@ async def main():
         pa_proto, pb_proto = Peer(), Peer()
         ta, pa = await loop.create_datagram_endpoint(lambda: pa_proto, local_addr=("127.0.0.1", 0))
         tb, pb = await loop.create_datagram_endpoint(lambda: pb_proto, local_addr=("127.0.0.1", 0))
+        # A ping probe is echoed and does not take a client slot.
+        tp, pp = await loop.create_datagram_endpoint(Peer, local_addr=("127.0.0.1", 0))
+        tp.sendto(b"MFPING12345678", ("127.0.0.1", relay_port))
+        assert await asyncio.wait_for(pp.q.get(), 1) == b"MFPING12345678"
+        tp.close()
         ta.sendto(b"a1", ("127.0.0.1", relay_port))
         await asyncio.sleep(0.05)
         tb.sendto(b"b1", ("127.0.0.1", relay_port))

@@ -20,12 +20,21 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winhttp.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #else
 #include <curl/curl.h>
+#include <netdb.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,6 +43,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace gbarecomp_seam {
@@ -45,7 +55,7 @@ using json::Value;
 
 constexpr const char* kDefaultApiBase = "https://uwucammie.com/api";
 constexpr const char* kProject = "metroid-fusion";
-constexpr const char* kVersion = "1.3.7";   // also the self-update version
+constexpr const char* kVersion = "1.3.8";   // also the self-update version
 constexpr int kMinPlayers = 2;
 constexpr int kMaxPlayers = 4;
 
@@ -287,14 +297,168 @@ struct Member {
     // launchers or servers that do not relay it).
     std::string rom;     // SHA-1 of the selected ROM file
     std::string build;   // exact game build (netplay build identity)
+    int rtt = -1;        // the player's own round trip to the relay, ms
 };
 
 struct LobbyRoom {
     std::string code;
     std::string name;
+    std::string host;
+    std::string relay;
+    std::string rom;     // what the host boots (empty from older servers)
+    std::string build;
     int players = 0;
     int max_slots = 2;
+    int host_rtt = -1;
 };
+
+// Measures this machine's round trip to the room relay. The relay echoes
+// "MFPING" datagrams without seating them, so this probe socket never takes
+// a player's slot. Each player reports its own figure to the lobby, and the
+// ping shown for another player is the sum: the path a link packet takes.
+class RelayPinger {
+public:
+    // hostport "" pauses probing. A new target forgets old samples.
+    void set_target(const std::string& hostport) {
+        std::lock_guard<std::mutex> lock(mu_);
+        last_wanted_ms_ = now();
+        if (hostport == target_) return;
+        target_ = hostport;
+        ++generation_;
+        rtt_.store(-1);
+        if (!thread_started_ && !target_.empty()) {
+            thread_started_ = true;
+            // Detached and never destroyed: process exit must not wait on a
+            // probe stuck resolving a host name.
+            std::thread([this] { run(); }).detach();
+        }
+        cv_.notify_all();
+    }
+    int rtt() const { return rtt_.load(); }
+
+private:
+    static long long now() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   Clock::now().time_since_epoch()).count();
+    }
+
+#if defined(_WIN32)
+    using Socket = SOCKET;
+    static constexpr Socket kBad = INVALID_SOCKET;
+    static void close_socket(Socket s) { closesocket(s); }
+#else
+    using Socket = int;
+    static constexpr Socket kBad = -1;
+    static void close_socket(Socket s) { close(s); }
+#endif
+
+    // One echo; returns ms or -1.
+    static int probe(const std::string& hostport, uint32_t sequence) {
+        const std::size_t colon = hostport.rfind(':');
+        if (colon == std::string::npos) return -1;
+        const std::string host = hostport.substr(0, colon);
+        const std::string port = hostport.substr(colon + 1);
+        addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_DGRAM;
+        addrinfo* found = nullptr;
+        if (getaddrinfo(host.c_str(), port.c_str(), &hints, &found) != 0 || !found) return -1;
+        int result = -1;
+        const Socket s = socket(found->ai_family, found->ai_socktype, found->ai_protocol);
+        if (s != kBad) {
+            char packet[16] = {'M', 'F', 'P', 'I', 'N', 'G'};
+            std::memcpy(packet + 6, &sequence, sizeof(sequence));
+            const auto sent = Clock::now();
+            if (static_cast<long>(sendto(s, packet, sizeof(packet), 0, found->ai_addr,
+                                         static_cast<int>(found->ai_addrlen))) ==
+                static_cast<long>(sizeof(packet))) {
+                for (;;) {
+                    const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(
+                        Clock::now() - sent).count();
+                    if (waited >= 1000000) break;
+                    fd_set read_set;
+                    FD_ZERO(&read_set);
+                    FD_SET(s, &read_set);
+                    timeval timeout{0, static_cast<long>(1000000 - waited)};
+                    if (select(static_cast<int>(s) + 1, &read_set, nullptr, nullptr, &timeout) <= 0)
+                        break;
+                    char reply[64];
+                    const long n = static_cast<long>(recv(s, reply, sizeof(reply), 0));
+                    if (n == static_cast<long>(sizeof(packet)) && std::memcmp(reply, packet, sizeof(packet)) == 0) {
+                        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            Clock::now() - sent).count();
+                        result = static_cast<int>((us + 500) / 1000);
+                        break;
+                    }
+                    if (n < 0) break;
+                }
+            }
+            close_socket(s);
+        }
+        freeaddrinfo(found);
+        return result;
+    }
+
+    void run() {
+#if defined(_WIN32)
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
+#endif
+        std::array<int, 5> samples{};
+        std::size_t count = 0, next = 0;
+        uint64_t seen_generation = 0;
+        uint32_t sequence = 0;
+        int misses = 0;
+        for (;;) {
+            std::string target;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                // Probe only while a netplay page keeps asking for it.
+                cv_.wait_for(lock, std::chrono::milliseconds(count < 3 ? 300 : 2000));
+                if (target_.empty() || now() - last_wanted_ms_ > 3000) continue;
+                target = target_;
+                if (generation_ != seen_generation) {
+                    seen_generation = generation_;
+                    count = next = 0;
+                    misses = 0;
+                }
+            }
+            const int ms = probe(target, ++sequence);
+            std::lock_guard<std::mutex> lock(mu_);
+            if (generation_ != seen_generation) continue;
+            if (ms < 0) {
+                if (++misses >= 3) rtt_.store(-1);  // relay gone or blocked
+                continue;
+            }
+            misses = 0;
+            samples[next] = ms;
+            next = (next + 1) % samples.size();
+            count = std::min(count + 1, samples.size());
+            std::array<int, 5> sorted = samples;
+            std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(count));
+            rtt_.store(sorted[count / 2]);  // median ignores one-off spikes
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::string target_;
+    uint64_t generation_ = 0;
+    long long last_wanted_ms_ = 0;
+    bool thread_started_ = false;
+    std::atomic<int> rtt_{-1};
+};
+
+RelayPinger& pinger() {
+    static RelayPinger* instance = new RelayPinger();  // intentionally leaked
+    return *instance;
+}
+
+// Round trip between this player and another through the relay, or -1.
+int pair_latency(int other_rtt) {
+    const int mine = pinger().rtt();
+    return mine >= 0 && other_rtt >= 0 ? mine + other_rtt : -1;
+}
 
 struct State {
     std::filesystem::path directory;
@@ -325,6 +489,7 @@ struct State {
     int seat = 0;
     int max_slots = kMinPlayers;
     std::string code;
+    std::string room_name;
     std::string relay;
     uint32_t session = 0;
     std::string bind_endpoint;
@@ -340,6 +505,10 @@ struct State {
     long long next_poll_ms = 0;
     long long next_list_ms = 0;
     std::vector<LobbyRoom> rooms;
+    // The lobby server reports ping fields, so its relays echo ping probes.
+    // An older relay would seat the probe socket as a player instead, so
+    // nothing is probed until the server shows it knows about pings.
+    bool server_echoes_ping = false;
 
     RecompLauncherCNetplayCallbacks callbacks{};
 };
@@ -463,6 +632,8 @@ void parse_members(const Value& v, bool is_host, int local_seat) {
         m.has_skin = row.flag("samus_skin", false);
         m.rom = row.str("rom", "");
         m.build = row.str("build", "");
+        m.rtt = static_cast<int>(row.integer("rtt", -1));
+        if (row.get("rtt")) g.server_echoes_ping = true;
         m.host = row.flag("host", false) || m.slot == 0;
         g.members.push_back(std::move(m));
     }
@@ -483,8 +654,9 @@ void parse_members(const Value& v, bool is_host, int local_seat) {
 
 bool poll_room() {
     if (!g.in_room) return false;
-    const HttpResponse r = mf_api_request(
-        "GET", "/mf/lobby/room?code=" + g.code, {}, 8);
+    std::string path = "/mf/lobby/room?code=" + g.code;
+    if (const int rtt = pinger().rtt(); rtt >= 0) path += "&rtt=" + std::to_string(rtt);
+    const HttpResponse r = mf_api_request("GET", path, {}, 8);
     if (!r.ok()) {
         g.last_error = error_from(r);
         if (r.status == 404) g.in_room = false;
@@ -495,6 +667,7 @@ bool poll_room() {
     if (!json::parse(r.body, v, &err)) return false;
     g.started = v.flag("started", false);
     g.relay = v.str("relay", g.relay);
+    g.room_name = v.str("name", g.room_name);
     g.session = static_cast<uint32_t>(v.integer("session_id", g.session));
     if (g.session == 0) g.session = 1;
     g.max_slots = std::clamp(static_cast<int>(v.integer("max_slots", g.max_slots)),
@@ -684,11 +857,15 @@ std::string lobby_mismatch_message() {
             return who + " has a different version of the game. Install the same "
                    "version on every PC.";
         if (kind == Mismatch::Rom)
-            return who + "'s ROM file is different from yours (theirs " + m.rom.substr(0, 8) +
-                   ", yours " + local_rom_sha1().substr(0, 8) + "). Everyone needs the exact "
-                   "same .gba file. For a randomizer seed, send one exported file to everyone.";
+            return who + "'s ROM file is different from yours. Everyone needs the same .gba "
+                   "file (for a randomizer seed, share one exported file).";
     }
     return {};
+}
+
+int compat_of(Mismatch kind) {
+    return kind == Mismatch::Build ? RECOMP_LAUNCHER_COMPAT_BUILD
+         : kind == Mismatch::Rom ? RECOMP_LAUNCHER_COMPAT_ROM : RECOMP_LAUNCHER_COMPAT_SAME;
 }
 
 int cb_connect(void*) { return ensure_token() ? 0 : -1; }
@@ -699,6 +876,11 @@ int cb_connecting(void*) { return 0; }
 int cb_set_ready(void*, int ready);
 
 void cb_pump(void*) {
+    // In a room, time the room's relay. While browsing, every room's relay
+    // runs on the same server, so the first one stands in for all of them.
+    pinger().set_target(!g.server_echoes_ping ? std::string()
+                        : g.in_room ? (g.started ? std::string() : g.relay)
+                        : g.rooms.empty() ? std::string() : g.rooms.front().relay);
     pump_login();
     if (g.account_state == RECOMP_LAUNCHER_ACCOUNT_WAITING && !g.login_pending &&
         !g.session_id.empty()) {
@@ -746,6 +928,12 @@ void cb_request_list(void*) {
         LobbyRoom room;
         room.code = row.str("code");
         room.name = row.str("name", "Metroid Fusion");
+        room.host = row.str("host", "");
+        room.relay = row.str("relay", "");
+        room.host_rtt = static_cast<int>(row.integer("host_rtt", -1));
+        if (row.get("host_rtt")) g.server_echoes_ping = true;
+        room.rom = row.str("rom", "");
+        room.build = row.str("build", "");
         room.players = static_cast<int>(row.integer("players", 1));
         room.max_slots = static_cast<int>(row.integer("max_slots", 2));
         if (!room.code.empty() && room.players < room.max_slots)
@@ -763,7 +951,14 @@ int cb_list_get(void*, int index, RecompLauncherCNetplayLobby* out) {
     std::snprintf(out->game_version, sizeof(out->game_version), "%s", kVersion);
     out->player_count = room.players;
     out->max_slots = room.max_slots;
-    out->latency_ms = 40;
+    std::snprintf(out->host_name, sizeof(out->host_name), "%s", room.host.c_str());
+    Member host;
+    host.slot = -1;
+    host.rom = room.rom;
+    host.build = room.build;
+    out->compat = room.rom.empty() && room.build.empty() ? RECOMP_LAUNCHER_COMPAT_UNKNOWN
+                                                          : compat_of(member_mismatch(host));
+    out->latency_ms = pair_latency(room.host_rtt);
     return 1;
 }
 
@@ -797,6 +992,7 @@ int cb_create(void*, const char* lobby_name, char* host_endpoint,
         return -1;
     }
     g.code = v.str("code");
+    g.room_name = v.str("name");
     g.relay = v.str("relay");
     g.session = static_cast<uint32_t>(v.integer("session_id", 0));
     g.seat = static_cast<int>(v.integer("seat", 0));
@@ -827,7 +1023,8 @@ int cb_join(void*, const char* lobby_id, const char* password, char* guest_bind)
         return -1;
     }
     const std::string body =
-        "{\"code\":" + quote(lobby_id) + ",\"name\":" + quote(g.local_name) +
+        "{\"code\":" + quote(lobby_id) + ",\"name\":" +
+        quote(g.account_name.empty() ? g.local_name : g.account_name) +
         ",\"bind\":" + quote(kRelayBind) + ",\"version\":" + quote(kVersion) +
         identity_fields() + "}";
     const HttpResponse r = mf_api_request("POST", "/mf/lobby/join", body);
@@ -842,6 +1039,7 @@ int cb_join(void*, const char* lobby_id, const char* password, char* guest_bind)
         return -1;
     }
     g.code = v.str("code");
+    g.room_name = v.str("name");
     g.relay = v.str("relay");
     g.session = static_cast<uint32_t>(v.integer("session_id", 0));
     g.seat = std::clamp(static_cast<int>(v.integer("seat", 1)), 0, kMaxPlayers - 1);
@@ -878,6 +1076,7 @@ int cb_leave(void*) {
     g.auto_ready_sent = false;
     g.members.clear();
     g.code.clear();
+    g.room_name.clear();
     g.relay.clear();
     g.session = 0;
     g.max_slots = kMinPlayers;
@@ -895,14 +1094,15 @@ int cb_member_get(void*, int index, RecompLauncherCNetplayMember* out) {
     const auto& m = g.members[static_cast<std::size_t>(index)];
     out->slot = m.slot;
     const Mismatch kind = member_mismatch(m);
-    std::snprintf(out->display_name, sizeof(out->display_name), "%s%s", m.name.c_str(),
-                  kind == Mismatch::Rom ? " (different ROM)" :
-                  kind == Mismatch::Build ? " (different version)" : "");
+    // The lobby's ROM column (compat) says when this player's game differs.
+    std::snprintf(out->display_name, sizeof(out->display_name), "%s", m.name.c_str());
     std::snprintf(out->account, sizeof(out->account), "%s", m.account.c_str());
     out->ready = m.ready ? 1 : 0;
     out->is_host = m.host ? 1 : 0;
     out->is_local = m.slot == g.seat ? 1 : 0;
-    out->latency_ms = out->is_local ? -1 : 40;
+    out->latency_ms = out->is_local ? -1 : pair_latency(m.rtt);
+    out->compat = out->is_local || !m.rom.empty() || !m.build.empty()
+                      ? compat_of(kind) : RECOMP_LAUNCHER_COMPAT_UNKNOWN;
     return 1;
 }
 int cb_move_member(void*, int, int) { return -1; }
@@ -1064,6 +1264,8 @@ RecompLauncherCNetplayCallbacks make_callbacks() {
     c.account_error = cb_account_error;
     c.account_sign_out = cb_account_sign_out;
     c.account_set_handle = cb_account_set_handle;
+    c.lobby_code = [](void*) -> const char* { return g.in_room ? g.code.c_str() : ""; };
+    c.lobby_name = [](void*) -> const char* { return g.in_room ? g.room_name.c_str() : ""; };
     return c;
 }
 

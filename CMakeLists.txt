@@ -68,7 +68,7 @@ add_library(game_launcher_ui STATIC src/game_launcher_boot.cpp src/mf_options.cp
 target_compile_definitions(game_launcher_ui PRIVATE MF_CUSTOM_NETPLAY=1 RECOMP_UI_HAS_NETPLAY_HOST=1)
 if(WIN32)
     # WinHTTP is part of Windows; no libcurl DLL to ship.
-    target_link_libraries(game_launcher_ui PUBLIC winhttp)
+    target_link_libraries(game_launcher_ui PUBLIC winhttp ws2_32)
 else()
     find_package(CURL REQUIRED)
     target_link_libraries(game_launcher_ui PUBLIC CURL::libcurl)

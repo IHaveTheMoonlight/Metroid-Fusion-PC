@@ -82,6 +82,15 @@ def _name(data: dict) -> str:
     return value or "Player"
 
 
+def _rtt(value: str | None) -> int:
+    """A client's measured round trip to the relay in ms, or -1 if unknown."""
+    try:
+        rtt = int(value or "")
+    except ValueError:
+        return -1
+    return rtt if 0 <= rtt <= 2000 else -1
+
+
 def _max_slots(data: dict) -> int:
     value = data.get("max_slots", MIN_MEMBERS)
     if isinstance(value, bool) or not isinstance(value, int):
@@ -223,6 +232,7 @@ class Room:
                     "samus_skin": bool(member.get("samus_skin")) and seat is not None,
                     "rom": member.get("rom", ""),
                     "build": member.get("build", ""),
+                    "rtt": member.get("rtt", -1),
                 }
                 for member in sorted(self.members, key=lambda m: m["seat"])
             ],
@@ -375,7 +385,9 @@ async def lobby_join(request: web.Request) -> web.Response:
     room.members.append({
         "seat": seat,
         "account": account["account_id"],
-        "name": _name(data),
+        # The account name, like the host's. Older launchers sent an empty
+        # name for signed-in players, which showed every guest as "Player".
+        "name": account["name"] or _name(data),
         "ready": False,
         "host": False,
         **_identity(data),
@@ -391,6 +403,9 @@ async def lobby_room(request: web.Request) -> web.Response:
     if room is None:
         return _json_error("That room no longer exists", 404)
     room.last_active = time.time()
+    member = _member(room, account)
+    if member is not None and "rtt" in request.query:
+        member["rtt"] = _rtt(request.query.get("rtt"))
     return web.json_response(room.public(account))
 
 
@@ -407,6 +422,12 @@ async def lobby_list(request: web.Request) -> web.Response:
             "players": len(room.members),
             "max_slots": room.max_slots,
             "host": room.members[0]["name"],
+            "relay": f"{RELAY_HOST}:{room.relay_port}",
+            "host_rtt": room.members[0].get("rtt", -1),
+            # What the host boots, so the browser can flag a mismatch
+            # before anyone joins.
+            "rom": room.members[0].get("rom", ""),
+            "build": room.members[0].get("build", ""),
         })
         if len(rows) >= 50:
             break

@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.3.8 — 2026-12-04
+
+- **Online co-op no longer slows down.** Sessions could fall to 75% speed, or about half speed on slower PCs, and stay there. Three causes are fixed:
+  - **Rollback corrections never finished.** Whenever your partner's input arrived late and had to be corrected, the game kept running a second copy of both consoles to keep the picture moving while it re-ran the corrected frames. Unless the PC could run both Game Boys more than twice per frame, the correction never caught up, and the pacer slowed the whole game until it did. Corrections now catch up directly (a brief hitch instead of lasting slowdown), and the smooth second copy is only used when the PC has time to spare for it.
+  - **Lateness was dropped instead of recovered.** After a correction, most of the time it took was dropped instead of being made up over the next frames, so frequent corrections added up to lost speed. Late frames now catch up.
+  - **Room loads were slow.** The Game Boy BIOS routines the game uses while loading a room (decompression and memory copies) ran one instruction at a time with a full sync of both consoles after each one, so a single frame could take 60–70 ms. They now run in batches like the game's own code, about three times faster.
+
+  In two-player tests with constant button presses, speed went from 90% to 99% with no added latency, 89% to 96% at 45 ms and 88% to 92% at 80 ms; a session that had fallen into the never-ending correction went from 75% to full speed, and delay-sync mode went from 97% to 100%. Both players need this version (the lobby already requires matching builds). The game runs exactly as before: co-op state matched the previous build bit for bit.
+- **Netplay** uses the status-screen frame too. The green counters are tabs:
+  - **BROWSE** shows the open lobbies in a framed monitor, with each lobby's host, player count, ping (signal bars, green under 100 ms, yellow under 160 ms, red above) and **ROM**. ROM reads *OK* when the host boots the same `.gba` as you, *DIFF* for a different file and *VER* for a different game version.
+  - **HOST** makes a lobby: name it and pick the player count.
+  - **CODE** joins a lobby by its room code.
+  - **ACCOUNT** shows who you're signed in as.
+
+  Switch tabs with LT/RT (or L/R), press A to join, Y to refresh and B to go back. The footer's gold button does the tab's action (JOIN, CREATE). Signing in happens on the same page, so there's no separate LAN/Online choice or sign-in screen.
+
+  The lobby room matches. Its counters show the room code (give it to a friend so they can join directly), the seats filled, the worst ping and whether the match can start. The monitor lists each seat's player, ping, ROM match and status. **Your display** moved here, and the footer has LEAVE, SETTINGS (ROOM INFO for guests) and START.
+- **Ping is real.** Every lobby and seat used to show 40 ms. Each launcher now times round trips to the room's relay server and reports them to the lobby. The ping shown for another player is your time plus theirs, which is the path your link-cable traffic actually takes. This needs the updated lobby server. Until then, ping shows "--", and the launcher sends no probes to a relay that doesn't understand them.
+- Fixed every player except the host showing as **Player** in online lobbies. Joining players now appear under their uwucammie account name, like the host. The updated lobby server also fixes this for players still on older versions.
+- Fixed the online lobby saying a player's ROM file is different when everyone has the same `.gba`. The check used the ROM from the last time you pressed PLAY, so after picking a different ROM in the launcher it compared the old one. Picking a ROM now saves it right away.
+
 ## 1.3.7 — 2026-12-04
 
 - **Performance.** Frame interpolation now reaches the rate you set. At 120 Hz the display ran at about 69 fps on a still scene, because a frame with nothing to blend was skipped instead of shown again, and the frame pacer's sleep timer was too coarse to fit a second frame into the gap. It now holds a steady 119.5 fps, with frames evenly spaced about 8.4 ms apart. Every rate now reaches the one you set, including rates that aren't a whole multiple of the game's 59.73 fps: 144, 165, 170 and 240 Hz give 144, 165, 170 and 240 presents a second instead of being stuck near 120 (each game frame gets two or three presents, alternating so the average is exact). **Display refresh** in the launcher now presents at your monitor's refresh rate instead of always 120, and the in-game menu has the same choice. Running the game also takes about 45% less CPU, 3.7 ms per frame instead of 6.7 ms. Mod-function hooks are checked with a lookup table instead of a search on every instruction, simple arithmetic, branch and single load/store instructions skip a full CPU-state copy, the decoded-instruction cache is four times larger, the **Skip new-game intro** option only checks the one address it watches, and windowed play runs guest instructions in bursts between frames instead of going through the whole main loop after each one. The game itself runs exactly as before: the emulated state matches the previous build bit for bit.
