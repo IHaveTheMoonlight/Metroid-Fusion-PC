@@ -247,3 +247,46 @@ note = "InitTrack: records sound (re)starts for replacement retriggering"
 addr = 0x080047A8
 mode = "thumb"
 note = "UpdateAudio: mutes replaced sounds before the sequencer keys notes"
+
+# Roaming SA-X (mf_sax.cpp). Solo only and off unless the option is set; the
+# hooks are enabled from mf_solo.cpp's startup. The guest-call return trap at
+# 0x08000010 (inside the header logo) is not a function and is not listed.
+[[mod_function_hook]]
+addr = 0x0800F96C
+mode = "thumb"
+note = "SpriteLoadRoomSprites: roaming SA-X room decision; fast save loading arms on the first room"
+
+[[mod_function_hook]]
+addr = 0x0800E7E8
+mode = "thumb"
+note = "SpriteUpdate: SA-X timers and queued music fades"
+
+[[mod_function_hook]]
+addr = 0x080199A8
+mode = "thumb"
+note = "SaXArc: places a wandering SA-X and tracks the chase, then runs the body"
+
+[[mod_function_hook]]
+addr = 0x08060CC0
+mode = "thumb"
+note = "EventCheckOn_PowerBombsDownloaded: answered for the roaming SA-X only"
+
+[[mod_function_hook]]
+addr = 0x08060CA8
+mode = "thumb"
+note = "EventCheckOn_EngagedSaXArc: answered for the roaming SA-X only"
+
+[[mod_function_hook]]
+addr = 0x08020284
+mode = "thumb"
+note = "Gunship: fast save loading skips the beam-down wait right after spawning"
+
+[[mod_function_hook]]
+addr = 0x08008B78
+mode = "thumb"
+note = "SamusFacingForeground: fast save loading hands control back on the first press"
+
+[[mod_function_hook]]
+addr = 0x08008C90
+mode = "thumb"
+note = "SamusLoadingSaveGfx: fast save loading ends the save-load glow at once"

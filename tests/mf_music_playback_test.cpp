@@ -43,7 +43,7 @@ constexpr uint32_t kPlayerVars[8] = {0x03003E10, 0x03004130, 0x03004450, 0x03004
                                      0x03004590, 0x03004630, 0x030046D0, 0x030047C0};
 constexpr int kChannels = 2;
 
-// Sound ids used by the test and how their scripts end.
+// Sound ids used by the test and how their scripts end (even ids: 0xB6).
 constexpr int kTitle = 74, kSector1 = 4, kItemJingle = 16, kPopup = 20;
 constexpr int kBeamFire = 200, kCharging = 225, kBombSet = 221;
 
@@ -103,7 +103,27 @@ void play(int player, int id) {
     w32(t + 0x10, header_of(id));
     w32(t + 0x18, kPlayerVars[player]);
     w8(t + 0x1E, 0);
-    for (int i = 0; i < kChannels; ++i) w8(kPlayerVars[player] + i * 0x50 + 5, 0x40);
+    w8(t + 0x28, 0);  // queueFlags
+    for (int i = 0; i < kChannels; ++i) {
+        const uint32_t v = kPlayerVars[player] + i * 0x50;
+        w8(v + 0x00, 0x80);  // channel running
+        w8(v + 0x02, 5);     // delay
+        w32(v + 0x24, header_of(id) + 0x20);  // script position
+        w8(v + 5, 0x40);
+    }
+}
+
+uint32_t r32(uint32_t a) {
+    return static_cast<uint32_t>(r8(a)) | (static_cast<uint32_t>(r8(a + 1)) << 8) |
+           (static_cast<uint32_t>(r8(a + 2)) << 16) | (static_cast<uint32_t>(r8(a + 3)) << 24);
+}
+// True when every channel of the player was sent to its 0xB6 end command.
+bool sent_to_end(int player, int id) {
+    for (int i = 0; i < kChannels; ++i) {
+        const uint32_t v = kPlayerVars[player] + i * 0x50;
+        if (r32(v + 0x24) != header_of(id) + 0x20 + 3 || r8(v + 0x02) != 0) return false;
+    }
+    return true;
 }
 
 void stop(int player) { w8(kPlayerTrack[player] + 0x00, 0); }
@@ -167,6 +187,7 @@ uint32_t bus_read_u32(uint32_t a) {
            (static_cast<uint32_t>(bus_read_u16(a + 2)) << 16);
 }
 void bus_write_u8(uint32_t a, uint8_t v) { w8(a, v); }
+void bus_write_u32(uint32_t a, uint32_t v) { w32(a, v); }
 
 const char* mf_music_track_path(int index) {
     if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return nullptr;
@@ -220,17 +241,24 @@ int main(int argc, char** argv) {
     CHECK(frame() == 0);
     CHECK(scale(0) == 0x40);
 
-    // 4. Item jingle via InsertMusic: player 0 stopped, player 1 plays 16,
-    //    gMusicInfo still says Sector 1. The jingle script ends with FINE so
-    //    the replacement plays once and then stays silent.
+    // 4. Item jingle via unk_38a8: player 0 stopped, player 1 plays 16 with
+    //    queueFlags 0x80 (return to the room music), gMusicInfo still says
+    //    Sector 1. The jingle is a one-shot, so the replacement plays once.
     stop(0);
     w8(kMusicInfo + 0x20, 1);
     play(1, kItemJingle);
+    w8(kPlayerTrack[1] + 0x28, 0x80);
     CHECK(wait_for_audio());
     CHECK(scale(1) == 0);
+    CHECK(!sent_to_end(1, kItemJingle));  // still playing: left alone
     const int jingle = audible_frames(60 * 20);
     std::printf("item jingle (once): %d frames\n", jingle);
     CHECK(jingle > 0 && jingle < 60 * 10);
+    // The replacement is over while the cartridge jingle would still run:
+    // its channels are sent to their end command so the game brings the
+    // room music back now.
+    frame();
+    CHECK(sent_to_end(1, kItemJingle));
 
     // 5. Message popup via SoundPlay_3b1c on player 1 while area music plays
     //    unreplaced on player 0.
@@ -242,8 +270,10 @@ int main(int argc, char** argv) {
     CHECK(wait_for_audio());
     CHECK(scale(1) == 0);
     CHECK(scale(0) == 0x40);
-    stop(1);
     audible_frames(600);
+    frame();
+    CHECK(!sent_to_end(1, kPopup));  // no queued return: never cut short
+    stop(1);
 
     // 6. One-shot sound effect on its own player (SoundPlay -> group 2+).
     const int beam_player = group_of(kBeamFire);

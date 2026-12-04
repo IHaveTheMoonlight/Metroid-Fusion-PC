@@ -442,8 +442,11 @@ bool build_background(const GbaBus& bus, int bg_index, std::uint16_t dispcnt,
     if (!memory_view(bus, tilemap_address - 2u, tilemap_header, tilemap_region_bytes) ||
         tilemap_region_bytes < 2u)
         return hardware_fallback();
-    // RoomLoadTileset stores pTilemap one u16 past the "02 00" header.
-    if (read16(tilemap_header) != 2u) return hardware_fallback();
+    // RoomLoadTileset stores pTilemap one u16 past the header without reading
+    // it. Byte 0 is the metatile width (always 2). Stock tilesets leave byte 1
+    // zero, but tilesets saved by newer editors (e.g. Data Pirate Station)
+    // store a row count there, so only byte 0 identifies the format.
+    if (tilemap_header[0] != 2u) return hardware_fallback();
     out.tilemap = tilemap_header + 2u;
     out.tilemap_bytes = tilemap_region_bytes - 2u;
 
@@ -475,12 +478,6 @@ bool layer_matches_native(const GbaBus& bus, int bg, const BgState& background) 
         }
     }
     return valid >= 3 && matching == valid;
-}
-
-bool verify_native_samples(const GbaBus& bus, const std::array<BgState, 4>& backgrounds) {
-    for (int bg = 0; bg < 4; ++bg)
-        if (!layer_matches_native(bus, bg, backgrounds[bg])) return false;
-    return true;
 }
 
 enum class ScenePhase { kNoRoom, kPlay, kTransition };
@@ -868,28 +865,25 @@ void mf_widescreen_frame(const gbarecomp::ExtendedViewFrameInfo* frame) {
             trace_status(0, area, room, "no authenticated background");
             return;
         }
-        if (!verify_native_samples(*bus, g_scene.backgrounds)) {
-            // Scrolling/animated backgrounds can legitimately diverge from the
-            // room-map snapshot between samples. The hardware tilemap is still
-            // the native source of truth, so keep sampling it wrapped in the
-            // margins instead of pillarboxing the whole frame.
-            bool any_enabled = false;
-            for (auto& background : g_scene.backgrounds) {
-                if (!background.enabled) continue;
-                background.kind = BgKind::kHardwareWrapped;
-                background.authenticated = true;
-                any_enabled = true;
-            }
-            if (!any_enabled) {
-                fail_closed();
-                trace_status(0, area, room, "no enabled background");
-                return;
-            }
-            if (std::getenv("MF_WIDESCREEN_TRACE"))
-                std::fprintf(stderr,
-                    "mf_widescreen: tile parity fallback to hardware wrap area=%u room=%u\n",
-                    area, room);
+        // Scrolling/animated backgrounds can legitimately diverge from the
+        // room-map snapshot between samples. The hardware tilemap is still the
+        // native source of truth for such a layer, so it keeps sampling it
+        // wrapped in the margins instead of pillarboxing the whole frame. Only
+        // the layer that diverged is demoted: past the native view the ring
+        // holds columns the game has not streamed yet, so a verified room map
+        // must keep supplying its margins.
+        unsigned demoted = 0;
+        for (int bg = 0; bg < 4; ++bg) {
+            auto& background = g_scene.backgrounds[bg];
+            if (layer_matches_native(*bus, bg, background)) continue;
+            background.kind = BgKind::kHardwareWrapped;
+            background.authenticated = true;
+            demoted |= 1u << bg;
         }
+        if (demoted && std::getenv("MF_WIDESCREEN_TRACE"))
+            std::fprintf(stderr,
+                "mf_widescreen: tile parity fallback to hardware wrap area=%u room=%u "
+                "layers=0x%x\n", area, room, demoted);
         room_sides_available(g_scene.backgrounds, frame->extra_left,
                              frame->extra_right, left_ok, right_ok);
         g_hud_side_bus = bus;

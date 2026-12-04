@@ -605,11 +605,71 @@ void test_hires_ppu_composite_and_occlusion() {
 
     gba::clear_hires_obj_presentation();
 }
+std::array<std::uint8_t, 32> hex_bank(const char* hex) {
+    std::array<std::uint8_t, 32> out{};
+    for (unsigned i = 0; i < 32; ++i) {
+        unsigned v = 0;
+        std::sscanf(hex + i * 2, "%2x", &v);
+        out[i] = static_cast<std::uint8_t>(v);
+    }
+    return out;
+}
+
+// Pause, door and navigation-room fades darken PALRAM step by step while
+// gSamusPalette keeps the stock suit; the pack colours must follow the fade.
+void test_suit_colours_follow_fades() {
+    const auto stock = hex_bank("734e734ee953807247556840ff7fff039600bd006e00e03bb502325be831a628");
+    // Real PALRAM banks captured from the USA ROM while pausing and unpausing.
+    const char* steps[] = {
+        "524a524aa94f606a4751683cbd77bd039400bb006d00a0379402f152c82da628",
+        "ef3def3d2843005a0645673439673903920097006b00202f31028f4a87298520",
+        "ad35ad35a63ac04de538462cb556b5026f0094004a00a02ace012c3e4621841c",
+        "6b2d6b2d252e603dc4304524314631026c007000480020228c01ca31051d6418",
+        "08210821a4252031a324441cad35ad0149006c004600a01929016825e4146314",
+        "c618c6182319c02062182314292529014700490024002011c600061da310420c",
+        "630c630ca21080144210220ca514a500240025002300a00c8400831062082108",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "2104210440042008000400044208420002000200010040042100410820040000",
+        "84108410c11080184110010cc618c600040026000300c00c8400a31061082108",
+        "c618c6184319c024621c22144a294a012700290024004011e700061da210220c",
+        "08210821c42520358324231cce39ce012a004d002600c01929016829e3144210",
+        "6b2d6b2d452e6041a4302424524a52024d005100280040228c01ca35041d4314",
+        "ad35ad35c63ac051e53c452cd65ad6024f0074004a00c02aef012c3e4521641c",
+        "104210424743005e054546345a6b5a03720098004b00402f3102af4a86298520",
+    };
+    for (const char* hex : steps) {
+        const auto live = hex_bank(hex);
+        std::array<std::uint8_t, 32> out{};
+        // Fading the stock colours themselves must give back the game's frame.
+        CHECK(mf_fade_palette_like(stock.data(), live.data(), stock.data(), out.data()));
+        for (unsigned i = 0; i < 16; ++i) {
+            const unsigned a = out[i * 2] | out[i * 2 + 1] << 8;
+            const unsigned b = live[i * 2] | live[i * 2 + 1] << 8;
+            for (unsigned shift = 0; shift < 15; shift += 5)
+                CHECK(std::abs(int((a >> shift) & 31) - int((b >> shift) & 31)) <= 1);
+        }
+        // Custom colours only ever get darker, never brighter or a new hue.
+        const auto custom = hex_bank("734e734ec57e807247556840ff7fff039600bd006e00607c1863325be831a628");
+        CHECK(mf_fade_palette_like(stock.data(), live.data(), custom.data(), out.data()));
+        for (unsigned i = 0; i < 32; i += 2) {
+            const unsigned a = out[i] | out[i + 1] << 8;
+            const unsigned c = custom[i] | custom[i + 1] << 8;
+            for (unsigned shift = 0; shift < 15; shift += 5)
+                CHECK(((a >> shift) & 31) <= ((c >> shift) & 31));
+        }
+    }
+    // The pause screen's own palette is not a fade of the suit.
+    const auto pause = hex_bank("ae14734ea9432066453d083cff7fff037400bb000d00e03bb5021157a6290424");
+    std::array<std::uint8_t, 32> out{};
+    CHECK(!mf_fade_palette_like(stock.data(), pause.data(), stock.data(), out.data()));
+    CHECK(!mf_fade_palette_like(stock.data(), stock.data(), stock.data(), out.data()));
+}
 }  // namespace
 
 int main() {
     test_mfs2_validation();
     test_hires_ppu_composite_and_occlusion();
+    test_suit_colours_follow_fades();
 
     using namespace gbarecomp;
     GbaSessionConfig cfg;

@@ -54,7 +54,7 @@ and enable **System → Skip new-game intro** before starting a new file.
   categories (Sector Music, Boss Music, Ambience, Jingles & Fanfares, Samus,
   Weapons & Explosions, Enemies & Creatures, Voice Announcements and more) with
   a category filter and name/`#id` search. Each row can load an OGG Vorbis
-  (`.ogg`) replacement, preview the replacement or the original sound, and clear
+  (`.ogg`) or MP3 (`.mp3`) replacement, preview the replacement or the original sound, and clear
   the replacement. Replacements loop when the original loops and play once when
   it does not. Mappings persist in `music.ini` (keys are sound ids: 0-99 songs,
   100-744 sound effects); only the replaced sound is muted, everything else
@@ -65,6 +65,17 @@ and enable **System → Skip new-game intro** before starting a new file.
   the current ROM into an editable 2x atlas with a tile guide. The pack is
   stored as `samus.mfs` beside the EXE and applies on the next PLAY. See
   `docs/SAMUS_SKIN_FORMAT.md` for the format and manifest workflow.
+- **Roaming SA-X** (ROM **Options** in the launcher, off by default): the
+  SA-X wanders the station and can turn up in random rooms, with its
+  appearance theme when you walk in. Once it spots you it chases you from room
+  to room through doors; get far enough ahead or put a couple of rooms between
+  you to lose it. It never appears on its own in boss, save, recharge or
+  Navigation rooms but can follow you into them (your ship's docking bay is
+  always safe). Made for randomizer runs; single player only.
+- **Fast save loading** (ROM **Options**, off by default): after loading a
+  file or starting a new game, Samus skips the save-load glow, the ship's
+  beam-down and the facing-the-screen pause; your first button press takes
+  control. Single player only.
 - Save states: F1–F9 load, Shift+F1–F9 save, or slots 1–9 from the menu.
 - Normal battery saves at `saves/metroid_fusion_usa.sav`.
 - Two- to four-player campaign co-op through uwucammie.com.

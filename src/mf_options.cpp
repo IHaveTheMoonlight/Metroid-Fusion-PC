@@ -70,13 +70,19 @@ int get_no_freeze() { return read_option("no_item_freeze") ? 1 : 0; }
 void set_no_freeze(int value) { write_option("no_item_freeze", value); }
 int get_skip_intro() { return read_option("skip_new_game_intro") ? 1 : 0; }
 void set_skip_intro(int value) { write_option("skip_new_game_intro", value); }
+int get_roaming_sax() { return read_option("roaming_sax") ? 1 : 0; }
+void set_roaming_sax(int value) { write_option("roaming_sax", value); }
+int get_fast_save_loading() { return read_option("fast_save_loading") ? 1 : 0; }
+void set_fast_save_loading(int value) { write_option("fast_save_loading", value); }
+int get_beta_life_bar() { return read_option("beta_life_bar") ? 1 : 0; }
+void set_beta_life_bar(int value) { write_option("beta_life_bar", value); }
 
 const RecompLauncherCGameOption kOptions[] = {
     {
         "fusion.no_item_freeze",
         "No item/event freeze",
-        "Item and event banners no longer stop Samus. The audio jingle still "
-        "plays. Applied when the game starts; your ROM file is never modified.",
+        "Item and event banners no longer stop Samus; the jingle still plays. "
+        "Your ROM file is never modified.",
         get_no_freeze,
         set_no_freeze,
     },
@@ -86,6 +92,36 @@ const RecompLauncherCGameOption kOptions[] = {
         "Skip the story cutscene when starting a new file.",
         get_skip_intro,
         set_skip_intro,
+    },
+    {
+        "fusion.fast_save_loading",
+        "Fast save loading",
+        "Move almost as soon as you spawn: skips the save-load glow, the "
+        "ship's beam-down and the facing-the-screen pause. Your first button "
+        "press takes control. Single player only.",
+        get_fast_save_loading,
+        set_fast_save_loading,
+    },
+    {
+        "fusion.beta_life_bar",
+        "Beta life bar",
+        "Replaces the energy counter and tanks with the life bar from the "
+        "game's prerelease footage: a green bar that empties as you lose "
+        "energy, with your current and maximum energy under it. Single "
+        "player only.",
+        get_beta_life_bar,
+        set_beta_life_bar,
+    },
+    {
+        "fusion.roaming_sax",
+        "Roaming SA-X",
+        "The SA-X wanders the station and turns up in random rooms. If it "
+        "spots you it chases you through doors; get far enough ahead, or a "
+        "couple of rooms away, to lose it. It never appears on its own in "
+        "boss, save, recharge or Navigation rooms, and your docking bay is "
+        "always safe. Made for randomizer runs. Single player only.",
+        get_roaming_sax,
+        set_roaming_sax,
     },
 };
 

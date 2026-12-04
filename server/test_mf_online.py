@@ -123,7 +123,28 @@ async def main():
         assert r.status == 200, await r.text()
         r = await client.post("/api/mf/lobby/start", headers=ha, json={"code": code})
         assert r.status == 409
-        r = await client.post(ready, headers=hb, json={"code": code, "ready": True, "samus_skin": guest_skin.hex()})
+        # Same build, different ROM file: the room lists both and refuses to start.
+        build, host_rom, guest_rom = "c" * 64, "1" * 40, "2" * 40
+        r = await client.post(ready, headers=ha, json={"code": code, "ready": True, "samus_skin": host_skin.hex(),
+                                                        "rom": host_rom, "build": build})
+        assert r.status == 200, await r.text()
+        r = await client.post(ready, headers=hb, json={"code": code, "ready": True, "samus_skin": guest_skin.hex(),
+                                                        "rom": guest_rom, "build": build})
+        assert r.status == 200, await r.text()
+        listed = {m["seat"]: m for m in (await r.json())["members"]}
+        assert listed[0]["rom"] == host_rom and listed[1]["rom"] == guest_rom and listed[1]["build"] == build
+        r = await client.post("/api/mf/lobby/start", headers=ha, json={"code": code})
+        assert r.status == 409 and "ROM file is different" in (await r.json())["error"], await r.text()
+        # A different build is named before the ROM.
+        r = await client.post(ready, headers=hb, json={"code": code, "ready": True, "samus_skin": guest_skin.hex(),
+                                                        "rom": host_rom, "build": "d" * 64})
+        assert r.status == 200, await r.text()
+        r = await client.post("/api/mf/lobby/start", headers=ha, json={"code": code})
+        assert r.status == 409 and "different version" in (await r.json())["error"], await r.text()
+        # Malformed values are ignored rather than stored.
+        assert mf_online._identity({"rom": "XYZ", "build": "c" * 63}) == {"rom": "", "build": ""}
+        r = await client.post(ready, headers=hb, json={"code": code, "ready": True, "samus_skin": guest_skin.hex(),
+                                                        "rom": host_rom, "build": build})
         assert r.status == 200, await r.text()
         r = await client.post("/api/mf/lobby/start", headers=ha, json={"code": code})
         assert r.status == 200, await r.text()

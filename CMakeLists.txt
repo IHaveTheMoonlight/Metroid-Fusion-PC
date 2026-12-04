@@ -38,7 +38,8 @@ list(FILTER RUNTIME_DEFINES EXCLUDE REGEX "^GBARECOMP_SRC_DIR=")
 set_property(TARGET gbarecomp_runtime PROPERTY COMPILE_DEFINITIONS ${RUNTIME_DEFINES} GBARECOMP_SRC_DIR="gbarecomp")
 
 add_executable(MetroidFusionRecomp src/main.cpp src/mf_solo.cpp src/mf_widescreen.cpp
-    src/mf_quit.cpp src/mf_skin.cpp src/mf_music_playback.cpp
+    src/mf_quit.cpp src/mf_skin.cpp src/mf_music_playback.cpp src/mf_sax.cpp
+    src/mf_fast_load.cpp src/mf_beta_hud.cpp
     "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
 if(WIN32)
     target_sources(MetroidFusionRecomp PRIVATE src/app.rc)
@@ -63,7 +64,7 @@ if(GBARECOMP_NETPLAY)
 endif()
 
 include("${RECOMP_UI_ROOT}/recomp_ui.cmake")
-add_library(game_launcher_ui STATIC src/game_launcher_boot.cpp src/mf_options.cpp src/mf_netplay.cpp src/mf_update.cpp src/mf_skin_pack.cpp src/mf_text_no_freeze.cpp src/mf_music.cpp src/mf_sound_catalog.cpp src/mf_sprites.cpp src/stb_vorbis.c)
+add_library(game_launcher_ui STATIC src/game_launcher_boot.cpp src/mf_options.cpp src/mf_netplay.cpp src/mf_update.cpp src/mf_skin_pack.cpp src/mf_text_no_freeze.cpp src/mf_music.cpp src/mf_sound_catalog.cpp src/mf_sprites.cpp src/mf_audio_decode.cpp src/stb_vorbis.c)
 target_compile_definitions(game_launcher_ui PRIVATE MF_CUSTOM_NETPLAY=1 RECOMP_UI_HAS_NETPLAY_HOST=1)
 if(WIN32)
     # WinHTTP is part of Windows; no libcurl DLL to ship.
@@ -127,12 +128,12 @@ target_include_directories(mf_sprites_test PRIVATE
 target_link_libraries(mf_sprites_test PRIVATE game_launcher_ui)
 
 add_executable(mf_music_playback_test tests/mf_music_playback_test.cpp
-    src/mf_music_playback.cpp src/stb_vorbis.c)
+    src/mf_music_playback.cpp src/mf_audio_decode.cpp src/stb_vorbis.c)
 target_include_directories(mf_music_playback_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${GBARECOMP_ROOT}/src/armv4t"
     "${GBARECOMP_ROOT}/src/runtime")
-set(MF_TEST_MUSIC_OGG "" CACHE FILEPATH "Optional OGG file for the custom music overlay test")
+set(MF_TEST_MUSIC_OGG "" CACHE FILEPATH "Optional OGG or MP3 file for the custom music overlay test")
 if(MF_TEST_MUSIC_OGG)
     add_test(NAME mf_music_playback_test COMMAND mf_music_playback_test "${MF_TEST_MUSIC_OGG}" "${MF_TEST_MUSIC_OGG}")
 endif()
@@ -158,7 +159,7 @@ endif()
 install(TARGETS MetroidFusionRecomp RUNTIME DESTINATION .)
 
 if(GBARECOMP_NETPLAY)
-    add_executable(mf_skin_tests tests/mf_skin_test.cpp src/mf_skin.cpp
+    add_executable(mf_skin_tests tests/mf_skin_test.cpp src/mf_skin.cpp src/mf_beta_hud.cpp
         src/mf_coop.cpp src/mf_quit.cpp
         "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
     target_include_directories(mf_skin_tests PRIVATE src
