@@ -11,7 +11,7 @@ index 8e5dd43..6eab356 100644
      src/runtime/overlay_loader.cpp
      src/runtime/overlay_compile.cpp
 diff --git a/cmake/GbaNetplay.cmake b/cmake/GbaNetplay.cmake
-index cabc8b6..3212376 100644
+index cabc8b6..7b00d26 100644
 --- a/cmake/GbaNetplay.cmake
 +++ b/cmake/GbaNetplay.cmake
 @@ -96,7 +96,7 @@ if(Python3_Interpreter_FOUND)
@@ -19,10 +19,57 @@ index cabc8b6..3212376 100644
          set_tests_properties(multiplayer_${scenario}_loopback PROPERTIES TIMEOUT 120)
      endforeach()
 -    foreach(scenario delay rollback mismatch policy_mismatch outage startup_loss restart request_checkpoint request_delay request_outage)
-+    foreach(scenario delay rollback mismatch policy_mismatch outage startup_loss shared_startup episode_loss restart request_checkpoint request_delay request_outage immediate immediate_outage immediate_finish_drain immediate_confirmed_finish immediate_budget immediate_short_budget immediate_paced immediate_paced_heavy)
++    foreach(scenario delay rollback mismatch policy_mismatch outage startup_loss shared_startup episode_loss restart request_checkpoint request_delay request_outage immediate immediate_outage immediate_finish_drain immediate_confirmed_finish immediate_budget immediate_short_budget immediate_input_delay immediate_paced immediate_paced_heavy)
          set(use_rollback 1)
          set(relay_scenario ${scenario})
          if(scenario STREQUAL "delay")
+diff --git a/docs/MULTIPLAYER.md b/docs/MULTIPLAYER.md
+index e624e49..69406ef 100644
+--- a/docs/MULTIPLAYER.md
++++ b/docs/MULTIPLAYER.md
+@@ -192,6 +192,42 @@ KEYINPUT. Omitting it from the digest could incorrectly confirm a predicted
+ missing request. Both peers choose the same future boundary only after that
+ control confirms; request and outage scenarios exercise this path.
+ 
++## Immediate rollback: input delay and clock alignment
++
++Games that set `game_rules.immediate_rollback` (Metroid Fusion co-op) do not
++use the episode driver. Each peer predicts remote rows locally and rewinds to
++the first unconfirmed frame when a row differs. Every peer still reads row
++`T + D` for frame `T`. `D` is the agreed wire offset and adds no delay itself.
++
++* **Input delay (per player, adaptive).** `rnet_session_set_local_input_lead`
++  stores the sample taken at frame `T` at wire `T + D + lead`, so it applies
++  `lead` frames later on every machine and reaches the other players that much
++  before they need it. Each player chooses its own lead; rows are keyed by the
++  frame they apply to, so the simulation stays identical. The lead starts from
++  the launcher's measured round trip
++  (`g_gba_netplay_round_trip_hint`), otherwise 2. It then follows the
++  measured worst one-way latency plus 3 ms, between 1 and 4 frames (cap:
++  `GBARECOMP_NETPLAY_MAX_INPUT_DELAY`). It rises at once and falls only after
++  3 s of headroom while the local controls are unchanged, because lowering it
++  skips one sample. `GBARECOMP_NETPLAY_INPUT_DELAY=N` pins it, and 0 restores
++  the old immediate local input.
++* **Measurement.** Bytes 2..10 of each 11-byte row carry the sender's lead and,
++  per seat, how early that seat's rows reach the sender: an EMA and a windowed
++  minimum, in ms, net of that seat's lead. Ours is `-(latency + offset)` and
++  the other player's is `-(latency - offset)`, so their difference gives the
++  clock offset and their sum the one-way latency. Neither side needs an RTT
++  probe.
++* **Clock alignment.** The peer that runs ahead (the first to start leads by
++  the one-way latency; host clocks also drift) asks its pacer to wait
++  (`GbaNetplayMatch::take_sync_delay`, `GbaNetplayPacer::stretch`). Offsets
++  above 12 ms are taken in one wait, followed by a settle period. Smaller ones
++  are trimmed gradually. `GBARECOMP_NETPLAY_TIME_SYNC=0` disables it.
++
++A clean finish prints `netplay stats ...` (corrections, depth histogram,
++snapshots) and `netplay sync ...` (input delay, latency, offset).
++`GBARECOMP_NETPLAY_SYNC_TRACE=1` logs the estimates once a second. The match
++tests pin the delay to 0 except `multiplayer_match_immediate_input_delay`.
++
+ ## Game application
+ 
+ Emerald and Mario Kart desktop builds enable `GBARECOMP_NETPLAY` by default;
 diff --git a/external/arm-recomp-core b/external/arm-recomp-core
 --- a/external/arm-recomp-core
 +++ b/external/arm-recomp-core
@@ -264,18 +311,22 @@ index 215c339..e207cf4 100644
  
  // ── Codegen gap (NOT a dispatch miss) ──────────────────────────────
 diff --git a/src/armv4t/runtime_context.h b/src/armv4t/runtime_context.h
-index 2235d3a..02a6858 100644
+index 2235d3a..f38b540 100644
 --- a/src/armv4t/runtime_context.h
 +++ b/src/armv4t/runtime_context.h
-@@ -38,6 +38,7 @@ struct RuntimeArmContext {
+@@ -38,7 +38,11 @@ struct RuntimeArmContext {
      // Trusted scheduler wiring, not guest state. Runs before a RAM callback can
      // inspect mutable memory, including calls nested inside generated code.
      void (*ram_dispatch_boundary)(std::uint32_t) = nullptr;
 +    bool interpret_missing_rom = false;
      RuntimeForceInterpHook force_interp = nullptr;
++    // force_interp answers 1 for every PC: the session scheduler may skip
++    // calling it per instruction. Only meaningful with force_interp set.
++    bool interpret_all = false;
      void (*entry_hook)(std::uint32_t) = nullptr;
      int (*bios_hook)(std::uint32_t) = nullptr;
-@@ -62,5 +63,16 @@ struct RuntimeDispatchYield {};
+     // Optional per-program dispatch, required when heterogeneous images are
+@@ -62,5 +66,16 @@ struct RuntimeDispatchYield {};
  // Setting either value clears the previous dispatch's pending suspension.
  void runtime_set_return_yield(bool enabled);
  bool runtime_suspend_dispatch(); // returns true, or throws RuntimeDispatchYield
@@ -8188,20 +8239,26 @@ index 6f1282a..23ae37b 100644
          else throw std::invalid_argument("unknown option "+key);
      }
 diff --git a/src/runtime/multiplayer_launch.h b/src/runtime/multiplayer_launch.h
-index 1b66e13..da5f713 100644
+index 1b66e13..7eb0866 100644
 --- a/src/runtime/multiplayer_launch.h
 +++ b/src/runtime/multiplayer_launch.h
-@@ -3,6 +3,7 @@
+@@ -3,6 +3,8 @@
  #include "multiplayer_view.h"
  #include "multiplayer_config.h"
  #include <array>
++#include <atomic>
 +#include <cstddef>
  #include <cstdint>
  #include <filesystem>
  #include <functional>
-@@ -13,8 +14,31 @@
+@@ -12,9 +14,36 @@
+ 
  namespace gba { class GbaBios; }
  namespace gbarecomp {
++// Launcher hint for immediate rollback: the measured round trip in ms between
++// this player and the slowest other player (-1 = unknown). It only seeds the
++// starting input delay; the match measures the link and adapts from there.
++inline std::atomic<int> g_gba_netplay_round_trip_hint{-1};
  struct GbaInstance;
 +class GbaMultiplayerSession;
  struct GbaNetplayLaunch;
@@ -8231,7 +8288,7 @@ index 1b66e13..da5f713 100644
  // The ordinary runtime resolves and verifies assets once, then hands them to
  // the optional netplay runner before activating mods or single-player saves.
  // All borrowed image memory outlives the synchronous run call.
-@@ -25,9 +49,10 @@ struct GbaNetplayBoot {
+@@ -25,9 +54,10 @@ struct GbaNetplayBoot {
      SaveConfiguration save;
      std::filesystem::path local_save, config_directory;
      std::filesystem::path rom_path, bios_path;
@@ -8243,7 +8300,7 @@ index 1b66e13..da5f713 100644
  };
  
  // Launcher-neutral data: shared UI types stay in launcher_seam.h, networking
-@@ -39,15 +64,21 @@ struct GbaNetplayLaunch {
+@@ -39,15 +69,21 @@ struct GbaNetplayLaunch {
      GbaNetplayViewPolicy view_policy;
      GbaNetplayView view = GbaNetplayView::Native;
      bool view_explicit = false;
@@ -8268,17 +8325,57 @@ index 1b66e13..da5f713 100644
      // Installed by make_gba_netplay_launch. This dependency boundary keeps
      // single-player games free of a recomp-net link requirement.
 diff --git a/src/runtime/multiplayer_match.cpp b/src/runtime/multiplayer_match.cpp
-index bdffaa1..727abb6 100644
+index bdffaa1..94da10e 100644
 --- a/src/runtime/multiplayer_match.cpp
 +++ b/src/runtime/multiplayer_match.cpp
-@@ -1,25 +1,37 @@
+@@ -1,25 +1,77 @@
  #include "multiplayer_match.h"
++#include "multiplayer_launch.h"
  #include <retcomm_rbengine/mono_ms.h>
 +#include <algorithm>
++#include <cmath>
  #include <cstdio>
++#include <cstdlib>
  #include <stdexcept>
  
  namespace gbarecomp {
++namespace {
++constexpr double kFramePeriodMs = 280896.0 * 1000.0 / 16777216.0;
++// Side data in each immediate-rollback input row (after the two button
++// bytes): [2] = magic | the sender's input delay, then for seats 0..3 the
++// sender's measured EMA and windowed-minimum arrival slack (ms, int8) of that
++// seat's rows, net of that seat's input delay.
++constexpr std::uint8_t kSideMagic = 0xa0;
++constexpr std::int8_t kSideUnknown = -128;
++// Remote timing needs this many measured rows (about 1.5 s) before it is
++// trusted: the first frames after a start or resume run late on their own.
++constexpr unsigned kSyncWarmup = 90;
++// Lowering the delay must leave this much more room than raising it needs,
++// so an estimate near a frame boundary does not flip the delay back and forth.
++constexpr double kLowerHysteresisMs = 4.0;
++// Spare time the remote rows should arrive with at the latest (jitter room).
++constexpr double kLeadMarginMs = 3.0;
++double steady_ms() {
++    return std::chrono::duration<double,std::milli>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++int env_int(const char* name, int fallback, int lo, int hi) {
++    const char* value=std::getenv(name);
++    if (!value || !*value) return fallback;
++    char* end=nullptr;
++    const long parsed=std::strtol(value,&end,10);
++    if (end==value) return fallback;
++    return static_cast<int>(std::clamp<long>(parsed,lo,hi));
++}
++std::uint8_t side_ms(double value) {
++    return static_cast<std::uint8_t>(static_cast<std::int8_t>(
++        std::clamp(std::lround(value),-127L,127L)));
++}
++bool side_row(const RNetInputSample& sample) {
++    return sample.valid && sample.size==GbaNetplayHost::kSideSampleSize &&
++        (sample.bytes[2]&0xf0)==kSideMagic;
++}
++}
  GbaNetplayMatch::GbaNetplayMatch(GbaMultiplayerSession& simulation, GbaNetplayMatchOptions options)
 -    : simulation_(simulation), options_(std::move(options)), host_(simulation) {
 +    : simulation_(simulation), options_(std::move(options)),
@@ -8303,7 +8400,7 @@ index bdffaa1..727abb6 100644
 +    seat_=n.local_slot; slots_=static_cast<int>(slots); delay_=n.input_delay; prediction_=options_.prediction;
      // Refuse mismatched admission policies before either peer can simulate.
 -    const auto handshake_identity=options_.identity+"|gba-match/2:"+std::to_string(options_.build_fingerprint)+":"+
-+    const auto handshake_identity=options_.identity+"|gba-match/3:"+std::to_string(options_.build_fingerprint)+":"+
++    const auto handshake_identity=options_.identity+"|gba-match/4:"+std::to_string(options_.build_fingerprint)+":"+
          std::to_string(n.protocol_magic)+":"+std::to_string(delay_)+":"+
          std::to_string(prediction_)+":"+std::to_string(options_.rollback)+":"+std::to_string(options_.force_turn)+":"+
 -        std::to_string(options_.planned_finish_tick);
@@ -8316,7 +8413,7 @@ index bdffaa1..727abb6 100644
      host_.sample_local=[this](std::uint32_t tick) {
          const auto buttons=sample_local ? sample_local(tick)&0x3ff : 0;
          return static_cast<std::uint16_t>(buttons|(checkpoint_requested_ ? GbaNetplayHost::kCheckpointRequest : 0));
-@@ -27,10 +39,13 @@ GbaNetplayMatch::GbaNetplayMatch(GbaMultiplayerSession& simulation, GbaNetplayMa
+@@ -27,10 +79,13 @@ GbaNetplayMatch::GbaNetplayMatch(GbaMultiplayerSession& simulation, GbaNetplayMa
      const auto callbacks=host_.delay_callbacks();
      network_.reset(rnet_session_create(&n,&callbacks)); session_=network_.get();
      if (!session_) throw std::runtime_error("cannot create GBA match transport");
@@ -8332,7 +8429,7 @@ index bdffaa1..727abb6 100644
      if (options_.planned_finish_tick) finish_at(options_.planned_finish_tick);
  }
  GbaNetplayMatch::~GbaNetplayMatch() = default;
-@@ -42,20 +57,30 @@ void GbaNetplayMatch::start_driver() {
+@@ -42,20 +97,53 @@ void GbaNetplayMatch::start_driver() {
          const std::uint8_t neutral[2]{};
          rnet_session_prime_delay_inputs(session_,neutral,sizeof(neutral));
      }
@@ -8340,6 +8437,29 @@ index bdffaa1..727abb6 100644
 +    if (options_.immediate_rollback) {
 +        immediate_host_=host_.callbacks();
 +        rnet_session_set_checkpoint_input_passthrough(session_,1);
++        sync_=InputSync{};
++        sync_.lead=2;
++        sync_.need_tick.fill(UINT32_MAX);
++        sync_.max_lead=static_cast<unsigned>(env_int("GBARECOMP_NETPLAY_MAX_INPUT_DELAY",4,0,15));
++        sync_.min_lead=std::min(sync_.min_lead,sync_.max_lead);
++        const int fixed=env_int("GBARECOMP_NETPLAY_INPUT_DELAY",-1,-1,15);
++        sync_.adaptive=fixed<0;
++        if (sync_.adaptive) {
++            // Start from the launcher's ping when there is one: half the round
++            // trip, plus a few ms of host processing and the arrival margin.
++            const int hint=env_int("GBARECOMP_NETPLAY_RTT_HINT",
++                                   g_gba_netplay_round_trip_hint.load(),-1,2000);
++            if (hint>=0)
++                sync_.lead=static_cast<unsigned>(std::ceil((hint*0.5+6.0+kLeadMarginMs)/kFramePeriodMs));
++        }
++        sync_.lead=fixed>=0 ? static_cast<unsigned>(fixed)
++                            : std::clamp(sync_.lead,sync_.min_lead,sync_.max_lead);
++        sync_.lead_max=sync_.lead;
++        sync_.time_sync=env_int("GBARECOMP_NETPLAY_TIME_SYNC",1,0,1)!=0;
++        rnet_session_set_local_input_lead(session_,sync_.lead);
++        host_.annotate_local=[this](RNetInputSample& sample) { sync_annotate(sample); };
++        std::fprintf(stderr,"gba netplay: input delay %u frame(s)%s, clock sync %s\n",sync_.lead,
++                     sync_.adaptive ? " (adaptive)" : "",sync_.time_sync ? "on" : "off");
 +        std::fprintf(stderr,"gba netplay: immediate local input, up to %u predicted frames\n",
 +                     kSpeculativeFrames);
 +    } else if (options_.rollback) {
@@ -8365,7 +8485,7 @@ index bdffaa1..727abb6 100644
      }
      phase_=Phase::Running;
  }
-@@ -63,17 +88,290 @@ void GbaNetplayMatch::fail(std::string message) {
+@@ -63,17 +151,459 @@ void GbaNetplayMatch::fail(std::string message) {
      error_=message.empty() ? "rollback driver requested return to lobby" : std::move(message);
      phase_=Phase::Failed;
      replay_ticks_=replay_ticks(); driver_.reset();
@@ -8395,11 +8515,14 @@ index bdffaa1..727abb6 100644
 +
 +void GbaNetplayMatch::run_immediate_frame(const std::array<std::uint16_t,4>& buttons, bool replay, bool confirmed) {
 +    const auto tick=host_.next_tick();
++    if (!replay) sync_note_need(tick);
 +    std::uint16_t local_buttons=0;
 +    if (!read_immediate_input(seat_,tick,local_buttons))
 +        throw std::runtime_error("local input unavailable at rollback frame " + std::to_string(tick));
 +    if (!confirmed && !immediate_host_.snap_save(immediate_host_.ctx,tick))
 +        throw std::runtime_error("could not save rollback frame: " + host_.error());
++    if (!confirmed) ++stats_.snapshots;
++    if (!replay) { ++stats_.forward; if (confirmed) ++stats_.confirmed_forward; }
 +    std::array<RNetRbFrame,4> rows{};
 +    for (int s=0; s<slots_; ++s) {
 +        rows[s].tick=tick;
@@ -8417,8 +8540,165 @@ index bdffaa1..727abb6 100644
 +        // Checkpoint and campaign boundaries are retained by the host itself.
 +        for (int s=0; s<slots_; ++s)
 +            if (s!=seat_) confirmed_remote_[s]=buttons[s]&0x3ff;
++        sync_note_confirmed(next_unconfirmed_);
 +        ++next_unconfirmed_;
 +    }
++}
++
++void GbaNetplayMatch::sync_note_need(std::uint32_t tick) {
++    const auto slot=tick%InputSync::kHistory;
++    sync_.need_tick[slot]=tick;
++    sync_.need_ms[slot]=steady_ms();
++}
++
++void GbaNetplayMatch::sync_note_confirmed(std::uint32_t tick) {
++    auto& y=sync_;
++    const auto slot=tick%InputSync::kHistory;
++    if (y.need_tick[slot]!=tick) return;
++    const auto wire=tick+static_cast<std::uint32_t>(delay_);
++    const double now=steady_ms();
++    bool measured=false;
++    for (int s=0; s<slots_ && s<4; ++s) {
++        if (s==seat_) continue;
++        const auto age=rnet_session_remote_arrival_age_ms(session_,s,wire);
++        if (age==0xffffffffu) continue;
++        RNetInputSample sample{};
++        if (!rnet_session_peek_input(session_,s,wire,&sample) || !side_row(sample)) continue;
++        // Positive slack: the row was here before the frame that needed it.
++        const double slack=y.need_ms[slot]-(now-static_cast<double>(age));
++        const double net=slack-static_cast<double>(sample.bytes[2]&0x0f)*kFramePeriodMs;
++        if (!y.samples[s]) y.ema[s]=net;
++        else y.ema[s]+=(net-y.ema[s])*0.08;
++        // The windowed minimum starts once warm-up is over.
++        if (++y.samples[s]==kSyncWarmup) y.min_cur[s]=y.min_prev[s]=y.ema[s];
++        else if (y.samples[s]>kSyncWarmup) y.min_cur[s]=std::min(y.min_cur[s],net);
++        measured=true;
++    }
++    if (measured && ++y.window>=60) {
++        y.window=0;
++        for (int s=0; s<4; ++s) {
++            if (y.samples[s]<kSyncWarmup) continue;
++            y.min_prev[s]=y.min_cur[s];
++            y.min_cur[s]=y.ema[s];
++        }
++    }
++}
++
++void GbaNetplayMatch::sync_annotate(RNetInputSample& sample) const {
++    const auto& y=sync_;
++    sample.size=GbaNetplayHost::kSideSampleSize;
++    sample.bytes[2]=static_cast<std::uint8_t>(kSideMagic|(y.lead&0x0f));
++    for (int s=0; s<4; ++s) {
++        std::uint8_t ema=static_cast<std::uint8_t>(kSideUnknown), low=ema;
++        if (s<slots_ && s!=seat_ && y.samples[s]>=kSyncWarmup) {
++            ema=side_ms(y.ema[s]);
++            low=side_ms(std::min(y.min_cur[s],y.min_prev[s]));
++        }
++        sample.bytes[3+2*s]=ema;
++        sample.bytes[4+2*s]=low;
++    }
++}
++
++void GbaNetplayMatch::sync_set_lead(unsigned lead) {
++    auto& y=sync_;
++    if (lead==y.lead) return;
++    std::fprintf(stderr,"gba netplay: input delay %u -> %u frame(s) (one-way ~%.0f ms, clock offset %.1f ms)\n",
++                 y.lead,lead,y.latency_ms,y.offset_ms);
++    y.lead=lead;
++    y.lead_max=std::max(y.lead_max,lead);
++    ++y.changes;
++    rnet_session_set_local_input_lead(session_,lead);
++}
++
++void GbaNetplayMatch::sync_control(std::uint32_t tick) {
++    auto& y=sync_;
++    y.delay_ms=0.0;
++    // Lowering the delay skips one sample, so only do it while the local
++    // controls are unchanged.
++    const auto buttons=host_.sample_local ? host_.sample_local(tick) : std::uint16_t{0};
++    const bool stable=buttons==y.last_buttons;
++    y.last_buttons=buttons;
++    double offset=-1e9, latency=-1e9;
++    bool known=false;
++    for (int s=0; s<slots_ && s<4; ++s) {
++        if (s==seat_ || y.samples[s]<kSyncWarmup) continue;
++        std::uint32_t tip=0;
++        RNetInputSample sample{};
++        if (!rnet_session_remote_tip(session_,s,&tip) ||
++            !rnet_session_peek_input(session_,s,tip,&sample) || !side_row(sample)) continue;
++        const auto peer_ema=static_cast<std::int8_t>(sample.bytes[3+2*seat_]);
++        const auto peer_low=static_cast<std::int8_t>(sample.bytes[4+2*seat_]);
++        if (peer_ema==kSideUnknown || peer_low==kSideUnknown) continue;
++        // Ours: -(latency + our lead over that seat); theirs: -(latency - it).
++        offset=std::max(offset,(peer_ema-y.ema[s])*0.5);
++        latency=std::max(latency,-(peer_low+std::min(y.min_cur[s],y.min_prev[s]))*0.5);
++        known=true;
++    }
++    if (!known) return;
++    y.offset_ms=offset;
++    y.latency_ms=latency;
++    static const bool trace=env_int("GBARECOMP_NETPLAY_SYNC_TRACE",0,0,1)!=0;
++    if (trace && tick%60==0)
++        std::fprintf(stderr,"gba netplay sync: tick=%u delay=%u one_way=%.1f offset=%.1f hold=%u spare=%u\n",
++                     tick,y.lead,latency,offset,y.hold,y.spare);
++    // The peer that runs ahead waits until the clocks agree. A large offset
++    // (match start: the first peer to start leads by the one-way latency; or
++    // after one side stalled) is taken in one wait, then the estimates settle
++    // before acting again. Small offsets are trimmed gradually; the low gain
++    // keeps the delayed feedback from overshooting.
++    if (y.time_sync) {
++        if (y.sync_hold) {
++            if (!--y.sync_hold && y.rewindow) {
++                // Timing measured before the clocks moved would overstate
++                // the latency for another two windows. Start over from here.
++                y.rewindow=false;
++                y.window=0;
++                for (int s=0; s<4; ++s)
++                    if (y.samples[s]>=kSyncWarmup) y.min_cur[s]=y.min_prev[s]=y.ema[s];
++            }
++        } else if (offset>12.0) {
++            y.delay_ms=std::min(offset-2.0,50.0);
++            y.sync_hold=45;
++            y.rewindow=true;
++        } else if (offset>2.0) y.delay_ms=std::min((offset-1.0)*0.03,1.0);
++        // While the clocks are far apart (on either side) the latency
++        // estimate is not settled; keep the current input delay meanwhile.
++        if (std::abs(offset)>12.0 || y.rewindow) y.hold=std::max(y.hold,60u);
++    }
++    if (!y.adaptive) return;
++    if (y.hold) { --y.hold; return; }
++    const auto target_for=[&](double margin) {
++        const auto frames=static_cast<int>(std::ceil((latency+margin)/kFramePeriodMs));
++        return static_cast<unsigned>(std::clamp(frames,static_cast<int>(y.min_lead),
++                                                static_cast<int>(y.max_lead)));
++    };
++    const auto target=target_for(kLeadMarginMs);
++    if (target>y.lead) {
++        sync_set_lead(target);
++        y.hold=120;
++        y.spare=0;
++    } else if (target_for(kLeadMarginMs+kLowerHysteresisMs)<y.lead) {
++        if (++y.spare>=180 && stable) {
++            sync_set_lead(y.lead-1);
++            y.hold=120;
++            y.spare=0;
++        }
++    } else {
++        y.spare=0;
++    }
++}
++
++std::chrono::nanoseconds GbaNetplayMatch::take_sync_delay() {
++    const auto ms=sync_.delay_ms;
++    sync_.delay_ms=0.0;
++    if (ms<=0.0) return std::chrono::nanoseconds::zero();
++    sync_.waited_ms+=ms;
++    return std::chrono::nanoseconds(static_cast<std::int64_t>(ms*1e6));
++}
++
++bool GbaNetplayMatch::prepare_local(std::uint32_t tick) {
++    if (options_.immediate_rollback) sync_control(tick);
++    return rnet_session_prepare_local_tip(session_,tick)!=0;
 +}
 +
 +unsigned GbaNetplayMatch::prediction_depth() const {
@@ -8433,8 +8713,9 @@ index bdffaa1..727abb6 100644
 +}
 +void GbaNetplayMatch::run_render_branch() {
 +    const auto tick=replay_until_;
-+    if (!rnet_session_prepare_local_tip(session_,tick))
++    if (!prepare_local(tick))
 +        throw std::runtime_error("could not publish foreground input");
++    sync_note_need(tick);
 +    std::uint16_t local=0;
 +    if (!read_immediate_input(seat_,tick,local))
 +        throw std::runtime_error("could not read foreground input");
@@ -8552,6 +8833,12 @@ index bdffaa1..727abb6 100644
 +                    if (known!=next_unconfirmed_) break;
 +                }
 +                correction_at_=0;
++                ++stats_.corrections;
++                {
++                    const unsigned d=unconfirmed;
++                    const unsigned bucket=d<=4 ? (d ? d-1 : 0) : d<=6 ? 4 : d<=10 ? 5 : d<=20 ? 6 : 7;
++                    ++stats_.depth[bucket];
++                }
 +                replay_until_=draining ? finish_tick_ : present;
 +                // A two-frame correction can still cross a local deadline
 +                // between steps. Retain the foreground for any replay that
@@ -8565,6 +8852,7 @@ index bdffaa1..727abb6 100644
 +                }
 +                immediate_host_.resim_begin(immediate_host_.ctx);
 +            }
++            else ++stats_.reloads;
 +            // A packet can fill a hole behind the replay cursor. Correct it
 +            // before replaying any more frames from that prediction.
 +            if (!immediate_host_.snap_load(immediate_host_.ctx,next_unconfirmed_))
@@ -8575,6 +8863,7 @@ index bdffaa1..727abb6 100644
 +        }
 +        for (int s=0; s<slots_; ++s)
 +            if (s!=seat_) confirmed_remote_[s]=actual[s]&0x3ff;
++        sync_note_confirmed(next_unconfirmed_);
 +        ++next_unconfirmed_;
 +    }
 +    const auto tick=host_.next_tick();
@@ -8637,7 +8926,7 @@ index bdffaa1..727abb6 100644
 +    // corrections are needed. Keep pumping the transport during that drain.
 +    if (!allow_forward || (finish_tick_ && tick>=finish_tick_) ||
 +        tick-next_unconfirmed_>=kSpeculativeFrames) return Step::Idle;
-+    if (!rnet_session_prepare_local_tip(session_,tick))
++    if (!prepare_local(tick))
 +        throw std::runtime_error("could not publish local input");
 +    bool all_received=false;
 +    const auto buttons=sample_remotes(all_received);
@@ -8658,7 +8947,7 @@ index bdffaa1..727abb6 100644
              throw std::runtime_error("GBA match peer unavailable");
          if (phase_==Phase::Starting) {
              bool ready=false;
-@@ -96,25 +394,28 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
+@@ -96,25 +626,28 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
              return Step::Idle;
          }
          if (host_.return_to_lobby_requested()) throw std::runtime_error(host_.error());
@@ -8697,7 +8986,7 @@ index bdffaa1..727abb6 100644
              agreement_->update_confirmation(through);
              if (!host_.replaying()) {
                  const auto status=agreement_->poll(rbe_mono_ms());
-@@ -137,11 +438,17 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
+@@ -137,11 +670,17 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
                  return Step::Idle;
              }
              replay_ticks_=replay_ticks(); driver_.reset();
@@ -8716,7 +9005,7 @@ index bdffaa1..727abb6 100644
          if (!allow_simulation) return Step::Idle;
          if (driver_) {
              const auto admit=rnet_rb_driver_poll_admit(driver_.get());
-@@ -157,12 +464,34 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
+@@ -157,12 +696,34 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
      } catch (const std::exception& e) { fail(e.what()); return Step::Idle; }
  }
  bool GbaNetplayMatch::take_output(GbaNetplayOutput& output) {
@@ -8755,10 +9044,18 @@ index bdffaa1..727abb6 100644
      std::fprintf(stderr,"gba checkpoint planned seat=%d target=%u sim=%u\n",seat_,tick,host_.next_tick());
  }
 diff --git a/src/runtime/multiplayer_match.h b/src/runtime/multiplayer_match.h
-index 758a7c0..2822c7c 100644
+index 758a7c0..beb9ab2 100644
 --- a/src/runtime/multiplayer_match.h
 +++ b/src/runtime/multiplayer_match.h
-@@ -19,6 +19,13 @@ struct GbaNetplayMatchOptions {
+@@ -2,6 +2,7 @@
+ 
+ #include "multiplayer_checkpoint.h"
+ #include "multiplayer_startup.h"
++#include <chrono>
+ #include <memory>
+ 
+ namespace gbarecomp {
+@@ -19,6 +20,13 @@ struct GbaNetplayMatchOptions {
      // The caller loaded an agreed paired archive; compare it byte-for-byte
      // instead of exchanging the individual cartridge saves at cold startup.
      bool restored_pair = false;
@@ -8772,7 +9069,7 @@ index 758a7c0..2822c7c 100644
      GbaNetplayMatchOptions() {
          rnet_config_init_defaults(&network);
          // Six GBA frames (~100 ms) give ordinary WAN jitter room at startup.
-@@ -47,15 +54,23 @@ public:
+@@ -47,16 +55,45 @@ public:
      // The match owns it; it stays valid until destruction, including failure.
      RNetSession* transport() const { return network_.get(); }
      std::function<std::uint16_t(std::uint32_t)> sample_local;
@@ -8799,9 +9096,31 @@ index 758a7c0..2822c7c 100644
 -    std::uint32_t next_tick() const { return host_.next_tick(); }
 +    std::uint32_t next_tick() const { return render_branch_bound_ ? replay_until_ : host_.next_tick(); }
      std::uint64_t replay_ticks() const;
++    // Diagnostics for immediate rollback (reported once at a clean finish).
++    struct Stats {
++        std::uint64_t corrections = 0;      // replay episodes opened
++        std::uint64_t reloads = 0;          // extra rewinds inside an episode
++        std::uint64_t depth[8] = {};        // 1,2,3,4,5-6,7-10,11-20,21+
++        std::uint64_t forward = 0;          // foreground frames simulated
++        std::uint64_t confirmed_forward = 0;// ... that needed no snapshot
++        std::uint64_t snapshots = 0;        // rollback snapshots saved
++    };
++    // Immediate rollback keeps remote controls ahead of need with a small
++    // input delay that each player picks for its own controls, and keeps the
++    // players' clocks aligned. take_sync_delay() is extra time to wait before
++    // the next local frame (nonzero only while this peer runs ahead).
++    std::chrono::nanoseconds take_sync_delay();
++    unsigned input_delay_frames() const { return sync_.lead; }
++    double one_way_latency_ms() const { return sync_.latency_ms; }
++    double clock_offset_ms() const { return sync_.offset_ms; }
++    unsigned input_delay_max() const { return sync_.lead_max; }
++    unsigned input_delay_changes() const { return sync_.changes; }
++    double clock_sync_wait_ms() const { return sync_.waited_ms; }
++    const Stats& stats() const { return stats_; }
      // Request save-and-leave through ordinary reliable/predicted input history.
      // The request itself must confirm before either peer chooses the boundary.
-@@ -69,9 +84,16 @@ public:
+     void request_checkpoint();
+@@ -69,9 +106,22 @@ public:
      void finish_at(std::uint32_t next_tick);
      const GbaConfirmedCheckpoint& checkpoint() const;
      bool store_checkpoint(const std::filesystem::path&, std::string* error) const;
@@ -8814,11 +9133,17 @@ index 758a7c0..2822c7c 100644
 +    bool read_immediate_input(unsigned seat, std::uint32_t tick, std::uint16_t& buttons);
 +    void run_render_branch();
 +    void resume_replay_state();
++    bool prepare_local(std::uint32_t tick);
++    void sync_note_need(std::uint32_t tick);
++    void sync_note_confirmed(std::uint32_t tick);
++    void sync_control(std::uint32_t tick);
++    void sync_annotate(RNetInputSample&) const;
++    void sync_set_lead(unsigned lead);
 +    std::uint32_t confirmed_through() const;
      GbaMultiplayerSession& simulation_;
      GbaNetplayMatchOptions options_;
      GbaNetplayHost host_;
-@@ -86,7 +108,21 @@ private:
+@@ -86,7 +136,44 @@ private:
      int seat_ = 0, slots_ = 2, delay_ = 2, prediction_ = 6;
      std::uint32_t finish_tick_ = 0;
      std::uint64_t replay_ticks_ = 0;
@@ -8838,10 +9163,33 @@ index 758a7c0..2822c7c 100644
      bool checkpoint_requested_=false;
      bool checkpoint_agreed_=false;
 +    std::uint32_t campaign_saved_through_=0;
++    Stats stats_;
++    struct InputSync {
++        static constexpr unsigned kHistory = 64;
++        // When each tick first ran in the foreground (steady ms).
++        std::array<double,kHistory> need_ms{};
++        std::array<std::uint32_t,kHistory> need_tick{};
++        // Per remote seat, for its rows at this peer: arrival slack minus
++        // the sender's input delay (ms). Equals -(one-way latency + how far
++        // this peer runs ahead of that seat). EMA and windowed minimum.
++        std::array<double,4> ema{};
++        std::array<double,4> min_cur{}, min_prev{};
++        std::array<unsigned,4> samples{};
++        unsigned window = 0;
++        // No input delay outside immediate rollback; start_driver sets it.
++        unsigned lead = 0, min_lead = 1, max_lead = 4, lead_max = 0, changes = 0;
++        bool adaptive = true, time_sync = true;
++        unsigned hold = 0, spare = 0, sync_hold = 0;
++        bool rewindow = false;
++        std::uint16_t last_buttons = 0;
++        double delay_ms = 0.0, waited_ms = 0.0;
++        double offset_ms = 0.0, latency_ms = 0.0;
++    };
++    InputSync sync_;
  };
  }
 diff --git a/src/runtime/multiplayer_netplay.cpp b/src/runtime/multiplayer_netplay.cpp
-index 7b4840e..79ed75e 100644
+index 7b4840e..d9fe3c5 100644
 --- a/src/runtime/multiplayer_netplay.cpp
 +++ b/src/runtime/multiplayer_netplay.cpp
 @@ -1,8 +1,6 @@
@@ -8869,7 +9217,15 @@ index 7b4840e..79ed75e 100644
  GbaNetplayHost& host(void* p) { return *static_cast<GbaNetplayHost*>(p); }
  void sanitize(RNetRbFrame& row) {
      row.buttons &= 0x7ff;
-@@ -44,46 +33,73 @@ bool decode(const RNetInputSample& sample, RNetRbFrame& row) {
+@@ -38,52 +27,80 @@ bool decode(const RNetInputSample& sample, RNetRbFrame& row) {
+     if (!sample.valid) return false;
+     // recomp-net seeds its delay prefix and empty seats with size-zero neutral.
+     if (sample.size == 0) { row.buttons=0; sanitize(row); return true; }
+-    if (sample.size != 2 || (sample.bytes[1] & 0xf8)) return false;
++    if ((sample.size != 2 && sample.size != GbaNetplayHost::kSideSampleSize) ||
++        (sample.bytes[1] & 0xf8)) return false;
+     row.buttons = sample.bytes[0] | (sample.bytes[1] << 8);
+     sanitize(row);
      return true;
  }
  }
@@ -8967,7 +9323,7 @@ index 7b4840e..79ed75e 100644
          return true;
      } catch (const std::exception& e) { fail(e.what()); return false; }
  }
-@@ -104,32 +120,43 @@ bool GbaNetplayHost::copy_checkpoint(std::uint32_t tick,std::uint32_t through,
+@@ -104,32 +121,43 @@ bool GbaNetplayHost::copy_checkpoint(std::uint32_t tick,std::uint32_t through,
      out={tick,std::move(state)};
      return true;
  }
@@ -9025,7 +9381,7 @@ index 7b4840e..79ed75e 100644
      std::fill(inputs_.begin(),inputs_.end(),0);
  }
  void GbaNetplayHost::fail(const char* message) {
-@@ -137,40 +164,40 @@ void GbaNetplayHost::fail(const char* message) {
+@@ -137,40 +165,40 @@ void GbaNetplayHost::fail(const char* message) {
      lobby_requested_ = true;
      output_ready_=false; simulation_.discard_audio_output();
  }
@@ -9093,7 +9449,7 @@ index 7b4840e..79ed75e 100644
  void GbaNetplayHost::publish(std::uint32_t tick,const RNetRbFrame* rows,int slots,bool replay) {
      if (tick != next_tick_ || slots != static_cast<int>(inputs_.size()) || !rows || published_ ||
          replay != replaying_) { fail("invalid netplay input publication boundary"); return; }
-@@ -186,55 +213,85 @@ bool GbaNetplayHost::run_published_tick() {
+@@ -186,55 +214,85 @@ bool GbaNetplayHost::run_published_tick() {
      if (!published_ || lobby_requested_) return false;
      try {
          output_ready_=false; simulation_.discard_audio_output();
@@ -9198,7 +9554,17 @@ index 7b4840e..79ed75e 100644
                for (unsigned i=0;i<3;++i) p->part[i]=parts[i];
                p->part[2]=h.with_control_digest(p->part[2]); }
          catch (const std::exception& e) { host(c).fail(e.what()); }
-@@ -276,18 +333,23 @@ bool GbaNetplayHost::try_delay_frame(RNetSession* session) {
+@@ -253,7 +311,8 @@ RNetHostVTable GbaNetplayHost::delay_callbacks() {
+     result.sample_local = [](rnet_u32 tick,RNetInputSample* s,void* c) {
+         auto& h=host(c); *s={}; s->tick=tick; s->size=2; s->valid=1;
+         try { const auto buttons=h.sample_local ? h.sample_local(tick)&0x7ff : 0;
+-              s->bytes[0]=buttons&0xff; s->bytes[1]=buttons>>8; }
++              s->bytes[0]=buttons&0xff; s->bytes[1]=buttons>>8;
++              if (h.annotate_local) h.annotate_local(*s); }
+         catch (const std::exception& e) { h.fail(e.what()); }
+     };
+     result.publish = [](rnet_u32 tick,const RNetInputSample* samples,int slots,void* c) {
+@@ -276,18 +335,23 @@ bool GbaNetplayHost::try_delay_frame(RNetSession* session) {
      rnet_session_advance(session);
      return true;
  }
@@ -9229,7 +9595,7 @@ index 7b4840e..79ed75e 100644
  }
  } // namespace gbarecomp
 diff --git a/src/runtime/multiplayer_netplay.h b/src/runtime/multiplayer_netplay.h
-index 37bad74..e7fafa4 100644
+index 37bad74..e07181e 100644
 --- a/src/runtime/multiplayer_netplay.h
 +++ b/src/runtime/multiplayer_netplay.h
 @@ -1,7 +1,6 @@
@@ -9240,7 +9606,7 @@ index 37bad74..e7fafa4 100644
  #include <functional>
  #include <optional>
  
-@@ -28,26 +27,41 @@ struct GbaNetplayOutput {
+@@ -28,26 +27,46 @@ struct GbaNetplayOutput {
      std::array<std::uint8_t,gba::GbaPpu::kFramebufferBytes> rgb888{};
      std::vector<std::int16_t> audio;
  };
@@ -9263,6 +9629,11 @@ index 37bad74..e7fafa4 100644
      RNetHostVTable delay_callbacks();
      // Active-high A/B/Select/Start/Right/Left/Up/Down/R/L, little endian.
      std::function<std::uint16_t(std::uint32_t)> sample_local;
++    // Optional input-plane side data appended after the two controller bytes
++    // (immediate rollback: input lead and arrival timing). It travels with
++    // the row but never reaches the guest; decode() reads only the buttons.
++    static constexpr std::uint8_t kSideSampleSize = 11;
++    std::function<void(RNetInputSample&)> annotate_local;
 +    FrameStep frame_step = nullptr;
 +    unsigned (*save_in_progress)(GbaMultiplayerSession&) = nullptr;
 +    int (*quit_stage)(GbaMultiplayerSession&, unsigned seat) = nullptr;
@@ -9285,7 +9656,7 @@ index 37bad74..e7fafa4 100644
      // Consume the newest forward frame once, selecting the machine through the
      // manifest's input-seat mapping. Replay, stalls and repeated calls expose
      // no output. An unconsumed frame is replaced by the next forward frame;
-@@ -73,6 +87,7 @@ public:
+@@ -73,6 +92,7 @@ public:
      // published tick; live agreement must revalidate after draining.
      bool copy_checkpoint(std::uint32_t next_tick, std::uint32_t confirmed_through,
                           GbaConfirmedCheckpoint& out) const;
@@ -9293,7 +9664,7 @@ index 37bad74..e7fafa4 100644
      // Revalidate an already bilaterally accepted candidate after draining.
      // This compares bytes only; it does not certify a new boundary.
      bool checkpoint_unchanged(const GbaConfirmedCheckpoint&) const;
-@@ -82,24 +97,44 @@ public:
+@@ -82,24 +102,44 @@ public:
      // No active driver; call after bootstrap has installed the agreed state.
      void begin_match();
  private:
@@ -9377,10 +9748,10 @@ index fc6c61a..947a118 100644
  }
  }
 diff --git a/src/runtime/multiplayer_pacing.h b/src/runtime/multiplayer_pacing.h
-index ab94268..b90967f 100644
+index ab94268..95d8a1d 100644
 --- a/src/runtime/multiplayer_pacing.h
 +++ b/src/runtime/multiplayer_pacing.h
-@@ -18,15 +18,62 @@ public:
+@@ -18,15 +18,67 @@ public:
      static constexpr auto frame_period = std::chrono::nanoseconds(
          280896LL * 1000000000LL / 16777216LL);
      bool ready(Time now) const { return now >= next_; }
@@ -9441,6 +9812,11 @@ index ab94268..b90967f 100644
 +                                    std::chrono::nanoseconds(margin_limit));
 +        replay_cost_=std::max(std::chrono::nanoseconds(std::chrono::milliseconds(1)),
 +                              replay_cost_*7/8);
++    }
++    // Clock alignment: wait this much longer before the next frame (the
++    // match asks for it while this peer runs ahead of the others).
++    void stretch(std::chrono::nanoseconds extra) {
++        if (extra.count() > 0 && next_ != Time{}) next_ += extra;
      }
  private:
      Time next_{};
@@ -9450,7 +9826,7 @@ index ab94268..b90967f 100644
      bool tried_timer_ = false;
  };
 diff --git a/src/runtime/multiplayer_runner.cpp b/src/runtime/multiplayer_runner.cpp
-index 7bc6a4a..e6834d4 100644
+index 7bc6a4a..25581ba 100644
 --- a/src/runtime/multiplayer_runner.cpp
 +++ b/src/runtime/multiplayer_runner.cpp
 @@ -6,12 +6,179 @@
@@ -10031,7 +10407,7 @@ index 7bc6a4a..e6834d4 100644
          if (events.save_slot && match.phase()==GbaNetplayMatch::Phase::Running) {
              closing=true; match.request_checkpoint();
          }
-@@ -141,23 +600,58 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -141,28 +600,79 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
          if (events.volume_up) window.set_volume(window.volume()+5);
          if (events.volume_down) window.set_volume(window.volume()-5);
          if (events.toggle_fps) window.set_fps_readout(!window.fps_readout());
@@ -10052,7 +10428,10 @@ index 7bc6a4a..e6834d4 100644
 -        if (step==GbaNetplayMatch::Step::Forward) pacer.forwarded(now);
 -        if (match.phase()==GbaNetplayMatch::Phase::Failed)
 +        auto step=poll_frame(now,frame_due);
-+        if (step==GbaNetplayMatch::Step::Forward) pacer.forwarded(now,match.prediction_depth());
++        if (step==GbaNetplayMatch::Step::Forward) {
++            pacer.forwarded(now,match.prediction_depth());
++            pacer.stretch(match.take_sync_delay());
++        }
 +        // Drain rollback replay frames in a tight batch instead of re-pumping
 +        // SDL keyboard/controller state on every single replayed tick.
 +        for (int replay_burst=0; step==GbaNetplayMatch::Step::Replay && replay_burst<7; ++replay_burst) {
@@ -10096,7 +10475,25 @@ index 7bc6a4a..e6834d4 100644
              std::printf("netplay agreed tick=%u bytes=%zu machine=%u\n",match.checkpoint().next_tick,
                  match.checkpoint().state.size(),launch.seat_machine[launch.local_seat]);
              std::printf("netplay replay=%llu view=%u\n",static_cast<unsigned long long>(match.replay_ticks()),
-@@ -171,26 +665,101 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+                 static_cast<unsigned>(launch.view));
+             std::printf("netplay saved pair=%s\n",checkpoint_absolute.string().c_str());
++            {
++                const auto& st=match.stats();
++                std::printf("netplay stats corrections=%llu reloads=%llu depth=1:%llu,2:%llu,3:%llu,4:%llu,5-6:%llu,7-10:%llu,11-20:%llu,21+:%llu forward=%llu confirmed_forward=%llu snapshots=%llu\n",
++                    (unsigned long long)st.corrections,(unsigned long long)st.reloads,
++                    (unsigned long long)st.depth[0],(unsigned long long)st.depth[1],(unsigned long long)st.depth[2],
++                    (unsigned long long)st.depth[3],(unsigned long long)st.depth[4],(unsigned long long)st.depth[5],
++                    (unsigned long long)st.depth[6],(unsigned long long)st.depth[7],
++                    (unsigned long long)st.forward,(unsigned long long)st.confirmed_forward,
++                    (unsigned long long)st.snapshots);
++                std::printf("netplay sync input_delay=%u max_input_delay=%u changes=%u one_way_ms=%.1f clock_offset_ms=%.1f clock_wait_ms=%.1f\n",
++                    match.input_delay_frames(),match.input_delay_max(),match.input_delay_changes(),
++                    match.one_way_latency_ms(),match.clock_offset_ms(),match.clock_sync_wait_ms());
++            }
+             const auto until=GbaNetplayPacer::Clock::now()+std::chrono::seconds(1);
+             while (GbaNetplayPacer::Clock::now()<until) {
+                 if (launch.pump_lobby) launch.pump_lobby();
+@@ -171,26 +681,101 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
              return 0;
          }
          const auto connection=match.connection();
@@ -10215,7 +10612,7 @@ index 7bc6a4a..e6834d4 100644
  }
  }
 diff --git a/src/runtime/multiplayer_session.cpp b/src/runtime/multiplayer_session.cpp
-index 967db7a..a5f8fea 100644
+index 967db7a..fe5acd8 100644
 --- a/src/runtime/multiplayer_session.cpp
 +++ b/src/runtime/multiplayer_session.cpp
 @@ -1,9 +1,12 @@
@@ -10337,7 +10734,7 @@ index 967db7a..a5f8fea 100644
          for (auto& ptr : machines_) {
              auto& instance = *ptr;
              auto& io = instance.bus.io();
-@@ -147,44 +214,82 @@ void GbaMultiplayerSession::run_until(std::uint64_t target) {
+@@ -147,44 +214,83 @@ void GbaMultiplayerSession::run_until(std::uint64_t target) {
                  instance.timing.cycles = cycle_ + 4; // ARM7 HALT wake latency
                  continue;
              }
@@ -10360,8 +10757,8 @@ index 967db7a..a5f8fea 100644
 +            // machine's IWRAM before we bind its full CPU context for dispatch.
 +            if (e.force_interp && e.cpu.R[15]>=0x03000000 && e.cpu.R[15]<0x03008000)
 +                set_active_bus(&instance.bus);
-+            const bool use_interpreter=e.force_interp &&
-+                e.force_interp(e.cpu.R[15]&~1u,(e.cpu.cpsr&CPSR_T_BIT)!=0);
++            const bool use_interpreter=e.force_interp && (e.interpret_all ||
++                e.force_interp(e.cpu.R[15]&~1u,(e.cpu.cpsr&CPSR_T_BIT)!=0));
 +            const bool can_slice = !e.program_dispatch && !e.immediate_override && !e.read_override &&
 +                !e.entry_hook && !e.bios_hook && !ram_callback &&
                  !gba::g_rom_read16_override && !gba::g_rom_read32_override;
@@ -10418,7 +10815,8 @@ index 967db7a..a5f8fea 100644
 +                        if (runtime_dispatch_suspended()) break;
 +                        runtime_call_should_return(g_cpu.R[15]);
 +                    } while (runtime_session_can_continue_slice() && interpreter_region(g_cpu.R[15]) &&
-+                             e.force_interp(g_cpu.R[15]&~1u,(g_cpu.cpsr&CPSR_T_BIT)!=0));
++                             (e.interpret_all ||
++                              e.force_interp(g_cpu.R[15]&~1u,(g_cpu.cpsr&CPSR_T_BIT)!=0)));
 +                } else {
 +                    runtime_dispatch(g_cpu.R[15]);
 +                }
@@ -10442,7 +10840,7 @@ index 967db7a..a5f8fea 100644
          }
          if (next == cycle_) {
              // An IRQ entry/return consumed no emulated cycles; the next
-@@ -196,36 +301,63 @@ void GbaMultiplayerSession::run_until(std::uint64_t target) {
+@@ -196,36 +302,63 @@ void GbaMultiplayerSession::run_until(std::uint64_t target) {
          }
          zero_cycle_passes = 0;
          if (next < cycle_) throw std::logic_error("GBA session lost cycle debt");
@@ -10521,7 +10919,7 @@ index 967db7a..a5f8fea 100644
      if (runtime_has_resumable_context()) {
          if (error) *error = "snapshot load inside native dispatch";
          return false;
-@@ -233,40 +365,37 @@ bool GbaMultiplayerSession::load_state(std::span<const std::uint8_t> bytes, std:
+@@ -233,40 +366,37 @@ bool GbaMultiplayerSession::load_state(std::span<const std::uint8_t> bytes, std:
      try {
          gba::SimulationArchive<true> a(bytes);
          manifest(a,config_);
@@ -10582,7 +10980,7 @@ index 967db7a..a5f8fea 100644
          }
          return true;
      } catch (const std::exception& e) {
-@@ -275,17 +404,9 @@ bool GbaMultiplayerSession::load_state(std::span<const std::uint8_t> bytes, std:
+@@ -275,17 +405,9 @@ bool GbaMultiplayerSession::load_state(std::span<const std::uint8_t> bytes, std:
      }
  }
  std::uint32_t GbaMultiplayerSession::state_hash() const {
@@ -10601,7 +10999,7 @@ index 967db7a..a5f8fea 100644
      std::array<std::uint32_t,3> parts{};
      gba::SimulationArchive<false> first, rest, link;
      for (std::size_t i = 0; i < machines_.size(); ++i) {
-@@ -293,15 +414,19 @@ std::array<std::uint32_t,3> GbaMultiplayerSession::state_hash_parts() const {
+@@ -293,15 +415,19 @@ std::array<std::uint32_t,3> GbaMultiplayerSession::state_hash_parts() const {
          const auto& m = *machines_[i];
          execution_state(a,m.execution);
          a(m.timing.cycles,m.timing.vblank_starts);
@@ -14425,10 +14823,10 @@ index 3c50321..23bba07 100644
          std::printf("dma_tests: %d failure(s)\n", failures);
          return 1;
 diff --git a/tests/link/loopback.py b/tests/link/loopback.py
-index 0627a08..6769092 100644
+index 0627a08..9c031a0 100644
 --- a/tests/link/loopback.py
 +++ b/tests/link/loopback.py
-@@ -11,17 +11,43 @@ from udp_relay import UdpRelay, reserve_routes
+@@ -11,17 +11,48 @@ from udp_relay import UdpRelay, reserve_routes
  exe = str(pathlib.Path(sys.argv[1]).resolve())
  rollback = int(sys.argv[2])
  mode = sys.argv[3] if len(sys.argv) > 3 else "ordinary"
@@ -14441,7 +14839,7 @@ index 0627a08..6769092 100644
      peers, logs = [], []
 -    relay = UdpRelay(port,proxy_sockets,mode,root / "outage")
 +    first_guest_frame = root / "first-guest-frame" if mode == "shared_startup" else None
-+    relay_mode = "immediate_paced" if heavy_paced else mode
++    relay_mode = "immediate_paced" if heavy_paced else "immediate" if mode == "immediate_input_delay" else mode
 +    relay = UdpRelay(port,proxy_sockets,relay_mode,root / "outage", first_guest_frame)
      try:
          relay.start()
@@ -14449,8 +14847,13 @@ index 0627a08..6769092 100644
              env = {k: v for k, v in os.environ.items() if not k.startswith(("RNET_RB_", "GBA_RB_", "RNET_SIM_", "RBE_RB_", "GBA_TEST_"))}
              env["GBA_TEST_PEER_PORT"] = str(port+2+slot)
 +            if paced or mode in ("immediate", "immediate_outage", "immediate_finish_drain", "shared_startup",
-+                                 "immediate_confirmed_finish", "immediate_budget", "immediate_short_budget"):
++                                 "immediate_confirmed_finish", "immediate_budget", "immediate_short_budget",
++                                 "immediate_input_delay"):
 +                env["GBA_TEST_IMMEDIATE"] = "1"
++            if mode == "immediate_input_delay":
++                # Controls apply two frames after sampling (the adaptive input
++                # delay pinned); the confirmed timelines must still agree.
++                env["GBA_TEST_INPUT_DELAY"] = "2"
 +            if paced:
 +                env["GBA_TEST_SHARED_START"] = "1"
 +                env["GBA_TEST_PACED"] = "1"
@@ -14473,7 +14876,7 @@ index 0627a08..6769092 100644
              if mode == "mismatch" and slot == 1:
                  env["GBA_TEST_BOOT_ID"] = "incompatible-runtime-build"
              if mode == "policy_mismatch" and slot == 1:
-@@ -30,9 +56,9 @@ with tempfile.TemporaryDirectory(prefix="gba-link-net-") as tmp:
+@@ -30,9 +61,9 @@ with tempfile.TemporaryDirectory(prefix="gba-link-net-") as tmp:
                  env["GBA_TEST_CHECKPOINT_CORRUPT"] = "1"
              if mode == "restart":
                  env["GBA_TEST_RESTART"] = "1"
@@ -14485,7 +14888,7 @@ index 0627a08..6769092 100644
                  env["GBA_TEST_OUTAGE_TRIGGER"] = str(root / "outage")
              # Force corrections as well as naturally late rows: verify restored
              # state matters, not just that idle peers reach the same final PC.
-@@ -44,7 +70,10 @@ with tempfile.TemporaryDirectory(prefix="gba-link-net-") as tmp:
+@@ -44,7 +75,10 @@ with tempfile.TemporaryDirectory(prefix="gba-link-net-") as tmp:
                  creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0))
          if mode in ("mismatch", "policy_mismatch"):
              assert peers[0].wait(timeout=15) == 11, "host accepted incompatible startup"
@@ -14497,7 +14900,7 @@ index 0627a08..6769092 100644
              print("startup refused a different build or admission policy before any guest frame")
              sys.exit(0)
          if mode == "checkpoint_mismatch":
-@@ -60,15 +89,21 @@ with tempfile.TemporaryDirectory(prefix="gba-link-net-") as tmp:
+@@ -60,15 +94,21 @@ with tempfile.TemporaryDirectory(prefix="gba-link-net-") as tmp:
          reports = [(root / f"peer{i}.txt").read_text().splitlines() for i in range(2)]
          timelines = [dict(line.split() for line in r[1:]) for r in reports]
          common = timelines[0].keys() & timelines[1].keys()
@@ -14522,7 +14925,7 @@ index 0627a08..6769092 100644
              assert not relay.errors, relay.errors
              assert relay.outage_started is not None and relay.dropped > 0, "outage never interrupted gameplay"
              assert time.monotonic()-relay.outage_started >= 6, "peers finished during the outage"
-@@ -76,12 +111,44 @@ with tempfile.TemporaryDirectory(prefix="gba-link-net-") as tmp:
+@@ -76,12 +116,44 @@ with tempfile.TemporaryDirectory(prefix="gba-link-net-") as tmp:
              print(f"recovered after a 6-second complete UDP outage ({relay.dropped} datagrams dropped)")
          if mode == "startup_loss":
              assert relay.upload_acks_dropped > 0 and relay.ready_acks_dropped == 3, "startup loss was not exercised"
@@ -14571,10 +14974,10 @@ index 0627a08..6769092 100644
              print(r[0])
      except Exception:
 diff --git a/tests/link/match_peer.cpp b/tests/link/match_peer.cpp
-index abd03f7..9ba856a 100644
+index abd03f7..6494d92 100644
 --- a/tests/link/match_peer.cpp
 +++ b/tests/link/match_peer.cpp
-@@ -1,16 +1,66 @@
+@@ -1,16 +1,67 @@
  #include "multiplayer_match.h"
 +#include "multiplayer_pacing.h"
  #include "netplay_fixture.h"
@@ -14586,6 +14989,7 @@ index abd03f7..9ba856a 100644
  #include <cstdlib>
  #include <fstream>
  #include <map>
++#include <string>
  #include <thread>
 +#include <vector>
  
@@ -14641,7 +15045,7 @@ index abd03f7..9ba856a 100644
  int run(GbaMultiplayerSession& simulation,int slot,unsigned port,unsigned nonce,bool rollback,
          const std::string& output,bool restored=false) {
      GbaNetplayMatchOptions options;
-@@ -18,10 +68,50 @@ int run(GbaMultiplayerSession& simulation,int slot,unsigned port,unsigned nonce,
+@@ -18,10 +69,59 @@ int run(GbaMultiplayerSession& simulation,int slot,unsigned port,unsigned nonce,
      const auto* override_identity=std::getenv("GBA_TEST_BOOT_ID");
      options.identity=override_identity ? override_identity : identity;
      options.build_fingerprint=0x47424103; options.rollback=rollback;
@@ -14656,6 +15060,15 @@ index abd03f7..9ba856a 100644
 +    const auto* first_frame=std::getenv("GBA_TEST_FIRST_FRAME");
 +    options.immediate_rollback=immediate;
 +    options.shared_cartridge=shared;
++    // The scenarios below engineer exact corrections around immediate local
++    // input. Pin the adaptive input delay unless the scenario chooses one.
++    const auto* input_delay_text=std::getenv("GBA_TEST_INPUT_DELAY");
++    const unsigned input_delay=input_delay_text ? static_cast<unsigned>(std::atoi(input_delay_text)) : 0u;
++#if defined(_WIN32)
++    _putenv_s("GBARECOMP_NETPLAY_INPUT_DELAY",std::to_string(input_delay).c_str());
++#else
++    setenv("GBARECOMP_NETPLAY_INPUT_DELAY",std::to_string(input_delay).c_str(),1);
++#endif
 +    if (replay_budget || short_budget_marker) {
 +        options.frame_step=[](GbaMultiplayerSession& session, const std::uint16_t* buttons,
 +                              std::size_t count) { session.run_frame({buttons,count}); };
@@ -14693,7 +15106,7 @@ index abd03f7..9ba856a 100644
      const auto* routed=std::getenv("GBA_TEST_PEER_PORT");
      const auto peer_port=routed ? std::strtoul(routed,nullptr,10) : port+1-slot;
      const auto bind="127.0.0.1:"+std::to_string(port+slot), peer="127.0.0.1:"+std::to_string(peer_port);
-@@ -29,20 +119,78 @@ int run(GbaMultiplayerSession& simulation,int slot,unsigned port,unsigned nonce,
+@@ -29,20 +129,78 @@ int run(GbaMultiplayerSession& simulation,int slot,unsigned port,unsigned nonce,
      std::string error;
      // A runner cannot publish a speculative pair, even before its first poll.
      if (match.store_checkpoint(output+".paired",&error) || std::filesystem::exists(output+".paired")) return 20;
@@ -14777,7 +15190,7 @@ index abd03f7..9ba856a 100644
          if (match.phase()==GbaNetplayMatch::Phase::Failed) {
              std::fprintf(stderr,"match: %s\n",match.error().c_str());
              return match.next_tick() ? 6 : 11;
-@@ -51,20 +199,53 @@ int run(GbaMultiplayerSession& simulation,int slot,unsigned port,unsigned nonce,
+@@ -51,20 +209,56 @@ int run(GbaMultiplayerSession& simulation,int slot,unsigned port,unsigned nonce,
          if (saw_reconnecting && match.connection().phase==GbaConnectionPhase::Connected) recovered=true;
          if (step!=GbaNetplayMatch::Step::Idle) {
              if (simulation.input_machine(0).bus.save().sram_read(1)!=0x90 ||
@@ -14794,8 +15207,11 @@ index abd03f7..9ba856a 100644
 +                ++drain_replays;
 +            }
 +            if (immediate && !replay) {
++                // Local controls apply input_delay frames after they were
++                // sampled; the first frames repeat the first sample.
 +                const auto tick=match.next_tick()-1;
-+                const auto expected=static_cast<std::uint16_t>(~match.sample_local(tick)&0x3ff);
++                const auto sampled=tick>=input_delay ? tick-input_delay : 0u;
++                const auto expected=static_cast<std::uint16_t>(~match.sample_local(sampled)&0x3ff);
 +                if (simulation.input_machine(slot).bus.io().host_keyinput()!=expected) return 25;
 +            }
              const bool output_ready=match.take_output(frame);
@@ -14834,7 +15250,7 @@ index abd03f7..9ba856a 100644
      if (requested) {
          target=match.checkpoint().next_tick;
          if (target<84 || target>128) return 24;
-@@ -76,10 +257,21 @@ int run(GbaMultiplayerSession& simulation,int slot,unsigned port,unsigned nonce,
+@@ -76,10 +270,21 @@ int run(GbaMultiplayerSession& simulation,int slot,unsigned port,unsigned nonce,
          decoded.state!=match.checkpoint().state || !simulation.load_state(decoded.state,&error) ||
          simulation.state_hash()!=timeline.at(target-1)) return 18;
      std::ofstream report(output);
@@ -14859,7 +15275,7 @@ index abd03f7..9ba856a 100644
      while (rbe_mono_ms()-linger<1000) { match.poll(); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
      return 0;
 diff --git a/tests/link/netplay_test.cpp b/tests/link/netplay_test.cpp
-index 92aedc8..54931b2 100644
+index 92aedc8..6a8c97f 100644
 --- a/tests/link/netplay_test.cpp
 +++ b/tests/link/netplay_test.cpp
 @@ -1,13 +1,302 @@
@@ -15165,7 +15581,7 @@ index 92aedc8..54931b2 100644
  void admission_pacing() {
      using namespace std::chrono;
      using P=gbarecomp::GbaNetplayPacer;
-@@ -18,14 +307,80 @@ void admission_pacing() {
+@@ -18,14 +307,81 @@ void admission_pacing() {
      // A ten-ms frame must leave only the remaining fraction to wait.
      CHECK(!pacer.ready(start+milliseconds(10)));
      CHECK(pacer.ready(start+P::frame_period));
@@ -15213,12 +15629,13 @@ index 92aedc8..54931b2 100644
 +    CHECK(forced.can_start_replay(deadline-microseconds(5250)));
 +
 +    // A delayed frame must leave some time before the next visible frame,
-+    // even when the old cadence would make both frames due at once.
++    // even when the old cadence would make both frames due at once. The gap
++    // is a quarter period so most of the lateness is recovered (1.3.8).
 +    P catching_up;
 +    catching_up.forwarded(start);
 +    const auto delayed=deadline+milliseconds(20);
 +    catching_up.forwarded(delayed);
-+    const auto next_frame=delayed+P::frame_period*3/4;
++    const auto next_frame=delayed+P::frame_period/4;
 +    CHECK(!catching_up.ready(next_frame-nanoseconds(1)));
 +    CHECK(catching_up.ready(next_frame));
 +
@@ -15246,7 +15663,7 @@ index 92aedc8..54931b2 100644
  }
  void confirmed_session_control() {
      using namespace gbarecomp;
-@@ -49,7 +404,46 @@ void confirmed_session_control() {
+@@ -49,7 +405,46 @@ void confirmed_session_control() {
      CHECK(api.digest_master(api.ctx)!=requested_digest);
      CHECK(api.snap_load(api.ctx,1));
      CHECK(host.checkpoint_request(0)==0 && api.digest_master(api.ctx)==requested_digest);
@@ -15293,7 +15710,7 @@ index 92aedc8..54931b2 100644
  void restore_corrected_session() {
      using namespace gbarecomp;
      auto simulation=create(); GbaNetplayHost h(*simulation); const auto api=h.callbacks();
-@@ -99,6 +493,7 @@ void local_output() {
+@@ -99,6 +494,7 @@ void local_output() {
      using namespace gbarecomp;
      auto simulation=create(true,true); GbaNetplayHost host(*simulation); const auto api=host.callbacks();
      GbaNetplayOutput output;
@@ -15301,7 +15718,7 @@ index 92aedc8..54931b2 100644
      CHECK(!host.take_output(0,output));
      RNetRbFrame rows[2]{}; for (auto& row:rows) row.is_valid=1;
      CHECK(api.snap_save(api.ctx,0));
-@@ -113,12 +508,14 @@ void local_output() {
+@@ -113,12 +509,14 @@ void local_output() {
      api.resim_begin(api.ctx); CHECK(api.snap_load(api.ctx,0));
      rows[1].buttons=16;
      api.publish(api.ctx,0,rows,2,1); CHECK(api.run_tick(api.ctx,0));
@@ -15317,7 +15734,7 @@ index 92aedc8..54931b2 100644
      CHECK(output.audio.size()>=548 && output.audio.size()<=550); // only newest tick
      host.begin_match(); CHECK(!host.take_output(0,output));
      bool rejected=false;
-@@ -214,5 +611,155 @@ void demoted_candidate() {
+@@ -214,5 +612,155 @@ void demoted_candidate() {
      CHECK(!host.checkpoint_unchanged(accepted));
      CHECK(host.confirmed_checkpoint().state==simulation->save_state());
  }

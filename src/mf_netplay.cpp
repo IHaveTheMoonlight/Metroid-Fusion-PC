@@ -10,6 +10,7 @@
 // so the existing lobby browser, sign-in page and seat table are reused.
 
 #include "launcher_seam.h"
+#include "multiplayer_launch.h"
 #include "runtime.h"
 #include "mini_json.h"
 #include "mf_skin_pack.h"
@@ -55,7 +56,7 @@ using json::Value;
 
 constexpr const char* kDefaultApiBase = "https://uwucammie.com/api";
 constexpr const char* kProject = "metroid-fusion";
-constexpr const char* kVersion = "1.3.8";   // also the self-update version
+constexpr const char* kVersion = "1.3.9";   // also the self-update version
 constexpr int kMinPlayers = 2;
 constexpr int kMaxPlayers = 4;
 
@@ -1182,6 +1183,11 @@ int cb_fill_launch(void*, RecompLauncherCNetplayLaunch* out) {
     out->session_id = g.session;
     out->input_delay = 6;
     out->input_prediction = 6;
+    // Seed the match's adaptive input delay with the slowest measured path.
+    int round_trip = -1;
+    for (const auto& m : g.members)
+        if (m.slot != g.seat) round_trip = std::max(round_trip, pair_latency(m.rtt));
+    gbarecomp::g_gba_netplay_round_trip_hint.store(round_trip);
     // The server compacts seats to 0..N-1 before flipping started, so the
     // member list is the exact wire-seat set for this match.
     const int players = std::clamp(static_cast<int>(g.members.size()),

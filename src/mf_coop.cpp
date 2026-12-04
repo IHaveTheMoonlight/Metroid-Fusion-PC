@@ -1116,6 +1116,7 @@ void mf_configure_coop(gbarecomp::GbaNetplayLaunch& launch) {
         mf_widescreen_register_bus(&instance.bus);
         instance.execution.interpret_missing_rom=true;
         instance.execution.force_interp=[](std::uint32_t, int) { return 1; };
+        instance.execution.interpret_all=true;
     };
     launch.view_policy.supported=true;
     launch.view_policy.max_view_width=284;

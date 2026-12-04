@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.9 — 2026-12-04
+
+- **Online co-op responds quickly and almost never rolls back.** Your partner's button presses used to reach your game a few frames late, so each time they pressed or released a button the game rewound and replayed those frames (a rollback). That happened on about 1 in 5 frames even over a LAN, and replayed more frames the farther apart you were. Each player now gets a small input delay set from the measured connection: 1 frame on a LAN, 2–3 frames for most online play, and never more than 4. Your own controls take effect that many frames later, and your partner's presses arrive before your game needs them, so there is nothing to rewind. The delay starts from the lobby's ping and keeps adjusting during the match. It goes up as soon as the connection gets slower and comes back down after a few seconds of headroom. Beyond about 60 ms each way, the 4-frame cap leaves occasional 1–2 frame rollbacks rather than adding more input lag.
+- **Both players' games stay in step.** Whoever started first used to run ahead of the other player by the network delay for the whole session, which doubled their rollbacks. PC clocks also drift apart over a long session. The game that is ahead now pauses briefly until both line up: one short wait when the match starts, then small adjustments.
+- In two-player tests from a gameplay save, with buttons changing every few frames for 30 seconds, rollbacks dropped from 371 to 1 at 0 ms latency, from 699 to 7 at 25 ms each way (2772 replayed frames down to 10, almost all in the first second), and from 466 to 21 at 50 ms. At 80 ms each way, replayed frames were halved. Fewer rollbacks also means much less work for the PC during co-op, which matters most on slower machines. The results held with jitter, 2% packet loss, uneven connections and one player starting 3 seconds late. The game itself runs exactly as before: co-op state matched the previous build bit for bit at every latency tested.
+- Co-op uses about 3–5% less CPU by skipping a per-instruction check that always gave the same answer.
+- Both players need this version (the lobby already requires matching builds).
+
 ## 1.3.8 — 2026-12-04
 
 - **Online co-op no longer slows down.** Sessions could fall to 75% speed, or about half speed on slower PCs, and stay there. Three causes are fixed:

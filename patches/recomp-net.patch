@@ -17,7 +17,7 @@ index cf978f0..f7e3470 100644
  
  typedef struct RNetRbDriver RNetRbDriver;
 diff --git a/include/recomp_net/session.h b/include/recomp_net/session.h
-index a63b645..a582c50 100644
+index a63b645..2cb15ad 100644
 --- a/include/recomp_net/session.h
 +++ b/include/recomp_net/session.h
 @@ -223,6 +223,9 @@ void rnet_session_prime_delay_inputs(RNetSession *s, const rnet_u8 *bytes, rnet_
@@ -30,10 +30,20 @@ index a63b645..a582c50 100644
  
  /*
   * Rollback FRAME_COMMIT helpers (RNET_PKT_RB_FRAME_COMMIT). Delay-sync peers
-@@ -259,6 +262,9 @@ int rnet_session_poll_sio_multi_xfer(RNetSession *s, rnet_u8 *unit_id, rnet_u32
+@@ -259,6 +262,19 @@ int rnet_session_poll_sio_multi_xfer(RNetSession *s, rnet_u8 *unit_id, rnet_u32
   * peek_remote_input: non-destructive read of a remote ring row (wire tick).
   */
  int rnet_session_prepare_local_tip(RNetSession *s, rnet_u32 sim_tick);
++/* Local input lead: prepare_local_tip stores the sample taken at sim tick T
++ * at wire T + D + lead (back-filling any gap with the same sample) and the
++ * INPUT bundle ships up to that wire at once. A consumer that keeps reading
++ * wire T + D therefore applies this peer's controls lead frames later, and
++ * every remote peer holds them lead frames before it needs them. The lead is
++ * this peer's own choice (the wire carries rows keyed by the tick they apply
++ * to) and may change at any time; lowering it skips sampling until the sim
++ * reaches the wires already produced. Requires cumulative input ACK. */
++void rnet_session_set_local_input_lead(RNetSession *s, unsigned lead);
++unsigned rnet_session_local_input_lead(const RNetSession *s);
 +/* A speculative session needs old holes to remain retransmittable even after
 + * a newer row arrives. Enable on every player before startup. */
 +void rnet_session_use_cumulative_input_ack(RNetSession *s);
@@ -328,10 +338,10 @@ index d3a74fb..55a6713 100644
                          st->remote_lead);
      np_phase_ctrl_maybe_log(now, sim, st->remote_lead);
 diff --git a/src/session/rnet_session.c b/src/session/rnet_session.c
-index 411099a..7bd2c14 100644
+index 411099a..2238b16 100644
 --- a/src/session/rnet_session.c
 +++ b/src/session/rnet_session.c
-@@ -37,6 +37,8 @@ struct RNetSession
+@@ -37,10 +37,18 @@ struct RNetSession
      RNetSessionPhase phase;
      RNetInputRing local_ring;
      RNetInputRing remote_rings[RNET_MAX_SLOTS];
@@ -340,7 +350,17 @@ index 411099a..7bd2c14 100644
      rnet_u8 peer_ready[RNET_MAX_SLOTS];
      rnet_u8 local_ready;
      rnet_u8 start_sent;
-@@ -48,6 +50,7 @@ struct RNetSession
+     rnet_u8 delay;
++    /* Extra frames the local producer runs ahead of the consumer's wire
++     * (sim + delay). A sample taken at sim tick T is stored at wire
++     * T + delay + local_input_lead, so it applies lead frames later on every
++     * peer and reaches them that much before it is needed. Private to this
++     * peer: the consumer offset (delay) stays the agreed one. */
++    rnet_u8 local_input_lead;
+     /* Mid-session DELAY_SYNC: apply when sim_tick reaches effective_tick. */
+     int delay_pending;
+     rnet_u8 delay_pending_value;
+@@ -48,6 +56,7 @@ struct RNetSession
      rnet_u64 delay_pending_last_tx_ms;
      rnet_u32 sim_tick;
      rnet_u32 highest_remote_ack;
@@ -348,7 +368,7 @@ index 411099a..7bd2c14 100644
      rnet_u64 last_hello_ms;
      rnet_u64 last_ready_ms;
      rnet_u64 last_input_ms;
-@@ -101,6 +104,7 @@ struct RNetSession
+@@ -101,6 +110,7 @@ struct RNetSession
      rnet_u32 state_crc;
      rnet_u32 state_contiguity; /* receiver: bytes from 0 received; sender: unused */
      rnet_u32 state_peer_ack;   /* sender: peer contiguous ACK */
@@ -356,7 +376,7 @@ index 411099a..7bd2c14 100644
      rnet_u32 state_send_cursor;
      rnet_u8 *state_buf;
      rnet_u8 state_rx_bits[(RNET_STATE_MAX_CHUNKS + 7u) / 8u];
-@@ -132,6 +136,7 @@ struct RNetSession
+@@ -132,6 +142,7 @@ struct RNetSession
       * so pre-resync tip rows cannot clobber the post-hard_resync epoch
       * (tick % RNET_HISTORY_LENGTH collisions). Cleared by prime_delay_inputs. */
      int input_send_suppress;
@@ -364,7 +384,7 @@ index 411099a..7bd2c14 100644
      /* Bumped on hard_resync. INPUT/CONFIRM carry this; other-epoch packets are
       * dropped so in-flight tips from a prior sim_tick=0 era cannot first-wins. */
      rnet_u16 input_epoch;
-@@ -365,6 +370,11 @@ static int remote_tick_in_live_window(const RNetSession *s, rnet_u8 slot, rnet_u
+@@ -365,6 +376,11 @@ static int remote_tick_in_live_window(const RNetSession *s, rnet_u8 slot, rnet_u
          return 1;
      }
      tip = rnet_wire_tick_from_sim(s->sim_tick, s->delay);
@@ -376,7 +396,7 @@ index 411099a..7bd2c14 100644
      slop = (rnet_u32)s->cfg.bundle_redundancy + 8u;
      if (slop < 8u)
      {
-@@ -395,6 +405,15 @@ static int remote_tick_in_live_window(const RNetSession *s, rnet_u8 slot, rnet_u
+@@ -395,6 +411,15 @@ static int remote_tick_in_live_window(const RNetSession *s, rnet_u8 slot, rnet_u
      return 0;
  }
  
@@ -392,7 +412,7 @@ index 411099a..7bd2c14 100644
  static void store_remote_frame(RNetSession *s, rnet_u8 slot, const RNetWireFrame *frame)
  {
      RNetInputSample sample;
-@@ -424,6 +443,12 @@ static void store_remote_frame(RNetSession *s, rnet_u8 slot, const RNetWireFrame
+@@ -424,6 +449,12 @@ static void store_remote_frame(RNetSession *s, rnet_u8 slot, const RNetWireFrame
      }
      sample.valid = 1;
      rnet_ring_store(&s->remote_rings[slot], &sample);
@@ -405,7 +425,7 @@ index 411099a..7bd2c14 100644
      {
          rnet_u32 idx = frame->tick % RNET_HISTORY_LENGTH;
          rnet_u64 now = session_now(s);
-@@ -568,7 +593,14 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
+@@ -568,7 +599,14 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
          {
              store_remote_frame(s, pkt->local_slot, &pkt->frames[i]);
          }
@@ -421,7 +441,7 @@ index 411099a..7bd2c14 100644
          {
              s->highest_remote_ack = pkt->ack_tick;
          }
-@@ -1129,6 +1161,7 @@ static void state_drive_sender(RNetSession *s)
+@@ -1129,6 +1167,7 @@ static void state_drive_sender(RNetSession *s)
      rnet_u32 cwnd;
      rnet_u32 chunks_cap;
      rnet_u64 ack_timeout_ms;
@@ -429,7 +449,7 @@ index 411099a..7bd2c14 100644
  
      if (!s->state_active || !s->state_sender || s->state_ready || s->state_buf == NULL)
      {
-@@ -1144,8 +1177,10 @@ static void state_drive_sender(RNetSession *s)
+@@ -1144,8 +1183,10 @@ static void state_drive_sender(RNetSession *s)
                                  : (rnet_u64)RNET_STATE_LAN_ACK_TO_MS;
  
      now = session_now(s);
@@ -442,7 +462,7 @@ index 411099a..7bd2c14 100644
          (s->state_last_begin_ms == 0 || now - s->state_last_begin_ms >= kBeginRetransmitMs))
      {
          n = rnet_proto_encode_state_begin(buf, sizeof(buf), s->cfg.protocol_magic, s->cfg.session_id, s->wire_slot,
-@@ -1170,7 +1205,7 @@ static void state_drive_sender(RNetSession *s)
+@@ -1170,7 +1211,7 @@ static void state_drive_sender(RNetSession *s)
       * lost chunk 0 left peer_ack at 0 with nothing ever resent: the receiver
       * sat in receive with 0/N and the sender logged "0 acked" until the app
       * gave up. Reproduced with the link simulator at 35 ms +/- 15 ms. */
@@ -451,7 +471,7 @@ index 411099a..7bd2c14 100644
      {
          s->state_send_cursor = s->state_peer_ack;
          s->state_last_ack_ms = now; /* avoid spinning every pump */
-@@ -1358,13 +1393,27 @@ static void state_on_ack(RNetSession *s, const RNetDecodedPacket *pkt)
+@@ -1358,13 +1399,27 @@ static void state_on_ack(RNetSession *s, const RNetDecodedPacket *pkt)
      {
          return;
      }
@@ -482,7 +502,7 @@ index 411099a..7bd2c14 100644
          if (s->state_peer_ack > s->state_total)
          {
              s->state_peer_ack = s->state_total;
-@@ -1559,16 +1608,36 @@ static void send_input_bundle(RNetSession *s)
+@@ -1559,16 +1614,36 @@ static void send_input_bundle(RNetSession *s)
      {
          return;
      }
@@ -498,7 +518,8 @@ index 411099a..7bd2c14 100644
      {
          return;
      }
-     tip = rnet_wire_tick_from_sim(s->sim_tick, s->delay);
+-    tip = rnet_wire_tick_from_sim(s->sim_tick, s->delay);
++    tip = rnet_wire_tick_from_sim(s->sim_tick, s->delay) + s->local_input_lead;
 +    const rnet_u32 sampled = rnet_ring_highest_valid(&s->local_ring);
 +    if (sampled < tip)
 +        tip = sampled;
@@ -522,7 +543,7 @@ index 411099a..7bd2c14 100644
      {
          return;
      }
-@@ -1585,21 +1654,28 @@ static void send_input_bundle(RNetSession *s)
+@@ -1585,21 +1660,28 @@ static void send_input_bundle(RNetSession *s)
      }
      lo = (tip + 1U > (rnet_u32)red) ? (tip + 1U - (rnet_u32)red) : 0U;
      /* Peer ACK of our tips: resend from ack+1 when they fell behind the
@@ -562,7 +583,7 @@ index 411099a..7bd2c14 100644
      /* Which peer's progress to acknowledge. Seated peers point at the next
       * seat round; an observer has no "next" seat from a seat of its own, and
       * the sentinel would pick a ring by accident of arithmetic. Seat 0 is the
-@@ -1609,12 +1685,23 @@ static void send_input_bundle(RNetSession *s)
+@@ -1609,12 +1691,23 @@ static void send_input_bundle(RNetSession *s)
          &s->remote_rings[s->is_observer
                               ? 0
                               : ((s->cfg.local_slot + 1) % s->cfg.slot_count)]);
@@ -589,7 +610,7 @@ index 411099a..7bd2c14 100644
          {
              RNetInputSample sample;
              if (rnet_ring_get(&s->local_ring, t, &sample))
-@@ -1630,6 +1717,14 @@ static void send_input_bundle(RNetSession *s)
+@@ -1630,6 +1723,14 @@ static void send_input_bundle(RNetSession *s)
              }
              t++;
          }
@@ -604,7 +625,7 @@ index 411099a..7bd2c14 100644
          if (count == 0)
          {
              continue;
-@@ -2874,12 +2969,15 @@ int rnet_session_state_begin(RNetSession *s, rnet_u8 op, rnet_u8 slot, const voi
+@@ -2874,12 +2975,15 @@ int rnet_session_state_begin(RNetSession *s, rnet_u8 op, rnet_u8 slot, const voi
           * own, small counter. Keep guest uploads out of that space so a fresh
           * upload is never mistaken for a completed host transfer and re-ACKed
           * instead of received. */
@@ -620,7 +641,7 @@ index 411099a..7bd2c14 100644
      s->state_send_cursor = 0;
      s->state_last_tx_ms = 0;
      s->state_last_ack_ms = 0;
-@@ -2957,6 +3055,9 @@ void rnet_session_hard_resync(RNetSession *s)
+@@ -2957,6 +3061,9 @@ void rnet_session_hard_resync(RNetSession *s)
      for (i = 0; i < RNET_MAX_SLOTS; ++i)
      {
          rnet_ring_clear(&s->remote_rings[i]);
@@ -630,7 +651,7 @@ index 411099a..7bd2c14 100644
      }
      memset(s->published_valid, 0, sizeof(s->published_valid));
      memset(s->peer_history_valid, 0, sizeof(s->peer_history_valid));
-@@ -2966,6 +3067,7 @@ void rnet_session_hard_resync(RNetSession *s)
+@@ -2966,6 +3073,7 @@ void rnet_session_hard_resync(RNetSession *s)
      s->desync_local_hash = 0;
      s->desync_remote_hash = 0;
      s->highest_remote_ack = 0;
@@ -638,7 +659,7 @@ index 411099a..7bd2c14 100644
      s->last_input_tip_valid = 0;
      /* Peers may have applied a load on different sim ticks; restart together. */
      s->sim_tick = 0;
-@@ -2986,6 +3088,12 @@ void rnet_session_set_input_send_suppress(RNetSession *s, int suppress)
+@@ -2986,6 +3094,12 @@ void rnet_session_set_input_send_suppress(RNetSession *s, int suppress)
      s->input_send_suppress = suppress ? 1 : 0;
  }
  
@@ -651,10 +672,25 @@ index 411099a..7bd2c14 100644
  void rnet_session_prime_delay_inputs(RNetSession *s, const rnet_u8 *bytes, rnet_u16 size)
  {
      rnet_u32 tip;
-@@ -3102,6 +3210,12 @@ int rnet_session_take_rb_frame_commit(RNetSession *s, rnet_u32 *through_tick,
+@@ -3102,6 +3216,27 @@ int rnet_session_take_rb_frame_commit(RNetSession *s, rnet_u32 *through_tick,
      return 1;
  }
  
++void rnet_session_set_local_input_lead(RNetSession *s, unsigned lead)
++{
++    if (s == NULL || s->is_observer)
++        return;
++    /* Stay well inside the cumulative-ACK live window (half the history). */
++    if (lead > 32u)
++        lead = 32u;
++    s->local_input_lead = (rnet_u8)lead;
++}
++
++unsigned rnet_session_local_input_lead(const RNetSession *s)
++{
++    return s != NULL ? s->local_input_lead : 0u;
++}
++
 +void rnet_session_use_cumulative_input_ack(RNetSession *s)
 +{
 +    if (s && !s->is_observer)
@@ -664,7 +700,16 @@ index 411099a..7bd2c14 100644
  int rnet_session_prepare_local_tip(RNetSession *s, rnet_u32 sim_tick)
  {
      rnet_u32 sample_wire;
-@@ -3235,6 +3349,7 @@ void rnet_session_clear_remote_inputs(RNetSession *s)
+@@ -3115,7 +3250,7 @@ int rnet_session_prepare_local_tip(RNetSession *s, rnet_u32 sim_tick)
+     {
+         return 0;
+     }
+-    sample_wire = rnet_wire_tick_from_sim(sim_tick, s->delay);
++    sample_wire = rnet_wire_tick_from_sim(sim_tick, s->delay) + s->local_input_lead;
+     /* Fill EVERY missing wire in [sim .. sim+D], not just the tip. In steady
+      * state only sample_wire is missing (one sample/admit, unchanged). After
+      * a mid-session DELAY_SYNC increase the production tip jumps from
+@@ -3235,6 +3370,7 @@ void rnet_session_clear_remote_inputs(RNetSession *s)
      {
          return;
      }
@@ -672,7 +717,7 @@ index 411099a..7bd2c14 100644
      for (i = 0; i < RNET_MAX_SLOTS; ++i)
      {
          if (i == s->cfg.local_slot)
-@@ -3242,6 +3357,7 @@ void rnet_session_clear_remote_inputs(RNetSession *s)
+@@ -3242,6 +3378,7 @@ void rnet_session_clear_remote_inputs(RNetSession *s)
          rnet_ring_clear(&s->remote_rings[i]);
      }
      s->highest_remote_ack = 0;
