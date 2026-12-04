@@ -8268,7 +8268,7 @@ index 1b66e13..da5f713 100644
      // Installed by make_gba_netplay_launch. This dependency boundary keeps
      // single-player games free of a recomp-net link requirement.
 diff --git a/src/runtime/multiplayer_match.cpp b/src/runtime/multiplayer_match.cpp
-index bdffaa1..261128f 100644
+index bdffaa1..727abb6 100644
 --- a/src/runtime/multiplayer_match.cpp
 +++ b/src/runtime/multiplayer_match.cpp
 @@ -1,25 +1,37 @@
@@ -8365,7 +8365,7 @@ index bdffaa1..261128f 100644
      }
      phase_=Phase::Running;
  }
-@@ -63,17 +88,278 @@ void GbaNetplayMatch::fail(std::string message) {
+@@ -63,17 +88,290 @@ void GbaNetplayMatch::fail(std::string message) {
      error_=message.empty() ? "rollback driver requested return to lobby" : std::move(message);
      phase_=Phase::Failed;
      replay_ticks_=replay_ticks(); driver_.reset();
@@ -8472,6 +8472,15 @@ index bdffaa1..261128f 100644
 +    render_branch_bound_=render_frame_ready_=false;
 +}
 +GbaNetplayMatch::Step GbaNetplayMatch::poll_immediate(bool allow_forward, bool allow_replay) {
++    if (replay_until_ && render_branch_available_ && !render_branch_allowed_) {
++        // The host cannot afford a duplicate display timeline. Drop it and
++        // finish this correction directly instead of extending it forever.
++        if (replay_until_>render_branch_start_)
++            if (auto* observer=simulation_.input_machine(seat_).ppu.presentation_observer())
++                observer->restored();
++        simulation_.release_retained_timeline();
++        render_branch_available_=false;
++    }
 +    if (allow_forward && can_forward_during_replay()) {
 +        // Maintain the local display timeline at its usual deadline. The
 +        // corrected timeline keeps progressing between foreground frames.
@@ -8513,7 +8522,9 @@ index bdffaa1..261128f 100644
 +                // Opening a correction can consume the time reserved for
 +                // the next local frame. Wait while this timeline can still
 +                // advance, even before a replay branch has been created.
-+                if (!allow_replay && !draining && unconfirmed<kSpeculativeFrames &&
++                // Without a display branch, deferring only lengthens the
++                // correction by every predicted frame run in the meantime.
++                if (!allow_replay && render_branch_allowed_ && !draining && unconfirmed<kSpeculativeFrames &&
 +                    options_.shared_cartridge && options_.frame_step) break;
 +                // Let closely spaced packets fill holes before repeating a
 +                // multi-frame correction. At the save boundary there are no
@@ -8545,7 +8556,8 @@ index bdffaa1..261128f 100644
 +                // A two-frame correction can still cross a local deadline
 +                // between steps. Retain the foreground for any replay that
 +                // can need a second poll.
-+                if (!draining && unconfirmed>1 && options_.shared_cartridge && options_.frame_step) {
++                if (!draining && unconfirmed>1 && render_branch_allowed_ &&
++                    options_.shared_cartridge && options_.frame_step) {
 +                    render_buttons_=predicted_remote_;
 +                    simulation_.retain_before_next_restore();
 +                    render_branch_available_=true;
@@ -8646,7 +8658,7 @@ index bdffaa1..261128f 100644
              throw std::runtime_error("GBA match peer unavailable");
          if (phase_==Phase::Starting) {
              bool ready=false;
-@@ -96,25 +382,28 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
+@@ -96,25 +394,28 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
              return Step::Idle;
          }
          if (host_.return_to_lobby_requested()) throw std::runtime_error(host_.error());
@@ -8685,7 +8697,7 @@ index bdffaa1..261128f 100644
              agreement_->update_confirmation(through);
              if (!host_.replaying()) {
                  const auto status=agreement_->poll(rbe_mono_ms());
-@@ -137,11 +426,17 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
+@@ -137,11 +438,17 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
                  return Step::Idle;
              }
              replay_ticks_=replay_ticks(); driver_.reset();
@@ -8704,7 +8716,7 @@ index bdffaa1..261128f 100644
          if (!allow_simulation) return Step::Idle;
          if (driver_) {
              const auto admit=rnet_rb_driver_poll_admit(driver_.get());
-@@ -157,12 +452,34 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
+@@ -157,12 +464,34 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
      } catch (const std::exception& e) { fail(e.what()); return Step::Idle; }
  }
  bool GbaNetplayMatch::take_output(GbaNetplayOutput& output) {
@@ -8743,7 +8755,7 @@ index bdffaa1..261128f 100644
      std::fprintf(stderr,"gba checkpoint planned seat=%d target=%u sim=%u\n",seat_,tick,host_.next_tick());
  }
 diff --git a/src/runtime/multiplayer_match.h b/src/runtime/multiplayer_match.h
-index 758a7c0..253c432 100644
+index 758a7c0..2822c7c 100644
 --- a/src/runtime/multiplayer_match.h
 +++ b/src/runtime/multiplayer_match.h
 @@ -19,6 +19,13 @@ struct GbaNetplayMatchOptions {
@@ -8760,7 +8772,7 @@ index 758a7c0..253c432 100644
      GbaNetplayMatchOptions() {
          rnet_config_init_defaults(&network);
          // Six GBA frames (~100 ms) give ordinary WAN jitter room at startup.
-@@ -47,15 +54,18 @@ public:
+@@ -47,15 +54,23 @@ public:
      // The match owns it; it stays valid until destruction, including failure.
      RNetSession* transport() const { return network_.get(); }
      std::function<std::uint16_t(std::uint32_t)> sample_local;
@@ -8775,6 +8787,11 @@ index 758a7c0..253c432 100644
 +    Step poll(bool allow_simulation = true, bool allow_replay = true);
      bool take_output(GbaNetplayOutput&);
 +    bool can_forward_during_replay() const;
++    // A display branch during a correction simulates every foreground frame
++    // twice. It only converges when the host can run well over two frames per
++    // frame period; otherwise corrections catch up directly (classic
++    // rollback), which costs a short hitch instead of sustained slowdown.
++    void set_render_branch_allowed(bool allowed) { render_branch_allowed_=allowed; }
 +    unsigned prediction_depth() const;
      Phase phase() const { return phase_; }
      GbaConnectionStatus connection() const { return connection_; }
@@ -8784,7 +8801,7 @@ index 758a7c0..253c432 100644
      std::uint64_t replay_ticks() const;
      // Request save-and-leave through ordinary reliable/predicted input history.
      // The request itself must confirm before either peer chooses the boundary.
-@@ -69,9 +79,16 @@ public:
+@@ -69,9 +84,16 @@ public:
      void finish_at(std::uint32_t next_tick);
      const GbaConfirmedCheckpoint& checkpoint() const;
      bool store_checkpoint(const std::filesystem::path&, std::string* error) const;
@@ -8801,7 +8818,7 @@ index 758a7c0..253c432 100644
      GbaMultiplayerSession& simulation_;
      GbaNetplayMatchOptions options_;
      GbaNetplayHost host_;
-@@ -86,7 +103,20 @@ private:
+@@ -86,7 +108,21 @@ private:
      int seat_ = 0, slots_ = 2, delay_ = 2, prediction_ = 6;
      std::uint32_t finish_tick_ = 0;
      std::uint64_t replay_ticks_ = 0;
@@ -8817,6 +8834,7 @@ index 758a7c0..253c432 100644
 +    std::array<std::uint16_t,4> render_buttons_{};
 +    std::uint32_t render_branch_start_ = 0;
 +    bool render_branch_available_=false, render_branch_bound_=false, render_frame_ready_=false;
++    bool render_branch_allowed_=true;
      bool checkpoint_requested_=false;
      bool checkpoint_agreed_=false;
 +    std::uint32_t campaign_saved_through_=0;
@@ -9359,10 +9377,10 @@ index fc6c61a..947a118 100644
  }
  }
 diff --git a/src/runtime/multiplayer_pacing.h b/src/runtime/multiplayer_pacing.h
-index ab94268..d01b60d 100644
+index ab94268..b90967f 100644
 --- a/src/runtime/multiplayer_pacing.h
 +++ b/src/runtime/multiplayer_pacing.h
-@@ -18,15 +18,60 @@ public:
+@@ -18,15 +18,62 @@ public:
      static constexpr auto frame_period = std::chrono::nanoseconds(
          280896LL * 1000000000LL / 16777216LL);
      bool ready(Time now) const { return now >= next_; }
@@ -9407,9 +9425,11 @@ index ab94268..d01b60d 100644
 +        const auto excess = std::clamp(prediction_depth, pressure_start, 40u) - pressure_start;
 +        if (excess || next_==Time{} || frame_start>next_+frame_period*4) next_=frame_start;
 +        const auto period=frame_period+frame_period*excess/30;
-+        // A late local frame can recover some time. Leave room between
-+        // frames for input and rollback work when several deadlines are past.
-+        next_=std::max(next_+period,frame_start+period*3/4);
++        // A late local frame (after a rollback catch-up) recovers most of
++        // the lost time over the next frames. Leave a little room between
++        // frames for input and rollback work when several deadlines are past;
++        // a wider gap here drops the lateness instead of recovering it.
++        next_=std::max(next_+period,frame_start+period/4);
 +        // Learn a higher replay cost immediately and let isolated CPU hitches
 +        // fade as foreground frames arrive.
 +        // As unconfirmed frames build up, give corrections more time to
@@ -9430,7 +9450,7 @@ index ab94268..d01b60d 100644
      bool tried_timer_ = false;
  };
 diff --git a/src/runtime/multiplayer_runner.cpp b/src/runtime/multiplayer_runner.cpp
-index 7bc6a4a..22a66ef 100644
+index 7bc6a4a..e6834d4 100644
 --- a/src/runtime/multiplayer_runner.cpp
 +++ b/src/runtime/multiplayer_runner.cpp
 @@ -6,12 +6,179 @@
@@ -9741,7 +9761,7 @@ index 7bc6a4a..22a66ef 100644
      }
      struct DetachPresentation {
          GbaMultiplayerSession& simulation;
-@@ -112,25 +330,236 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -112,25 +330,266 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
          throw std::runtime_error("cannot open netplay transport");
      HostWindow window;
      if (!window.open(boot.scale,initial_width,160,boot.title.c_str(),boot.screen.c_str(),
@@ -9919,8 +9939,38 @@ index 7bc6a4a..22a66ef 100644
 +        return buttons;
 +    };
      GbaNetplayPacer pacer;
++    // Decide whether a correction may keep a separate display timeline. That
++    // branch runs each foreground frame twice, so the replay only converges
++    // when a forward frame plus two replayed frames fit well inside a frame
++    // period. Slower hosts (or heavier scenes) catch up directly instead.
++    const char* branch_env=std::getenv("GBARECOMP_NETPLAY_BRANCH");
++    const int branch_force=branch_env && *branch_env ? (*branch_env=='0' ? 0 : 1) : -1;
++    double forward_cost_ms=0.0, replay_cost_ms=0.0;
++    bool branch_allowed=branch_force!=0;
++    match.set_render_branch_allowed(branch_allowed);
++    const auto update_branch_budget=[&](GbaNetplayMatch::Step step, double ms) {
++        if (step==GbaNetplayMatch::Step::Forward)
++            forward_cost_ms=forward_cost_ms==0.0 ? ms : forward_cost_ms+(ms-forward_cost_ms)*0.05;
++        else if (step==GbaNetplayMatch::Step::Replay)
++            replay_cost_ms=replay_cost_ms==0.0 ? ms : replay_cost_ms+(ms-replay_cost_ms)*0.05;
++        else return;
++        if (branch_force>=0) return;
++        const double period_ms=std::chrono::duration<double,std::milli>(GbaNetplayPacer::frame_period).count();
++        // A replay frame costs about as much as a forward one; before any
++        // replay has been measured, use the forward cost.
++        const double replay=replay_cost_ms>0.0 ? replay_cost_ms : forward_cost_ms;
++        const double need=forward_cost_ms+2.0*replay;
++        const bool allowed=branch_allowed ? need<=period_ms*0.85 : need<=period_ms*0.7;
++        if (allowed!=branch_allowed) {
++            branch_allowed=allowed;
++            match.set_render_branch_allowed(allowed);
++        }
++    };
 +    const auto poll_frame=[&](GbaNetplayPacer::Time started, bool allow_forward) {
++        const auto poll_started=GbaNetplayPacer::Clock::now();
 +        const auto step=match.poll(allow_forward,pacer.can_start_replay(started));
++        update_branch_budget(step,std::chrono::duration<double,std::milli>(
++            GbaNetplayPacer::Clock::now()-poll_started).count());
 +        if (step==GbaNetplayMatch::Step::Replay)
 +            pacer.replayed(started,GbaNetplayPacer::Clock::now());
 +        return step;
@@ -9981,7 +10031,7 @@ index 7bc6a4a..22a66ef 100644
          if (events.save_slot && match.phase()==GbaNetplayMatch::Phase::Running) {
              closing=true; match.request_checkpoint();
          }
-@@ -141,23 +570,58 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -141,23 +600,58 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
          if (events.volume_up) window.set_volume(window.volume()+5);
          if (events.volume_down) window.set_volume(window.volume()-5);
          if (events.toggle_fps) window.set_fps_readout(!window.fps_readout());
@@ -10046,7 +10096,7 @@ index 7bc6a4a..22a66ef 100644
              std::printf("netplay agreed tick=%u bytes=%zu machine=%u\n",match.checkpoint().next_tick,
                  match.checkpoint().state.size(),launch.seat_machine[launch.local_seat]);
              std::printf("netplay replay=%llu view=%u\n",static_cast<unsigned long long>(match.replay_ticks()),
-@@ -171,26 +635,101 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -171,26 +665,101 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
              return 0;
          }
          const auto connection=match.connection();
@@ -10165,7 +10215,7 @@ index 7bc6a4a..22a66ef 100644
  }
  }
 diff --git a/src/runtime/multiplayer_session.cpp b/src/runtime/multiplayer_session.cpp
-index 967db7a..b6c8d89 100644
+index 967db7a..a5f8fea 100644
 --- a/src/runtime/multiplayer_session.cpp
 +++ b/src/runtime/multiplayer_session.cpp
 @@ -1,9 +1,12 @@
@@ -10287,7 +10337,7 @@ index 967db7a..b6c8d89 100644
          for (auto& ptr : machines_) {
              auto& instance = *ptr;
              auto& io = instance.bus.io();
-@@ -147,44 +214,78 @@ void GbaMultiplayerSession::run_until(std::uint64_t target) {
+@@ -147,44 +214,82 @@ void GbaMultiplayerSession::run_until(std::uint64_t target) {
                  instance.timing.cycles = cycle_ + 4; // ARM7 HALT wake latency
                  continue;
              }
@@ -10298,8 +10348,12 @@ index 967db7a..b6c8d89 100644
                  (!e.ram_dispatch_filter || e.ram_dispatch_filter(e.cpu.R[15],(e.cpu.cpsr&CPSR_T_BIT) ? 1 : 0));
 -            const bool generated = !e.program_dispatch && !e.immediate_override && !e.read_override &&
 -                !e.force_interp && !e.entry_hook && !e.bios_hook &&
++            // BIOS routines (SWI decompression, CpuSet, ...) take the same
++            // per-opcode safety checks; MMIO, BIOS-table loads and SWI still
++            // end the slice. Without this every BIOS opcode paid a full
++            // device sync and context switch, so room loads ran ~10x slower.
 +            const auto interpreter_region=[&](std::uint32_t pc) {
-+                return (pc>=0x08000000 && pc<0x0e000000) ||
++                return (pc>=0x08000000 && pc<0x0e000000) || pc<0x00004000 ||
 +                    (!e.ram_dispatch && pc>=0x02000000 && pc<0x04000000);
 +            };
 +            // A hybrid predicate may authenticate instructions in the current
@@ -10388,7 +10442,7 @@ index 967db7a..b6c8d89 100644
          }
          if (next == cycle_) {
              // An IRQ entry/return consumed no emulated cycles; the next
-@@ -196,36 +297,63 @@ void GbaMultiplayerSession::run_until(std::uint64_t target) {
+@@ -196,36 +301,63 @@ void GbaMultiplayerSession::run_until(std::uint64_t target) {
          }
          zero_cycle_passes = 0;
          if (next < cycle_) throw std::logic_error("GBA session lost cycle debt");
@@ -10467,7 +10521,7 @@ index 967db7a..b6c8d89 100644
      if (runtime_has_resumable_context()) {
          if (error) *error = "snapshot load inside native dispatch";
          return false;
-@@ -233,40 +361,37 @@ bool GbaMultiplayerSession::load_state(std::span<const std::uint8_t> bytes, std:
+@@ -233,40 +365,37 @@ bool GbaMultiplayerSession::load_state(std::span<const std::uint8_t> bytes, std:
      try {
          gba::SimulationArchive<true> a(bytes);
          manifest(a,config_);
@@ -10528,7 +10582,7 @@ index 967db7a..b6c8d89 100644
          }
          return true;
      } catch (const std::exception& e) {
-@@ -275,17 +400,9 @@ bool GbaMultiplayerSession::load_state(std::span<const std::uint8_t> bytes, std:
+@@ -275,17 +404,9 @@ bool GbaMultiplayerSession::load_state(std::span<const std::uint8_t> bytes, std:
      }
  }
  std::uint32_t GbaMultiplayerSession::state_hash() const {
@@ -10547,7 +10601,7 @@ index 967db7a..b6c8d89 100644
      std::array<std::uint32_t,3> parts{};
      gba::SimulationArchive<false> first, rest, link;
      for (std::size_t i = 0; i < machines_.size(); ++i) {
-@@ -293,15 +410,19 @@ std::array<std::uint32_t,3> GbaMultiplayerSession::state_hash_parts() const {
+@@ -293,15 +414,19 @@ std::array<std::uint32_t,3> GbaMultiplayerSession::state_hash_parts() const {
          const auto& m = *machines_[i];
          execution_state(a,m.execution);
          a(m.timing.cycles,m.timing.vblank_starts);
@@ -13113,7 +13167,7 @@ index cb6717c..b109ede 100644
  
  int run_game(int argc, char** argv, const RunOptions& opts = {});
 diff --git a/src/runtime/runtime_arm_default_aborts.cpp b/src/runtime/runtime_arm_default_aborts.cpp
-index 2563d4d..40268fa 100644
+index 2563d4d..f95a3b7 100644
 --- a/src/runtime/runtime_arm_default_aborts.cpp
 +++ b/src/runtime/runtime_arm_default_aborts.cpp
 @@ -26,24 +26,29 @@
@@ -13254,7 +13308,7 @@ index 2563d4d..40268fa 100644
                                 (g_cpu.cpsr & CPSR_T_BIT) != 0 ? 1 : 0,
                                 &g_cpu)) {
          return;
-@@ -767,38 +832,216 @@ extern "C" void runtime_force_interp_step(void) {
+@@ -767,38 +832,221 @@ extern "C" void runtime_force_interp_step(void) {
      // state the recomp does — without this the co-sim's prefetch sub-hash split every
      // BIOS instruction. On a yield, return without executing (step_once re-enters
      // next iteration), exactly as the generated function returns to the runner.
@@ -13277,20 +13331,25 @@ index 2563d4d..40268fa 100644
 +        return;
 +    }
 +
-+    // Unchecked instructions outside the BIOS: decode once here. Register-only
++    // Unchecked instructions: decode once here. Register-only
 +    // data processing (no PC write, no bank switch, no memory access) runs on
 +    // the live registers through the same step_data_processing used for
 +    // checked instructions above -- identical result, flags and cycle count
 +    // to the full path below, without copying the whole CPU state in and out.
 +    const armv4t::Instr* pre_decoded = nullptr;
-+    if (!checked_instruction && g_cpu.R[15] >= 0x00004000u) {
++    // BIOS code (co-op runs SWI routines here) takes the same paths. As in
++    // the full path below, BIOS reads are enabled for the fetch and for the
++    // instruction's own data accesses exactly while the PC is in the BIOS.
++    if (!checked_instruction) {
 +        const std::uint32_t fetch_pc = g_cpu.R[15];
 +        const bool fetch_thumb = (g_cpu.cpsr & CPSR_T_BIT) != 0;
++        const bool in_bios = fetch_pc < 0x00004000u;
++        if (in_bios) bus->set_bios_access_enabled(true);
 +        pre_decoded = &gbarecomp::runtime_decode_cached(
 +            fetch_pc, fetch_thumb,
 +            fetch_thumb ? bus->read16(fetch_pc) : bus->read32(fetch_pc));
 +        if (armv4t::Interpreter::can_step_data_processing(*pre_decoded)) {
-+            bus->set_bios_access_enabled(false);
++            bus->set_bios_access_enabled(in_bios);
 +            if (g_runtime_insn_trace) runtime_insn_fp();
 +            auto cpsr = armv4t::CPSR::from_word(g_cpu.cpsr);
 +            const auto cycles = armv4t::Interpreter::step_data_processing(g_cpu.R, cpsr, *pre_decoded);
@@ -13307,7 +13366,7 @@ index 2563d4d..40268fa 100644
 +        if (!d.is_undefined &&
 +            (d.op == IrOp::B || d.op == IrOp::BL || d.op == IrOp::BL_prefix ||
 +             d.op == IrOp::BL_suffix || (d.op == IrOp::BX && d.rm < 15))) {
-+            bus->set_bios_access_enabled(false);
++            bus->set_bios_access_enabled(in_bios);
 +            if (g_runtime_insn_trace) runtime_insn_fp();
 +            const std::uint32_t size = d.thumb ? armv4t::kThumbInsnBytes : armv4t::kArmInsnBytes;
 +            std::uint32_t cycles = 1;
@@ -13352,7 +13411,7 @@ index 2563d4d..40268fa 100644
 +        if (armv4t::Interpreter::can_step_single_transfer(d) &&
 +            !bus->has_write_observer() && !g_runtime_bus_read_override &&
 +            !gba::g_rom_read16_override && !gba::g_rom_read32_override) {
-+            bus->set_bios_access_enabled(false);
++            bus->set_bios_access_enabled(in_bios);
 +            if (g_runtime_insn_trace) runtime_insn_fp();
 +            const auto cpsr = armv4t::CPSR::from_word(g_cpu.cpsr);
 +            ForceInterpBus transfer_bus(bus);
@@ -13489,7 +13548,7 @@ index 2563d4d..40268fa 100644
          std::fprintf(stderr,
              "runtime_arm: FORCE-INTERP hit interpreter %s at pc=0x%08X. The "
              "reference interpreter cannot execute this op; add its lowering in "
-@@ -817,18 +1060,21 @@ extern "C" void runtime_force_interp_step(void) {
+@@ -817,18 +1065,21 @@ extern "C" void runtime_force_interp_step(void) {
          // recompiled BIOS SWI vector). Do NOT use the interpreter's enter_swi,
          // and do NOT additionally tick here.
          const std::uint32_t next_pc = pc + (cpu.thumb ? 2u : 4u);

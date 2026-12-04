@@ -6,6 +6,8 @@ import socket
 import sys
 import time
 
+PING = b"MFPING"
+
 
 def forward(sock: socket.socket, max_clients: int = 2) -> None:
     max_clients = max(2, min(4, int(max_clients)))
@@ -29,6 +31,11 @@ def forward(sock: socket.socket, max_clients: int = 2) -> None:
                 packet, address = sock.recvfrom(65535)
             except BlockingIOError:
                 break
+            if packet.startswith(PING) and len(packet) <= 64:
+                # Launchers time this echo to show ping. A probe is neither
+                # a client nor game traffic, so it never takes a seat.
+                send(packet, address)
+                continue
             if address not in clients:
                 if len(clients) >= max_clients:
                     continue
