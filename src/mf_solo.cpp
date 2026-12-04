@@ -92,6 +92,7 @@ void mf_solo_rom_init(const uint8_t* rom, std::size_t size, bool, bool, const ch
     mf_skin_set_beta_hud(beta_life_bar);
     g_runtime_before_solo_instruction =
         intro_supported && skip_intro ? mf_before_solo_instruction : nullptr;
+    g_runtime_before_solo_instruction_pc = intro_compare;
 }
 
 void mf_before_solo_instruction(uint32_t pc, int thumb) {
