@@ -8,6 +8,10 @@
 #include <fstream>
 #include <string>
 
+// MfSkinPack::load clears the in-game skin cache (src/mf_skin.cpp), which
+// this launcher-only test does not link.
+void mf_skin_invalidate_cache() {}
+
 namespace {
 
 std::string read_text(const std::filesystem::path& path) {

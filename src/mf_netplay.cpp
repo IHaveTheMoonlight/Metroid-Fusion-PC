@@ -13,6 +13,7 @@
 #include "runtime.h"
 #include "mini_json.h"
 #include "mf_skin_pack.h"
+#include "sha1.h"
 
 #include <SDL.h>
 #if defined(_WIN32)
@@ -282,6 +283,10 @@ struct Member {
     bool ready = false;
     bool host = false;
     bool has_skin = false;
+    // What the player will boot, as sent to the lobby (empty from older
+    // launchers or servers that do not relay it).
+    std::string rom;     // SHA-1 of the selected ROM file
+    std::string build;   // exact game build (netplay build identity)
 };
 
 struct LobbyRoom {
@@ -328,6 +333,8 @@ struct State {
     bool auto_ready_sent = false;
     bool launch_pending = false;
     std::vector<Member> members;
+    std::string build;              // this game's netplay build identity
+    std::string mismatch_warned;    // last lobby mismatch reported to the player
     std::string last_error;
     std::string lobby_url = "uwucammie.com";
     long long next_poll_ms = 0;
@@ -454,6 +461,8 @@ void parse_members(const Value& v, bool is_host, int local_seat) {
         m.account = row.str("account", "");
         m.ready = row.flag("ready", false);
         m.has_skin = row.flag("samus_skin", false);
+        m.rom = row.str("rom", "");
+        m.build = row.str("build", "");
         m.host = row.flag("host", false) || m.slot == 0;
         g.members.push_back(std::move(m));
     }
@@ -603,6 +612,85 @@ const char* cb_default_url(void*) { return g.lobby_url.c_str(); }
 void cb_set_url(void*, const char* url) {
     if (url && *url) g.lobby_url = url;
 }
+// ---- Same ROM / same build check --------------------------------------------
+// Co-op needs byte-identical ROM files and the same game build. The match
+// itself verifies both, but only after launch; sharing them in the lobby lets
+// the launcher name the player who differs before anyone starts.
+struct RomHashCache {
+    std::string path;
+    std::uintmax_t size = 0;
+    long long mtime = 0;
+    std::string sha1;
+};
+RomHashCache g_rom_hash;
+
+std::string selected_rom_path() {
+    std::ifstream cfg(g.directory / "rom.cfg");
+    std::string line;
+    if (cfg && std::getline(cfg, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (!line.empty()) {
+            std::filesystem::path path(line);
+            return (path.is_absolute() ? path : g.directory / path).string();
+        }
+    }
+    return (g.directory / "Metroid Fusion (USA).gba").string();
+}
+
+const std::string& local_rom_sha1() {
+    const std::string path = selected_rom_path();
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size == 0 || size > 64u * 1024u * 1024u) {
+        g_rom_hash = RomHashCache{};
+        return g_rom_hash.sha1;
+    }
+    const auto stamp = std::filesystem::last_write_time(path, ec);
+    const long long mtime = ec ? 0 : static_cast<long long>(stamp.time_since_epoch().count());
+    if (path == g_rom_hash.path && size == g_rom_hash.size && mtime == g_rom_hash.mtime)
+        return g_rom_hash.sha1;
+    g_rom_hash = RomHashCache{path, size, mtime, {}};
+    std::ifstream in(path, std::ios::binary);
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+    if (in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
+        g_rom_hash.sha1 = gba::sha1(bytes.data(), bytes.size()).hex();
+    return g_rom_hash.sha1;
+}
+
+// ,"rom":"<sha1>","build":"<id>" for lobby requests (fields left out if unknown).
+std::string identity_fields() {
+    std::string out;
+    if (const std::string& rom = local_rom_sha1(); !rom.empty())
+        out += ",\"rom\":" + quote(rom);
+    if (!g.build.empty()) out += ",\"build\":" + quote(g.build);
+    return out;
+}
+
+enum class Mismatch { None, Build, Rom };
+Mismatch member_mismatch(const Member& m) {
+    if (m.slot == g.seat) return Mismatch::None;
+    if (!m.build.empty() && !g.build.empty() && m.build != g.build) return Mismatch::Build;
+    const std::string& rom = local_rom_sha1();
+    if (!m.rom.empty() && !rom.empty() && m.rom != rom) return Mismatch::Rom;
+    return Mismatch::None;
+}
+
+// A sentence naming the first player whose build or ROM differs, or "".
+std::string lobby_mismatch_message() {
+    for (const auto& m : g.members) {
+        const Mismatch kind = member_mismatch(m);
+        const std::string who = m.name.empty() ? "Another player" : m.name;
+        if (kind == Mismatch::Build)
+            return who + " has a different version of the game. Install the same "
+                   "version on every PC.";
+        if (kind == Mismatch::Rom)
+            return who + "'s ROM file is different from yours (theirs " + m.rom.substr(0, 8) +
+                   ", yours " + local_rom_sha1().substr(0, 8) + "). Everyone needs the exact "
+                   "same .gba file. For a randomizer seed, send one exported file to everyone.";
+    }
+    return {};
+}
+
 int cb_connect(void*) { return ensure_token() ? 0 : -1; }
 int cb_connected(void*) {
     return g.account_state == RECOMP_LAUNCHER_ACCOUNT_SIGNED_IN ? 1 : 0;
@@ -621,6 +709,11 @@ void cb_pump(void*) {
         if (poll_room() && !g.host && !g.started && !g.local_ready &&
             !g.auto_ready_sent) {
             if (cb_set_ready(nullptr, 1) == 0) g.auto_ready_sent = true;
+        }
+        const std::string mismatch = g.started ? std::string() : lobby_mismatch_message();
+        if (mismatch != g.mismatch_warned) {
+            g.mismatch_warned = mismatch;
+            if (!mismatch.empty()) g.last_error = mismatch;
         }
     }
 }
@@ -690,7 +783,8 @@ int cb_create(void*, const char* lobby_name, char* host_endpoint,
     const std::string body =
         "{\"name\":" + quote(lobby_name && *lobby_name ? lobby_name : g.local_name) +
         ",\"max_slots\":" + std::to_string(max_slots) +
-        ",\"bind\":" + quote(kRelayBind) + ",\"version\":" + quote(kVersion) + "}";
+        ",\"bind\":" + quote(kRelayBind) + ",\"version\":" + quote(kVersion) +
+        identity_fields() + "}";
     const HttpResponse r = mf_api_request("POST", "/mf/lobby/create", body);
     if (!r.ok()) {
         g.last_error = error_from(r);
@@ -734,7 +828,8 @@ int cb_join(void*, const char* lobby_id, const char* password, char* guest_bind)
     }
     const std::string body =
         "{\"code\":" + quote(lobby_id) + ",\"name\":" + quote(g.local_name) +
-        ",\"bind\":" + quote(kRelayBind) + ",\"version\":" + quote(kVersion) + "}";
+        ",\"bind\":" + quote(kRelayBind) + ",\"version\":" + quote(kVersion) +
+        identity_fields() + "}";
     const HttpResponse r = mf_api_request("POST", "/mf/lobby/join", body);
     if (!r.ok()) {
         g.last_error = error_from(r);
@@ -799,7 +894,10 @@ int cb_member_get(void*, int index, RecompLauncherCNetplayMember* out) {
     std::memset(out, 0, sizeof(*out));
     const auto& m = g.members[static_cast<std::size_t>(index)];
     out->slot = m.slot;
-    std::snprintf(out->display_name, sizeof(out->display_name), "%s", m.name.c_str());
+    const Mismatch kind = member_mismatch(m);
+    std::snprintf(out->display_name, sizeof(out->display_name), "%s%s", m.name.c_str(),
+                  kind == Mismatch::Rom ? " (different ROM)" :
+                  kind == Mismatch::Build ? " (different version)" : "");
     std::snprintf(out->account, sizeof(out->account), "%s", m.account.c_str());
     out->ready = m.ready ? 1 : 0;
     out->is_host = m.host ? 1 : 0;
@@ -820,7 +918,7 @@ int cb_set_ready(void*, int ready) {
     if (!g.in_room || !ensure_token()) return -1;
     std::string body =
         "{\"code\":" + quote(g.code) + ",\"ready\":" +
-        (ready ? "true" : "false");
+        (ready ? "true" : "false") + identity_fields();
     if (ready && !mf_local_skin_bytes().empty()) {
         constexpr char hex[] = "0123456789abcdef";
         body += ",\"samus_skin\":\"";
@@ -845,6 +943,10 @@ int cb_set_ready(void*, int ready) {
 }
 int cb_request_start(void*, const RecompLauncherCSettings*) {
     if (!g.in_room || !g.host) return -1;
+    if (const std::string mismatch = lobby_mismatch_message(); !mismatch.empty()) {
+        g.last_error = mismatch;
+        return -1;
+    }
     const std::string body = "{\"code\":" + quote(g.code) + "}";
     const HttpResponse r = mf_api_request("POST", "/mf/lobby/start", body);
     if (!r.ok()) {
@@ -1007,6 +1109,7 @@ int mf_configure_netplay(RecompLauncherCGameInfo& gi,
     if (!opts.netplay) return -1;
     g.directory = std::filesystem::path(directory.empty() ? std::filesystem::current_path().string() : directory);
     g.store_path = g.directory / "online.json";
+    g.build = opts.netplay->build_identity;
     load_store();
     g.callbacks = make_callbacks();
     gi.netplay = &g.callbacks;

@@ -1,4 +1,6 @@
+#include "mf_fast_load.h"
 #include "mf_hooks.h"
+#include "mf_sax.h"
 #include "mf_skin.h"
 #include "mf_widescreen.h"
 
@@ -29,6 +31,9 @@ constexpr uint8_t usa_debug_patch_byte = 0xA3;
 bool intro_supported = false;
 bool skip_intro = false;
 bool no_item_freeze = false;
+bool roaming_sax = false;
+bool fast_save_loading = false;
+bool beta_life_bar = false;
 std::string config_path;
 }
 
@@ -60,6 +65,9 @@ void mf_solo_rom_init(const uint8_t* rom, std::size_t size, bool, bool, const ch
     config_path = (std::filesystem::path(executable).parent_path() / "config.ini").string();
     skip_intro = false;
     no_item_freeze = false;
+    roaming_sax = false;
+    fast_save_loading = false;
+    beta_life_bar = false;
     bool in_section = false;
     std::ifstream config(config_path);
     std::string line;
@@ -73,9 +81,15 @@ void mf_solo_rom_init(const uint8_t* rom, std::size_t size, bool, bool, const ch
         if (line.starts_with('[')) in_section = line == "[MetroidFusion]";
         if (in_section && line == "skip_new_game_intro = 1") skip_intro = true;
         if (in_section && line == "no_item_freeze = 1") no_item_freeze = true;
+        if (in_section && line == "roaming_sax = 1") roaming_sax = true;
+        if (in_section && line == "fast_save_loading = 1") fast_save_loading = true;
+        if (in_section && line == "beta_life_bar = 1") beta_life_bar = true;
     }
     intro_supported = size >= 0x8777E &&
         gba::sha1(rom + 0x87760, 0x8777E - 0x87760).hex() == intro_sha1;
+    mf_sax_init(rom, size, roaming_sax);
+    mf_fast_load_init(rom, size, fast_save_loading);
+    mf_skin_set_beta_hud(beta_life_bar);
     g_runtime_before_solo_instruction =
         intro_supported && skip_intro ? mf_before_solo_instruction : nullptr;
 }

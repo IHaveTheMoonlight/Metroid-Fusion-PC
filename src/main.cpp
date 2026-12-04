@@ -39,6 +39,11 @@ int main(int argc, char** argv) {
     options.launcher_boxart = "assets/img/fusion_cart.png";
     options.launcher_hide_platform_subtitle = true;
     options.launcher_hide_skip_launcher = true;
+    // The game window opens at 6x (1440x960) and resizes freely, so the
+    // launcher's Window scale and Screen model rows are not offered.
+    options.launcher_default_scale = 6;
+    options.launcher_hide_window_scale = true;
+    options.launcher_hide_screen_model = true;
     options.launcher_controller_panel_title = "Controller Settings";
     options.launcher_hide_pad_art = true;
     options.launcher_music = mf_music_launcher_provider();

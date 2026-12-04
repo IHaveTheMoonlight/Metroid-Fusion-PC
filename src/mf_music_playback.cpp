@@ -8,7 +8,7 @@
 // path (PlayMusic, jingles, SoundPlay, SoundPlay_3b1c, fades, ...).
 //
 // A replaced sound's player is held silent (TrackVariables volume scale 0)
-// and the replacement OGG is mixed into the 65536 Hz output instead.
+// and the replacement OGG/MP3 is mixed into the 65536 Hz output instead.
 //
 // Timing: two observational function-entry hooks (they never skip the guest
 // body) make this frame-exact in solo play:
@@ -27,6 +27,13 @@
 // as the game plays it. Otherwise the replacement plays once, to its end, even
 // after the cartridge sound has finished. Decoding runs on a worker thread and
 // all configured files are pre-decoded on the first mix call.
+//
+// Jingles that hand back to the room music (item pickup, objective complete)
+// are queued so the game restores the music when the cartridge jingle reaches
+// its end command (0xB6). A shorter replacement would otherwise leave silence
+// until the original's length had passed, so when it finishes the muted
+// cartridge jingle is sent to that end command and the game restores the
+// music on its next tick, through its own code.
 
 #include "mf_music.h"
 
@@ -50,8 +57,7 @@
 #include "mod_function_hooks.h"
 #include "runtime_arm.h"
 
-#define STB_VORBIS_HEADER_ONLY
-#include "stb_vorbis.c"
+#include "mf_audio_decode.h"
 
 namespace {
 
@@ -74,6 +80,8 @@ constexpr uint32_t kTrackVolume = 0x06;  // maybe_volume, counts down while fadi
 constexpr uint32_t kTrackHeader = 0x10;
 constexpr uint32_t kTrackVariables = 0x18;
 constexpr uint32_t kTrackState = 0x1E;   // bit0 = suspended by an interruption
+constexpr uint32_t kTrackQueueFlags = 0x28;
+constexpr uint8_t kQueueReturnToMusic = 0x80;  // set by unk_38a8 (jingles)
 constexpr uint8_t kFlagPlaying = 0x02;
 constexpr uint8_t kFlagFadingOut = 0x08;
 constexpr uint8_t kFlagFadingIn = 0x20;
@@ -81,7 +89,10 @@ constexpr uint8_t kFlagFadingIn = 0x20;
 // struct TrackVariables
 constexpr uint32_t kTrackVariablesStride = 0x50;
 constexpr uint32_t kVarFlags = 0x00;  // bit2 = recompute volume
+constexpr uint32_t kVarActive = 0x00;    // unk_0: 0 once the track ended
+constexpr uint32_t kVarDelay = 0x02;     // ticks until the next command
 constexpr uint32_t kVarScale = 0x05;
+constexpr uint32_t kVarScript = 0x24;    // pRawData
 constexpr uint8_t kScaleNormal = 0x40;    // unk_2d90(..., 0x100)
 constexpr uint8_t kScaleLowered = 0x14;   // unk_2d90(..., 0x50), nav dialogue
 
@@ -129,26 +140,8 @@ Decoder& decoder() {
 }
 
 SongPtr decode_file(const std::string& path) {
-    int channels = 0;
-    int rate = 0;
-    short* output = nullptr;
-    const int frames =
-        stb_vorbis_decode_filename(path.c_str(), &channels, &rate, &output);
-    if (frames <= 0 || !output || channels <= 0 || rate <= 0) {
-        if (output) std::free(output);
-        return nullptr;
-    }
     auto song = std::make_shared<Song>();
-    song->rate = rate;
-    song->pcm.resize(static_cast<std::size_t>(frames));
-    for (int i = 0; i < frames; ++i) {
-        int sum = 0;
-        for (int c = 0; c < channels; ++c)
-            sum += output[static_cast<std::size_t>(i) * channels + c];
-        song->pcm[static_cast<std::size_t>(i)] =
-            static_cast<int16_t>(sum / channels);
-    }
-    std::free(output);
+    if (!mf_decode_audio_file(path, song->pcm, song->rate)) return nullptr;
     return song;
 }
 
@@ -319,6 +312,53 @@ bool header_loops(uint32_t header) {
     }
     g_loop_cache.emplace(header, loops);
     return loops;
+}
+
+// Address of an end-and-return command (0xB6) in the sound's scripts, or 0.
+std::unordered_map<uint32_t, uint32_t> g_return_end_cache;
+
+uint32_t header_return_end(uint32_t header) {
+    const auto it = g_return_end_cache.find(header);
+    if (it != g_return_end_cache.end()) return it->second;
+    uint32_t found = 0;
+    const int tracks = std::min<int>(bus_read_u8(header), 16);
+    for (int t = 0; t < tracks && !found; ++t) {
+        uint32_t a = bus_read_u32(header + 8 + static_cast<uint32_t>(t) * 4);
+        if (!in_rom(a)) continue;
+        uint32_t ret = 0;
+        for (int steps = 0; steps < 65536; ++steps) {
+            const uint8_t b = bus_read_u8(a);
+            if (b == 0xB6) { found = a; break; }
+            if (b == 0xB1 || b == 0xB2) break;
+            if (b == 0xB3) {
+                ret = a + 5;
+                a = bus_read_u32(a + 1);
+                if (!in_rom(a)) break;
+                continue;
+            }
+            if (b == 0xB4 && ret) { a = ret; ret = 0; continue; }
+            a += (b == 0xB5) ? 6 : 1;
+        }
+    }
+    g_return_end_cache.emplace(header, found);
+    return found;
+}
+
+// Makes every still-running track of a player execute its end command on the
+// next sequencer tick. The last one sets queueFlags bit 1, and UpdateTrack
+// then restores the music (unk_39cc) exactly as if the jingle had played out.
+void end_jingle_now(uint32_t track, uint32_t header) {
+    const uint32_t end = header_return_end(header);
+    const uint32_t variables = bus_read_u32(track + kTrackVariables);
+    if (!end || !in_iwram(variables)) return;
+    const int n = std::min<int>(bus_read_u8(track + kTrackAmount), 16);
+    for (int i = 0; i < n; ++i) {
+        const uint32_t v =
+            variables + static_cast<uint32_t>(i) * kTrackVariablesStride;
+        if (bus_read_u8(v + kVarActive) == 0) continue;
+        bus_write_u32(v + kVarScript, end);
+        bus_write_u8(v + kVarDelay, 0);
+    }
 }
 
 // Sets every channel's volume scale on a player. Only writes when needed.
@@ -510,6 +550,12 @@ void update_from_guest() {
         if (lowered && is_music_player(p))
             level *= static_cast<float>(kScaleLowered) / kScaleNormal;
         v.level = level;
+
+        // A replacement jingle that already finished: bring the room music
+        // back now instead of after the original jingle's length.
+        if (!v.loop && v.finished &&
+            (bus_read_u8(track + kTrackQueueFlags) & kQueueReturnToMusic))
+            end_jingle_now(track, header);
     }
 
     // Starts whose InitTrack has not taken effect yet get one more pass.
@@ -584,4 +630,5 @@ extern "C" void mf_music_reset_overlay(void) {
     g_update_since_mix = false;
     g_header_index = HeaderIndex();
     g_loop_cache.clear();
+    g_return_end_cache.clear();
 }

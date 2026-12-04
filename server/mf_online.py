@@ -91,6 +91,42 @@ def _max_slots(data: dict) -> int:
     return value
 
 
+_HEX = set("0123456789abcdef")
+
+
+def _identity(data: dict) -> dict:
+    """The ROM SHA-1 and game build a client says it will boot ("" if absent).
+
+    Co-op needs byte-identical ROM files and the same game build; the lobby
+    relays both so the launcher can name the player who differs before start.
+    """
+    out = {}
+    for key, size in (("rom", 40), ("build", 64)):
+        value = data.get(key)
+        out[key] = value if isinstance(value, str) and len(value) == size and set(value) <= _HEX else ""
+    return out
+
+
+def _update_identity(member: dict, data: dict) -> None:
+    for key, value in _identity(data).items():
+        if value:
+            member[key] = value
+
+
+def _identity_mismatch(room: "Room") -> str | None:
+    """An error naming the first member whose build or ROM differs from the host's."""
+    host = next((m for m in room.members if m["host"]), room.members[0])
+    for member in room.members:
+        if member is host:
+            continue
+        if member.get("build") and host.get("build") and member["build"] != host["build"]:
+            return f"{member['name']} has a different version of the game than the host"
+        if member.get("rom") and host.get("rom") and member["rom"] != host["rom"]:
+            return (f"{member['name']}'s ROM file is different from the host's. "
+                    "Everyone needs the exact same .gba file")
+    return None
+
+
 def _client_version(data: dict) -> tuple[int, ...]:
     value = data.get("version")
     if not isinstance(value, str):
@@ -151,6 +187,8 @@ class Room:
             "name": account["name"],
             "ready": False,
             "host": True,
+            "rom": "",
+            "build": "",
         }]
         self.relay_port = port
         self.session_id = secrets.randbits(32) or 1
@@ -183,6 +221,8 @@ class Room:
                     "ready": member["ready"],
                     "host": member["host"],
                     "samus_skin": bool(member.get("samus_skin")) and seat is not None,
+                    "rom": member.get("rom", ""),
+                    "build": member.get("build", ""),
                 }
                 for member in sorted(self.members, key=lambda m: m["seat"])
             ],
@@ -309,6 +349,7 @@ async def lobby_create(request: web.Request) -> web.Response:
     _ensure_cleanup()
     code = _room_code()
     room = await _create_relay(code, _name(data), account, slots)
+    _update_identity(room.members[0], data)
     ROOMS[code] = room
     return web.json_response(room.public(account))
 
@@ -337,6 +378,7 @@ async def lobby_join(request: web.Request) -> web.Response:
         "name": _name(data),
         "ready": False,
         "host": False,
+        **_identity(data),
     })
     room.last_active = time.time()
     return web.json_response(room.public(account))
@@ -490,6 +532,7 @@ async def lobby_ready(request: web.Request) -> web.Response:
             return _json_error("Invalid Samus skin")
     member["samus_skin"] = skin
     member["ready"] = ready
+    _update_identity(member, data)
     room.last_active = time.time()
     return web.json_response(room.public(account))
 
@@ -525,6 +568,9 @@ async def lobby_start(request: web.Request) -> web.Response:
         return _json_error("Waiting for at least one more player", 409)
     if not all(member["ready"] for member in room.members):
         return _json_error("Every player must be ready", 409)
+    mismatch = _identity_mismatch(room)
+    if mismatch:
+        return _json_error(mismatch, 409)
     # Netplay uses compact wire seats. Reassign 0..N-1 at start so a guest
     # that left and was replaced cannot leave a hole for the lockstep ring.
     ordered = sorted(room.members, key=lambda m: (not m["host"], m["seat"]))

@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "common/launcher_gl.h"
+#include "mf_skin_pack.h"
 #include "recomp_launcher.h"
 
 #if defined(_WIN32)
@@ -701,6 +702,11 @@ bool make_rom_template(const std::filesystem::path& rom,
     return make_atlas(directory, 2, rom, error);
 }
 
+struct SplitPack;
+bool read_file(const std::filesystem::path& path, std::string& out);
+bool split_pack(const std::string& b, SplitPack& out);
+bool pack_is_colours_only(const std::filesystem::path& path);
+
 int pack_status(char* out, size_t cap) {
     if (!out || cap == 0) return 0;
     std::error_code ec;
@@ -720,6 +726,10 @@ int pack_status(char* out, size_t cap) {
             f.read(reinterpret_cast<char*>(&s), 1);
             if (s >= 1 && s <= 4) scale = s;
         }
+    }
+    if (pack_is_colours_only(path)) {
+        std::snprintf(out, cap, "samus.mfs · suit colours only");
+        return 1;
     }
     const auto size = std::filesystem::file_size(path, ec);
     std::snprintf(out, cap, "samus.mfs · %s · %dx · %.0f KB",
@@ -837,6 +847,324 @@ int rom_template_cb(void*, const char* rom, const char* directory, char* out,
     return 1;
 }
 
+// ---- suit palette editor ---------------------------------------------------
+// The four suit banks (palette row 0). Saved colours become palette records in
+// samus.mfs next to whatever tiles the pack already has, so they reach online
+// partners with the rest of the skin.
+constexpr std::uint32_t kSuitBanks[4] = {0x28dd7c, 0x28dd9c, 0x28ddbc, 0x28dddc};
+constexpr const char* kSuitNames[4] = {"Fusion Suit", "Varia Suit", "Gravity Suit", "SA-X"};
+constexpr const char* const* kSuitDefaults[4] = {kFusionPalette, kVariaPalette,
+                                                 kGravityPalette, kSaXPalette};
+
+bool read_file(const std::filesystem::path& path, std::string& out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    const auto size = f.tellg();
+    if (size < 0 || size > static_cast<std::streamoff>(kMaxPackBytes)) return false;
+    out.assign(static_cast<std::size_t>(size), '\0');
+    f.seekg(0);
+    return static_cast<bool>(f.read(out.data(), size));
+}
+
+std::uint16_t rd16(const std::string& b, std::size_t at) {
+    return static_cast<std::uint16_t>(static_cast<std::uint8_t>(b[at]) |
+                                      (static_cast<std::uint8_t>(b[at + 1]) << 8));
+}
+std::uint32_t rd32(const std::string& b, std::size_t at) {
+    return rd16(b, at) | (static_cast<std::uint32_t>(rd16(b, at + 2)) << 16);
+}
+
+// A pack split into everything before its tile/palette records (header, plus
+// MFS3 sprites and frame bindings, kept byte for byte) and the records.
+struct SplitPack {
+    std::string head;
+    bool has_frames = false;
+    std::map<std::uint32_t, std::string> records;
+};
+
+bool split_pack(const std::string& b, SplitPack& out) {
+    if (b.size() < 4) return false;
+    unsigned scale = 1;
+    std::size_t pos = 0;
+    const std::string magic = b.substr(0, 4);
+    if (magic == "MFS1") {
+        pos = 4;
+    } else if (magic == "MFS2" || magic == "MFS3") {
+        if (b.size() < 8) return false;
+        scale = static_cast<std::uint8_t>(b[4]);
+        if (scale < 1 || scale > 4) return false;
+        pos = 8;
+        if (magic == "MFS3") {
+            const unsigned sprites = rd16(b, 6);
+            for (unsigned i = 0; i < sprites; ++i) {
+                if (b.size() - pos < 4) return false;
+                const std::size_t w = rd16(b, pos), h = rd16(b, pos + 2);
+                pos += 4 + (w + 1) / 2 * h;
+                if (pos > b.size()) return false;
+            }
+            if (b.size() - pos < 4) return false;
+            const std::uint32_t bindings = rd32(b, pos);
+            pos += 4 + static_cast<std::size_t>(bindings) * 12u;
+            if (pos > b.size()) return false;
+            out.has_frames = sprites > 0 || bindings > 0;
+        }
+    } else {
+        return false;
+    }
+    out.head = b.substr(0, pos);
+    const std::size_t tile_bytes = 32u * scale * scale;
+    while (pos < b.size()) {
+        if (b.size() - pos < 4) return false;
+        const std::uint32_t key = rd32(b, pos);
+        pos += 4;
+        const std::size_t n = (key & 0x80000000u) ? 32u : tile_bytes;
+        if (b.size() - pos < n) return false;
+        out.records[key] = b.substr(pos, n);
+        pos += n;
+    }
+    return true;
+}
+
+bool pack_is_colours_only(const std::filesystem::path& path) {
+    std::string bytes;
+    SplitPack pack;
+    if (!read_file(path, bytes) || !split_pack(bytes, pack) || pack.has_frames)
+        return false;
+    for (const auto& r : pack.records)
+        if (!(r.first & 0x80000000u)) return false;
+    return !pack.records.empty();
+}
+
+void default_bank(int bank, std::uint16_t out[16]) {
+    for (int i = 0; i < 16; ++i) {
+        std::uint8_t r = 0, g = 0, bl = 0;
+        parse_hex_color(kSuitDefaults[bank][i], r, g, bl);
+        out[i] = static_cast<std::uint16_t>((r >> 3) | ((g >> 3) << 5) | ((bl >> 3) << 10));
+    }
+}
+
+const char* palette_name_cb(void*, int bank) {
+    return bank >= 0 && bank < 4 ? kSuitNames[bank] : nullptr;
+}
+
+int palette_default_cb(void*, int bank, std::uint16_t out[16]) {
+    if (bank < 0 || bank >= 4 || !out) return 0;
+    default_bank(bank, out);
+    return 1;
+}
+
+int palette_get_cb(void*, int bank, std::uint16_t out[16]) {
+    if (bank < 0 || bank >= 4 || !out) return 0;
+    default_bank(bank, out);
+    std::string bytes;
+    SplitPack pack;
+    if (read_file(pack_path(), bytes) && split_pack(bytes, pack)) {
+        const auto it = pack.records.find(0x80000000u | kSuitBanks[bank]);
+        if (it != pack.records.end())
+            for (int i = 0; i < 16; ++i) out[i] = rd16(it->second, i * 2u) & 0x7fff;
+    }
+    return 1;
+}
+
+int palette_save_cb(void*, const std::uint16_t* banks, char* status, size_t cap) {
+    auto say = [&](const char* text) {
+        if (status && cap) std::snprintf(status, cap, "%s", text);
+    };
+    if (!banks) return 0;
+    std::error_code ec;
+    const auto path = pack_path();
+    SplitPack pack;
+    std::string bytes;
+    if (std::filesystem::exists(path, ec)) {
+        if (!read_file(path, bytes) || !split_pack(bytes, pack)) {
+            say("samus.mfs could not be read, so the colours were not saved.");
+            return 0;
+        }
+    } else {
+        pack.head = "MFS1";
+    }
+    // Colours that match the cartridge need no record.
+    for (int bank = 0; bank < 4; ++bank) {
+        std::uint16_t def[16];
+        default_bank(bank, def);
+        const std::uint32_t key = 0x80000000u | kSuitBanks[bank];
+        bool same = true;
+        std::string payload(32, '\0');
+        for (int i = 0; i < 16; ++i) {
+            const std::uint16_t w = banks[bank * 16 + i] & 0x7fff;
+            if (i && w != def[i]) same = false;   // index 0 is transparent
+            payload[i * 2] = static_cast<char>(w & 0xff);
+            payload[i * 2 + 1] = static_cast<char>(w >> 8);
+        }
+        if (same) pack.records.erase(key);
+        else pack.records[key] = payload;
+    }
+    if (pack.records.empty() && !pack.has_frames) {
+        // Nothing left to override: back to the cartridge sprites.
+        if (std::filesystem::exists(path, ec)) {
+            backup_existing_pack();
+            std::filesystem::remove(path, ec);
+        }
+        say("Saved. All suits use the cartridge colours.");
+        return 1;
+    }
+    std::string out = pack.head;
+    for (const auto& r : pack.records) {
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((r.first >> (8 * i)) & 0xff));
+        out += r.second;
+    }
+    if (out.size() > kMaxPackBytes) {
+        say("The pack would exceed the 4 MiB limit.");
+        return 0;
+    }
+    const auto temp = path.string() + ".tmp";
+    {
+        std::ofstream f(temp, std::ios::binary | std::ios::trunc);
+        if (!f || !f.write(out.data(), static_cast<std::streamsize>(out.size()))) {
+            say("Could not write samus.mfs.");
+            return 0;
+        }
+    }
+    // Make sure the result loads before it replaces anything.
+    MfSkinPack check;
+    if (!check.load(out)) {
+        std::filesystem::remove(temp, ec);
+        say("The updated pack did not validate, so samus.mfs was left as it was.");
+        return 0;
+    }
+    backup_existing_pack();
+    std::filesystem::rename(temp, path, ec);
+    if (ec) {
+        std::filesystem::remove(path, ec);
+        ec.clear();
+        std::filesystem::rename(temp, path, ec);
+    }
+    if (ec) {
+        say("Could not replace samus.mfs.");
+        return 0;
+    }
+    say("Saved to samus.mfs. The colours apply on the next PLAY.");
+    return 1;
+}
+
+// Preview poses, as Samus's graphics state holds them for the frame (ROM
+// offsets for the USA layout every supported ROM shares).
+struct PosePart { std::uint32_t offset; std::uint16_t bytes; std::uint16_t tile; };
+struct Pose {
+    const char* name;
+    std::uint32_t body_oam;
+    std::uint32_t arm_oam;
+    std::uint16_t placement;   // 0x1000 arm behind the body, 0x2000 in front
+    PosePart parts[6];
+};
+constexpr int kPoseCount = 3;
+constexpr Pose kPoses[kPoseCount] = {
+    // standing facing the screen, arms at the sides (save station / loading)
+    {"Facing forward", 0x2cac42, 0x28998e, 0x0000,
+     {{0x2c6cd6, 288, 0}, {0x2c6df6, 192, 32}, {0, 0, 20},
+      {0, 0, 52}, {0x2e0810, 192, 64}, {0x2e0bd0, 192, 96}}},
+    {"Facing right", 0x2bccc6, 0x28a0ac, 0x2003,
+     {{0x2b9b9c, 96, 0}, {0x2b9bfc, 64, 32}, {0x2b783c, 160, 20},
+      {0x2b78dc, 96, 52}, {0x2e0090, 192, 64}, {0x2e0450, 192, 96}}},
+    // curled up, first frame of the idle roll
+    {"Morph Ball", 0x2cabe8, 0, 0x0000,
+     {{0x2c6b92, 96, 0}, {0x2c6bf2, 64, 32}}},
+};
+
+const char* pose_name_cb(void*, int pose) {
+    return pose >= 0 && pose < kPoseCount ? kPoses[pose].name : nullptr;
+}
+
+int pose_pixels_cb(void*, const char* rom_path, int pose, unsigned char* out,
+                   size_t cap, int* out_w, int* out_h) {
+    if (pose < 0 || pose >= kPoseCount || !rom_path || !rom_path[0] || !out) return 0;
+    static std::string rom_cache_path;
+    static std::string rom;
+    if (rom_cache_path != rom_path) {
+        rom.clear();
+        rom_cache_path = rom_path;
+        std::ifstream f(rom_path, std::ios::binary | std::ios::ate);
+        const std::streamoff size = f ? static_cast<std::streamoff>(f.tellg()) : -1;
+        if (size > 0 && size <= 32 * 1024 * 1024) {
+            rom.assign(static_cast<std::size_t>(size), '\0');
+            f.seekg(0);
+            if (!f.read(rom.data(), size)) rom.clear();
+        }
+    }
+    const Pose& p = kPoses[pose];
+    auto in_rom = [&](std::uint32_t at, std::size_t n) { return at + n <= rom.size(); };
+    if (!in_rom(p.body_oam, 2) || static_cast<std::uint8_t>(rom[p.body_oam]) == 0 ||
+        static_cast<std::uint8_t>(rom[p.body_oam]) > 32)
+        return 0;
+    MfSkinPack pack;
+    {
+        std::string bytes;
+        if (read_file(pack_path(), bytes)) pack.load(bytes);
+    }
+    std::array<std::uint8_t, 128 * 32> vram{};
+    for (const auto& part : p.parts) {
+        if (!in_rom(part.offset, part.bytes)) return 0;
+        for (unsigned t = 0; t + 32 <= part.bytes; t += 32) {
+            const std::uint8_t* src = reinterpret_cast<const std::uint8_t*>(rom.data()) + part.offset + t;
+            if (const std::uint8_t* rep = pack.find_1x(part.offset + t)) src = rep;
+            const std::size_t dst = part.tile * 32u + t;
+            if (dst + 32 <= vram.size()) std::memcpy(vram.data() + dst, src, 32);
+        }
+    }
+    constexpr int W = 96, H = 96, AX = 48, AY = 80;
+    std::array<std::uint8_t, W * H> canvas{};
+    static const int ow[3][4] = {{8, 16, 32, 64}, {16, 32, 32, 64}, {8, 8, 16, 32}};
+    static const int oh[3][4] = {{8, 16, 32, 64}, {8, 8, 16, 32}, {16, 32, 32, 64}};
+    auto draw = [&](std::uint32_t oam) {
+        if (!in_rom(oam, 2)) return;
+        const unsigned count = static_cast<std::uint8_t>(rom[oam]);
+        if (count > 32 || !in_rom(oam + 2, count * 6u)) return;
+        // Lower OAM entries are in front, so draw from the last one.
+        for (unsigned i = count; i > 0; --i) {
+            const std::size_t e = oam + 2 + (i - 1) * 6u;
+            const unsigned a0 = rd16(rom, e), a1 = rd16(rom, e + 2), a2 = rd16(rom, e + 4);
+            const unsigned shape = a0 >> 14;
+            if (shape == 3 || (a0 & 0x2000)) continue;   // 4bpp only
+            const int w = ow[shape][a1 >> 14], h = oh[shape][a1 >> 14];
+            int dx = a1 & 511; if (dx >= 256) dx -= 512;
+            int dy = a0 & 255; if (dy >= 128) dy -= 256;
+            const bool fx = a1 & 0x1000, fy = a1 & 0x2000;
+            const unsigned first = a2 & 0x3ff;
+            for (int y = 0; y < h; ++y) {
+                const int sy = fy ? h - 1 - y : y;
+                for (int x = 0; x < w; ++x) {
+                    const int sx = fx ? w - 1 - x : x;
+                    const unsigned tile = first + (sy / 8) * 32 + sx / 8;   // 2D mapping
+                    const std::size_t at = tile * 32u + (sy & 7) * 4u + (sx & 7) / 2u;
+                    if (at >= vram.size()) continue;
+                    const unsigned c = (vram[at] >> ((sx & 1) * 4)) & 15;
+                    const int px = AX + dx + x, py = AY + dy + y;
+                    if (c && px >= 0 && px < W && py >= 0 && py < H)
+                        canvas[py * W + px] = static_cast<std::uint8_t>(c);
+                }
+            }
+        }
+    };
+    if (p.placement & 0x1000) draw(p.arm_oam);
+    draw(p.body_oam);
+    if (p.placement & 0x2000) draw(p.arm_oam);
+    int x0 = W, y0 = H, x1 = -1, y1 = -1;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+            if (canvas[y * W + x]) {
+                x0 = std::min(x0, x); x1 = std::max(x1, x);
+                y0 = std::min(y0, y); y1 = std::max(y1, y);
+            }
+    if (x1 < 0) return 0;
+    const int w = x1 - x0 + 1, h = y1 - y0 + 1;
+    if (static_cast<std::size_t>(w) * h > cap) return 0;
+    for (int y = 0; y < h; ++y)
+        std::memcpy(out + y * w, canvas.data() + (y0 + y) * W + x0, w);
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    return 1;
+}
+
 }  // namespace
 
 extern "C" const void* mf_sprites_launcher_provider(void) {
@@ -848,6 +1176,14 @@ extern "C" const void* mf_sprites_launcher_provider(void) {
         build_cb,
         template_cb,
         rom_template_cb,
+        4,
+        palette_name_cb,
+        palette_get_cb,
+        palette_default_cb,
+        palette_save_cb,
+        kPoseCount,
+        pose_name_cb,
+        pose_pixels_cb,
     };
     return &provider;
 }

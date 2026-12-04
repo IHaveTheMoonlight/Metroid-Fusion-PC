@@ -2,7 +2,7 @@
 //
 // The launcher owns a per-sound list backed by music.ini next to the EXE. The
 // runtime playback overlay reads the same list, decodes the selected OGG Vorbis
-// files, and mixes them over the emulated GBA stream while muting the original
+// or MP3 files, and mixes them over the emulated GBA stream while muting the original
 // sound on its music player. Ids follow sSoundDataEntries: 0-99 are songs,
 // 100-744 sound effects (see mf_sound_catalog.h for names and categories).
 #pragma once

@@ -1,7 +1,7 @@
 // mf_music.cpp - launcher-facing custom music/SFX list and music.ini persistence.
 //
 // Playback lives in mf_music_playback.cpp so the launcher-only test targets do
-// not need the Vorbis decoder or guest-bus symbols.
+// not need the OGG/MP3 decoders or guest-bus symbols.
 
 #include "mf_music.h"
 
@@ -30,8 +30,7 @@
 
 #include "recomp_launcher.h"
 
-#define STB_VORBIS_HEADER_ONLY
-#include "stb_vorbis.c"
+#include "mf_audio_decode.h"
 
 namespace {
 
@@ -110,6 +109,15 @@ void save_locked() {
 }
 
 SDL_AudioDeviceID g_preview_device = 0;
+// Launcher effect sounds play on their own device, so the Music/SFX popup's
+// "stop any preview" (which runs every frame while it is closed) leaves
+// them alone.
+SDL_AudioDeviceID g_effect_device = 0;
+void close_effect_device() {
+    if (g_effect_device && SDL_WasInit(SDL_INIT_AUDIO))
+        SDL_CloseAudioDevice(g_effect_device);
+    g_effect_device = 0;
+}
 int g_preview_track = -1;
 std::string g_rom_hint;
 std::atomic<int> g_preview_pending{-1};
@@ -162,7 +170,8 @@ std::string preview_cache_path(int index) {
 }
 
 bool load_audio_mono(const std::string& path, std::vector<int16_t>& mono,
-                     int& rate) {    std::string ext;
+                     int& rate) {
+    std::string ext;
     const std::size_t dot = path.find_last_of('.');
     if (dot != std::string::npos) ext = path.substr(dot);
     std::transform(ext.begin(), ext.end(), ext.begin(),
@@ -186,29 +195,7 @@ bool load_audio_mono(const std::string& path, std::vector<int16_t>& mono,
         return !mono.empty() && rate > 0;
     }
 
-    int channels = 0;
-    short* decoded = nullptr;
-    const int frames =
-        stb_vorbis_decode_filename(path.c_str(), &channels, &rate, &decoded);
-    if (frames < 0 || !decoded || channels <= 0 || rate <= 0) {
-        if (decoded) std::free(decoded);
-        return false;
-    }
-    mono.resize(static_cast<std::size_t>(frames));
-    if (channels == 1) {
-        std::memcpy(mono.data(), decoded,
-                    static_cast<std::size_t>(frames) * sizeof(int16_t));
-    } else {
-        for (int i = 0; i < frames; ++i) {
-            int sum = 0;
-            for (int c = 0; c < channels; ++c)
-                sum += decoded[static_cast<std::size_t>(i) * channels + c];
-            mono[static_cast<std::size_t>(i)] =
-                static_cast<int16_t>(sum / channels);
-        }
-    }
-    std::free(decoded);
-    return !mono.empty();
+    return mf_decode_audio_file(path, mono, rate);
 }
 
 std::vector<int16_t> resample_linear(const std::vector<int16_t>& input,
@@ -286,7 +273,10 @@ bool play_audio_file(const std::string& path, int index) {
 
 void stop_preview_impl();
 
-void render_original_preview(int index, std::string output, std::string rom) {
+// `warm` renders into the cache only (an effect prepared ahead of time):
+// it never queues the result for playback.
+void render_original_preview(int index, std::string output, std::string rom,
+                             bool warm = false) {
     std::filesystem::create_directories(
         std::filesystem::path(output).parent_path());
     std::string exe_path;
@@ -342,7 +332,12 @@ void render_original_preview(int index, std::string output, std::string rom) {
 #else
     ok = std::system(cmd.c_str()) == 0;
 #endif
-    if (!g_preview_cancel.load() && ok &&
+    if (warm) {
+        if (!ok) {
+            std::error_code ec;
+            std::filesystem::remove(output, ec);
+        }
+    } else if (!g_preview_cancel.load() && ok &&
         std::filesystem::exists(output)) {
         g_preview_ready.store(index);
     } else {
@@ -373,6 +368,9 @@ void stop_preview_impl() {
 }
 
 int previewing_impl() {
+    // (polled every frame) close a finished effect sound's device
+    if (g_effect_device && SDL_GetQueuedAudioSize(g_effect_device) == 0)
+        close_effect_device();
     const int pending = g_preview_pending.load();
     if (pending >= 0) {
         const int ready = g_preview_ready.load();
@@ -393,13 +391,19 @@ int previewing_impl() {
     return g_preview_track;
 }
 
-int preview_track_impl(void*, int index) {
-    if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return 0;
+// Joins the preview thread at exit: a joinable std::thread left behind
+// would abort the process.
+void ensure_exit_hook() {
     static bool exit_hook_registered = false;
     if (!exit_hook_registered) {
         exit_hook_registered = true;
-        std::atexit([] { stop_preview_impl(); });
+        std::atexit([] { stop_preview_impl(); close_effect_device(); });
     }
+}
+
+int preview_track_impl(void*, int index) {
+    if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return 0;
+    ensure_exit_hook();
     load_locked();
     stop_preview_impl();
 
@@ -421,12 +425,60 @@ int preview_track_impl(void*, int index) {
     g_preview_track = index;
     std::string rom = g_rom_hint;
     if (rom.empty()) rom = read_first_line("rom.cfg");
-    g_preview_thread = std::thread(render_original_preview, index, cached, rom);
+    g_preview_thread = std::thread(render_original_preview, index, cached, rom, false);
     return 1;
 }
 
 void set_rom_path_impl(void*, const char* path) {
     g_rom_hint = path ? path : "";
+}
+
+// Launcher effect sound: the original from the ROM, rendered once into the
+// preview cache (prepare) and then played straight from it (play).
+std::atomic<bool> g_effect_rendering{false};
+
+int prepare_effect_impl(void*, int index) {
+    if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return 0;
+    const std::string cached = preview_cache_path(index);
+    if (std::filesystem::exists(cached)) return 1;
+    // Busy with a preview or an earlier prepare: leave it be.
+    if (g_effect_rendering.load() || g_preview_pending.load() >= 0) return 0;
+    if (g_preview_thread.joinable()) g_preview_thread.join();
+    std::string rom = g_rom_hint;
+    if (rom.empty()) rom = read_first_line("rom.cfg");
+    if (rom.empty()) return 0;
+    ensure_exit_hook();
+    g_effect_rendering.store(true);
+    g_preview_cancel.store(false);
+    g_preview_thread = std::thread([index, cached, rom] {
+        render_original_preview(index, cached, rom, true);
+        g_effect_rendering.store(false);
+    });
+    return 0;
+}
+
+int play_effect_impl(void*, int index) {
+    if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return 0;
+    if (g_effect_rendering.load()) return 0;   // not rendered yet: stay silent
+    const std::string cached = preview_cache_path(index);
+    if (!std::filesystem::exists(cached)) return 0;
+    // play_audio_file opens the preview device; hand it over to the effect
+    // slot, leaving any music preview state as it was.
+    const SDL_AudioDeviceID prev_device = g_preview_device;
+    const int prev_track = g_preview_track;
+    close_effect_device();
+    g_preview_device = 0;
+    const bool ok = play_audio_file(cached, index);
+    if (ok) g_effect_device = g_preview_device;
+    g_preview_device = prev_device;
+    g_preview_track = prev_track;
+    if (ok) {
+        ensure_exit_hook();
+        return 1;
+    }
+    std::error_code ec;
+    std::filesystem::remove(cached, ec);
+    return 0;
 }
 
 void stop_preview_cb(void*) { stop_preview_impl(); }
@@ -484,6 +536,9 @@ extern "C" const void* mf_music_launcher_provider(void) {
         provider_category_name,
         provider_category_is_sfx,
         provider_track_category,
+        208,                    // Normal Missile Explode (Zack's exit)
+        prepare_effect_impl,
+        play_effect_impl,
     };
     return &provider;
 }

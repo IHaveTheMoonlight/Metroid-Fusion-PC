@@ -2,6 +2,7 @@
 
 #include "gba_bus.h"
 #include "gba_ppu.h"
+#include "mf_beta_hud.h"
 #include "mf_coop.h"
 #include "mf_hooks.h"
 #include "mf_skin_pack.h"
@@ -9,7 +10,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <unordered_map>
 
 namespace {
@@ -43,6 +46,7 @@ struct LocalFrame {
     std::array<Byte, 96> palettes;
     MfSamusTiles original_tiles;
     std::array<Byte, 96> original_palettes;
+    std::array<Byte, 96> original_unfaded;
     std::array<Byte, 0x3a> graphics;
     // Sticky per-VRAM-slot ROM offset cache: when Metroid Fusion updates
     // gSamusGraphicsInfo mid-frame (before VBlank DMA updates VRAM), VRAM still
@@ -58,9 +62,20 @@ struct LocalFrame {
     unsigned rom_index_builds = 0;
     unsigned prev_body_oam_offset = 0;
     unsigned banks = 0;
+    std::uint32_t hud_key = 0;  // beta life bar drawn into tiles (0 = none)
     bool valid = false;
 };
 LocalFrame local;
+
+// Tiles for the beta life bar when no skin pack is active.
+struct HudFrame {
+    MfSamusTiles tiles;
+    MfSamusTiles original_tiles;
+    std::uint32_t key = 0;
+    bool valid = false;
+};
+HudFrame hud_only;
+bool g_skin_enabled = false;
 
 void ensure_rom_tile_index(const gba::GbaBus& bus, const MfSkinPack& pack) {
     if (local.rom_tile_index_built && local.indexed_rom == bus.rom_ptr() &&
@@ -223,17 +238,50 @@ gba::ObjFullSpriteOverride resolve_local_full_sprite(const gba::GbaBus& bus,
     return {};
 }
 
+// Beta life bar over the HUD energy tiles, 1x and (for hi-res packs) scaled.
+void draw_beta_hud(std::uint32_t key, Byte* tiles, Byte* hires, unsigned scale) {
+    mf_beta_hud_draw(key, tiles);
+    if (!hires || scale < 2) return;
+    const std::size_t tile_bytes = 32u * scale * scale;
+    for (unsigned i = 0; i < mf_beta_hud_tile_count; ++i) {
+        const unsigned t = mf_beta_hud_tile(i);
+        upscale_1x_tile_nearest(tiles + t * 32u, scale, hires + t * tile_bytes);
+    }
+}
+
+gba::ObjPresentationView beta_hud_only_view(const Byte* vram, std::uint32_t key) {
+    const auto* tiles = vram + samus_obj_base;
+    if (!hud_only.valid || hud_only.key != key ||
+        std::memcmp(tiles, hud_only.original_tiles.data(), hud_only.original_tiles.size())) {
+        std::copy_n(tiles, hud_only.tiles.size(), hud_only.tiles.data());
+        std::copy_n(tiles, hud_only.original_tiles.size(), hud_only.original_tiles.data());
+        mf_beta_hud_draw(key, hud_only.tiles.data());
+        hud_only.key = key;
+        hud_only.valid = true;
+    }
+    gba::ObjPresentationView view{};
+    view.tiles = hud_only.tiles.data();
+    view.tile_bytes = hud_only.tiles.size();
+    return view;
+}
+
 gba::ObjPresentationView samus_obj_view(const Byte* vram, const Byte* pal) {
     const auto* bus = gbarecomp::active_bus();
     if (!bus || bus->vram_ptr() != vram) return {};
+    std::uint32_t hud_key = 0;
+    const bool hud = mf_beta_hud_frame(*bus, hud_key);
+    if (!hud) hud_key = 0;
+    else if (!hud_key) hud_key = 0x80000000u;  // never 0 while drawn
     const auto* ram = bus->iwram_ptr();
-    if (read16(ram + 0xbde) != 1 || ram[0x134a]) return {};
+    if (!g_skin_enabled || read16(ram + 0xbde) != 1 || ram[0x134a])
+        return hud ? beta_hud_only_view(vram, hud_key) : gba::ObjPresentationView{};
     const auto* tiles = vram + samus_obj_base;
     const auto* palettes = pal + 0x200;
     const auto* graphics = ram + mf_samus_graphics_offset;
+    const auto* unfaded = ram + mf_samus_palette_offset;
     const unsigned banks = std::max(2u, std::min(read16(ram + 0x4d88) / 32, 3u));
     const auto& skin = mf_local_skin();
-    if (!local.valid || local.hires_scale != skin.scale() ||
+    if (!local.valid || local.hires_scale != skin.scale() || local.hud_key != hud_key ||
         std::memcmp(graphics, local.graphics.data(), local.graphics.size()) ||
         std::memcmp(tiles, local.original_tiles.data(), local.original_tiles.size())) {
         mf_samus_tiles(*bus, local.tiles, skin, tiles);
@@ -244,11 +292,18 @@ gba::ObjPresentationView samus_obj_view(const Byte* vram, const Byte* pal) {
             local.hires_tiles.clear();
         std::copy_n(tiles, local.original_tiles.size(), local.original_tiles.data());
         std::copy_n(graphics, local.graphics.size(), local.graphics.data());
+        if (hud_key)
+            draw_beta_hud(hud_key, local.tiles.data(),
+                          local.hires_scale > 1 ? local.hires_tiles.data() : nullptr,
+                          local.hires_scale);
+        local.hud_key = hud_key;
     }
     if (!local.valid || local.banks != banks ||
-        std::memcmp(palettes, local.original_palettes.data(), banks * 32)) {
-        mf_samus_palettes(*bus, skin, palettes, local.palettes.data(), banks);
+        std::memcmp(palettes, local.original_palettes.data(), banks * 32) ||
+        std::memcmp(unfaded, local.original_unfaded.data(), banks * 32)) {
+        mf_samus_palettes(*bus, skin, palettes, local.palettes.data(), banks, unfaded);
         std::copy_n(palettes, banks * 32, local.original_palettes.data());
+        std::copy_n(unfaded, banks * 32, local.original_unfaded.data());
         local.banks = banks;
     }
     local.valid = true;
@@ -268,6 +323,8 @@ gba::ObjPresentationView samus_obj_view(const Byte* vram, const Byte* pal) {
 
 void mf_skin_invalidate_cache() {
     local.valid = false;
+    local.hud_key = 0;
+    hud_only.valid = false;
     local.prev_slot_offset.fill(0);
     local.prev_body_oam_offset = 0;
     local.rom_tile_index.clear();
@@ -283,9 +340,17 @@ unsigned mf_skin_rom_index_build_count() {
 void mf_skin_begin_rom(const Byte* rom, std::size_t size) {
     mf_skin_invalidate_cache();
     gba::clear_hires_obj_presentation();
-    const bool enabled = !mf_local_skin().empty() &&
+    g_skin_enabled = !mf_local_skin().empty() &&
         (mf_has_usa_coop_layout(rom, size) || mf_is_mars_rom(rom, size));
-    gba::g_obj_presentation_provider = enabled ? samus_obj_view : nullptr;
+    mf_beta_hud_set_enabled(false);
+    gba::g_obj_presentation_provider = g_skin_enabled ? samus_obj_view : nullptr;
+}
+
+void mf_skin_set_beta_hud(bool enabled) {
+    mf_beta_hud_set_enabled(enabled);
+    mf_skin_invalidate_cache();
+    gba::g_obj_presentation_provider =
+        g_skin_enabled || enabled ? samus_obj_view : nullptr;
 }
 
 void mf_samus_tiles(const gba::GbaBus& bus, MfSamusTiles& tiles,
@@ -414,17 +479,84 @@ void mf_samus_hires_tiles(const gba::GbaBus& bus, std::vector<Byte>& hires_tiles
     }
 }
 
+bool mf_fade_palette_like(const Byte* from, const Byte* to, const Byte* colours, Byte* out) {
+    // The game fades every channel of every colour through the same curve, so
+    // the 48 (from, to) channel pairs sample that curve; it must be consistent,
+    // monotonic and move every channel the same way (toward black or white).
+    int curve[32];
+    std::fill(std::begin(curve), std::end(curve), -1);
+    int direction = 0;
+    for (unsigned i = 0; i < 16; ++i) {
+        const unsigned a = read16(from + i * 2), b = read16(to + i * 2);
+        for (unsigned shift = 0; shift < 15; shift += 5) {
+            const int o = (a >> shift) & 31, v = (b >> shift) & 31;
+            if (v != o) {
+                const int d = v < o ? -1 : 1;
+                if (direction && d != direction) return false;
+                direction = d;
+            }
+            if (curve[o] < 0) curve[o] = v;
+            else if (std::abs(curve[o] - v) > 1) return false;
+        }
+    }
+    if (!direction) return false;
+    const int anchor = direction < 0 ? 0 : 31;
+    if (curve[anchor] < 0) curve[anchor] = anchor;
+    int previous = -1;
+    for (int o = 0; o < 32; ++o) {
+        if (curve[o] < 0) continue;
+        if (curve[o] < previous - 1) return false;
+        previous = std::max(previous, curve[o]);
+    }
+    // Fill the gaps: interpolate between samples, and past the last sample
+    // extend the line from the anchor (black or white) through it.
+    int known[32], count = 0;
+    for (int o = 0; o < 32; ++o)
+        if (curve[o] >= 0) known[count++] = o;
+    int table[32];
+    for (int o = 0; o < 32; ++o) {
+        int lo = -1, hi = -1;
+        for (int k = 0; k < count; ++k) {
+            if (known[k] <= o) lo = known[k];
+            if (known[k] >= o && hi < 0) hi = known[k];
+        }
+        int v;
+        if (lo == o) v = curve[o];
+        else if (lo >= 0 && hi >= 0)
+            v = curve[lo] + ((curve[hi] - curve[lo]) * (o - lo) * 2 + (hi - lo)) / (2 * (hi - lo));
+        else if (hi < 0)  // above every sample: darkening, line through (0, 0)
+            v = lo ? (curve[lo] * o * 2 + lo) / (2 * lo) : 0;
+        else  // below every sample: lightening, line through (31, 31)
+            v = 31 - (hi < 31 ? ((31 - curve[hi]) * (31 - o) * 2 + (31 - hi)) / (2 * (31 - hi)) : 0);
+        table[o] = std::clamp(v, 0, 31);
+    }
+    for (unsigned i = 0; i < 16; ++i) {
+        const unsigned c = read16(colours + i * 2);
+        const unsigned faded = table[c & 31] | table[(c >> 5) & 31] << 5 | table[(c >> 10) & 31] << 10;
+        out[i * 2] = static_cast<Byte>(faded);
+        out[i * 2 + 1] = static_cast<Byte>(faded >> 8);
+    }
+    return true;
+}
+
 void mf_samus_palettes(const gba::GbaBus& bus, const MfSkinPack& pack,
-                       const Byte* source, Byte* output, unsigned banks) {
+                       const Byte* source, Byte* output, unsigned banks, const Byte* unfaded) {
     std::copy_n(source, banks * 32, output);
     if (pack.empty() || bus.rom_size() < palette_end) return;
+    auto replacement_for = [&](const Byte* colours) -> const Byte* {
+        for (unsigned offset = palette_first; offset < palette_end; offset += 32)
+            if (std::memcmp(bus.rom_ptr() + offset, colours, 32) == 0)
+                if (const auto* replacement = pack.find(MfSkinPack::palette_key | offset))
+                    return replacement;
+        return nullptr;
+    };
     for (unsigned bank = 0; bank < banks; ++bank) {
-        for (unsigned offset = palette_first; offset < palette_end; offset += 32) {
-            if (std::memcmp(bus.rom_ptr() + offset, source + bank * 32, 32) != 0) continue;
-            if (const auto* replacement = pack.find(MfSkinPack::palette_key | offset)) {
-                std::copy_n(replacement, 32, output + bank * 32);
-                break;
-            }
+        const Byte* live = source + bank * 32;
+        if (const auto* replacement = replacement_for(live)) {
+            std::copy_n(replacement, 32, output + bank * 32);
+        } else if (unfaded && std::memcmp(unfaded + bank * 32, live, 32) != 0) {
+            if (const auto* replacement = replacement_for(unfaded + bank * 32))
+                mf_fade_palette_like(unfaded + bank * 32, live, replacement, output + bank * 32);
         }
     }
 }
