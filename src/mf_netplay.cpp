@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -56,7 +57,7 @@ using json::Value;
 
 constexpr const char* kDefaultApiBase = "https://uwucammie.com/api";
 constexpr const char* kProject = "metroid-fusion";
-constexpr const char* kVersion = "1.3.10";   // also the self-update version
+constexpr const char* kVersion = "1.3.11";   // also the self-update version
 constexpr int kMinPlayers = 2;
 constexpr int kMaxPlayers = 4;
 
@@ -302,6 +303,7 @@ struct Member {
 };
 
 struct LobbyRoom {
+    std::string id;
     std::string code;
     std::string name;
     std::string host;
@@ -311,6 +313,7 @@ struct LobbyRoom {
     int players = 0;
     int max_slots = 2;
     int host_rtt = -1;
+    bool is_private = false;
 };
 
 // Measures this machine's round trip to the room relay. The relay echoes
@@ -487,6 +490,7 @@ struct State {
     // lobby
     bool in_room = false;
     bool host = false;
+    bool is_private = false;
     int seat = 0;
     int max_slots = kMinPlayers;
     std::string code;
@@ -667,6 +671,7 @@ bool poll_room() {
     std::string err;
     if (!json::parse(r.body, v, &err)) return false;
     g.started = v.flag("started", false);
+    g.is_private = v.flag("private", g.is_private);
     g.relay = v.str("relay", g.relay);
     g.room_name = v.str("name", g.room_name);
     g.session = static_cast<uint32_t>(v.integer("session_id", g.session));
@@ -927,7 +932,9 @@ void cb_request_list(void*) {
     if (!arr || !arr->is_array()) return;
     for (const auto& row : arr->array) {
         LobbyRoom room;
+        room.id = row.str("id");
         room.code = row.str("code");
+        room.is_private = row.flag("private", false);
         room.name = row.str("name", "Metroid Fusion");
         room.host = row.str("host", "");
         room.relay = row.str("relay", "");
@@ -937,7 +944,7 @@ void cb_request_list(void*) {
         room.build = row.str("build", "");
         room.players = static_cast<int>(row.integer("players", 1));
         room.max_slots = static_cast<int>(row.integer("max_slots", 2));
-        if (!room.code.empty() && room.players < room.max_slots)
+        if ((!room.code.empty() || !room.id.empty()) && room.players < room.max_slots)
             g.rooms.push_back(std::move(room));
     }
 }
@@ -946,7 +953,13 @@ int cb_list_get(void*, int index, RecompLauncherCNetplayLobby* out) {
     if (!out || index < 0 || index >= static_cast<int>(g.rooms.size())) return 0;
     std::memset(out, 0, sizeof(*out));
     const auto& room = g.rooms[static_cast<std::size_t>(index)];
-    std::snprintf(out->lobby_id, sizeof(out->lobby_id), "%s", room.code.c_str());
+    if (room.is_private && !room.id.empty()) {
+        std::snprintf(out->lobby_id, sizeof(out->lobby_id), "id:%s", room.id.c_str());
+        out->has_password = 1;
+    } else {
+        std::snprintf(out->lobby_id, sizeof(out->lobby_id), "%s", room.code.c_str());
+        out->has_password = room.is_private ? 1 : 0;
+    }
     std::snprintf(out->name, sizeof(out->name), "%s", room.name.c_str());
     std::snprintf(out->game_name, sizeof(out->game_name), "Metroid Fusion");
     std::snprintf(out->game_version, sizeof(out->game_version), "%s", kVersion);
@@ -968,7 +981,7 @@ constexpr const char* kRelayBind = "0.0.0.0:0";
 int cb_create(void*, const char* lobby_name, char* host_endpoint,
               const char* password, const RecompLauncherCSettings*, int lan_only,
               int max_slots) {
-    (void)password;
+    const bool is_private = password && *password != '\0';
     if (lan_only) {
         g.last_error = "Use Online for Metroid Fusion link play";
         return -1;
@@ -979,6 +992,7 @@ int cb_create(void*, const char* lobby_name, char* host_endpoint,
     const std::string body =
         "{\"name\":" + quote(lobby_name && *lobby_name ? lobby_name : g.local_name) +
         ",\"max_slots\":" + std::to_string(max_slots) +
+        ",\"private\":" + (is_private ? "true" : "false") +
         ",\"bind\":" + quote(kRelayBind) + ",\"version\":" + quote(kVersion) +
         identity_fields() + "}";
     const HttpResponse r = mf_api_request("POST", "/mf/lobby/create", body);
@@ -1000,6 +1014,7 @@ int cb_create(void*, const char* lobby_name, char* host_endpoint,
     g.max_slots = std::clamp(static_cast<int>(v.integer("max_slots", max_slots)),
                              kMinPlayers, kMaxPlayers);
     g.host = true;
+    g.is_private = v.flag("private", is_private);
     g.in_room = true;
     g.started = false;
     g.launch_pending = false;
@@ -1017,21 +1032,47 @@ int cb_create(void*, const char* lobby_name, char* host_endpoint,
     return 0;
 }
 
+std::string normalize_join_code(const char* raw) {
+    std::string out;
+    if (!raw) return out;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(raw); *p; ++p) {
+        if (std::isalnum(*p)) {
+            out.push_back(static_cast<char>(std::toupper(*p)));
+            if (out.size() >= 8) break;
+        }
+    }
+    return out;
+}
+
 int cb_join(void*, const char* lobby_id, const char* password, char* guest_bind) {
-    (void)password;
     if (!lobby_id || !*lobby_id) {
         g.last_error = "Enter a room code";
         return -1;
     }
-    const std::string body =
-        "{\"code\":" + quote(lobby_id) + ",\"name\":" +
-        quote(g.account_name.empty() ? g.local_name : g.account_name) +
-        ",\"bind\":" + quote(kRelayBind) + ",\"version\":" + quote(kVersion) +
-        identity_fields() + "}";
+    std::string body = "{";
+    if (std::strncmp(lobby_id, "id:", 3) == 0) {
+        const std::string room_id(lobby_id + 3);
+        const std::string code = normalize_join_code(password);
+        if (code.empty()) {
+            g.last_error = "Enter the join code";
+            return -2;
+        }
+        body += "\"room_id\":" + quote(room_id) + ",\"code\":" + quote(code);
+    } else {
+        const std::string code = normalize_join_code(lobby_id);
+        if (code.empty()) {
+            g.last_error = "Enter a room code";
+            return -1;
+        }
+        body += "\"code\":" + quote(code);
+    }
+    body += ",\"name\":" + quote(g.account_name.empty() ? g.local_name : g.account_name) +
+            ",\"bind\":" + quote(kRelayBind) + ",\"version\":" + quote(kVersion) +
+            identity_fields() + "}";
     const HttpResponse r = mf_api_request("POST", "/mf/lobby/join", body);
     if (!r.ok()) {
         g.last_error = error_from(r);
-        return -1;
+        return r.status == 403 ? -2 : -1;
     }
     Value v;
     std::string err;
@@ -1047,6 +1088,7 @@ int cb_join(void*, const char* lobby_id, const char* password, char* guest_bind)
     g.max_slots = std::clamp(static_cast<int>(v.integer("max_slots", kMinPlayers)),
                              kMinPlayers, kMaxPlayers);
     g.host = false;
+    g.is_private = v.flag("private", false);
     g.in_room = true;
     g.started = false;
     g.launch_pending = false;
@@ -1071,6 +1113,7 @@ int cb_leave(void*) {
     }
     g.in_room = false;
     g.host = false;
+    g.is_private = false;
     g.started = false;
     g.launch_pending = false;
     g.local_ready = false;
@@ -1272,6 +1315,7 @@ RecompLauncherCNetplayCallbacks make_callbacks() {
     c.account_set_handle = cb_account_set_handle;
     c.lobby_code = [](void*) -> const char* { return g.in_room ? g.code.c_str() : ""; };
     c.lobby_name = [](void*) -> const char* { return g.in_room ? g.room_name.c_str() : ""; };
+    c.lobby_is_private = [](void*) -> int { return g.in_room && g.is_private ? 1 : 0; };
     return c;
 }
 

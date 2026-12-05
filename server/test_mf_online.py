@@ -252,6 +252,40 @@ async def main():
         r = await client.post("/api/mf/lobby/leave", headers=ha, json={"code": code})
         assert r.status == 200
         assert code not in mf_online.ROOMS
+
+        # Private lobbies appear in /list without exposing their join code, and
+        # require the matching code when joined from the list or directly by code.
+        r = await client.post("/api/mf/lobby/create", headers=ha,
+                              json={"name": "Secret room", "max_slots": 2, "private": True})
+        assert r.status == 200, await r.text()
+        priv = await r.json()
+        pcode = priv["code"]
+        pid = priv["id"]
+        assert priv["private"] is True and pcode and pid
+
+        r = await client.get("/api/mf/lobby/list", headers=hb)
+        listing = await r.json()
+        prow = next(row for row in listing["rooms"] if row["id"] == pid)
+        assert prow["private"] is True and prow["code"] == "" and prow["name"] == "Secret room"
+
+        r = await client.post("/api/mf/lobby/join", headers=hb, json={"room_id": pid})
+        assert r.status == 403
+        r = await client.post("/api/mf/lobby/join", headers=hb, json={"room_id": pid, "code": "WRONG1"})
+        assert r.status == 403
+        r = await client.post("/api/mf/lobby/join", headers=hb, json={"room_id": pid, "code": pcode.lower()})
+        assert r.status == 200, await r.text()
+        assert (await r.json())["code"] == pcode
+
+        r = await client.post("/api/mf/lobby/leave", headers=hb, json={"code": pcode})
+        assert r.status == 200
+        # Direct join by code (CODE tab) also joins a private room.
+        r = await client.post("/api/mf/lobby/join", headers=hb, json={"code": pcode})
+        assert r.status == 200, await r.text()
+        r = await client.post("/api/mf/lobby/leave", headers=hb, json={"code": pcode})
+        assert r.status == 200
+        r = await client.post("/api/mf/lobby/leave", headers=ha, json={"code": pcode})
+        assert r.status == 200
+        assert pcode not in mf_online.ROOMS
         print("mf_online local test: PASS")
     finally:
         await client.close()

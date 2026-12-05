@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.11 — 2026-12-05
+
+- **Private lobbies.** On the Netplay **HOST** tab you can now set **Visibility** to **Private** (or keep it **Public**). Private lobbies still appear under **BROWSE** marked **PRIVATE**, without exposing their room code, and ask for the join code when you try to enter. Friends can also join directly with the room code from the **CODE** tab.
+- **Controller keyboard for join codes.** When entering a join code with a controller (either for a private lobby or on the **CODE** tab), an on-screen QWERTY keyboard appears automatically so you can type the code without a physical keyboard (D-pad/stick to move, A to type, X to delete, Start/Y to join, B to cancel).
+- Fixed Windows file paths in the launcher (such as the BIOS/ROM INFO panels) showing a yen sign (`¥`) instead of a backslash (`\`) when rendered in the game's ROM font.
+
 ## 1.3.10 — 2026-12-05
 
 - Fixed online co-op between players who are far apart (about 130 ms or more each way). Both games could decide they were the one running ahead and keep pausing for a moment. The timing information the games exchange now covers twice the range, and both sides read it the same way, so only the game that really is ahead waits. Distant players' games now also line up their clocks, which splits the remaining rollbacks evenly between both players instead of leaving nearly all of them on the host.
