@@ -25,11 +25,11 @@
       <h1>Metroid Fusion PC</h1>
       <p>Play your Metroid Fusion ROM on Windows, solo or in online co-op with up to four players.</p>
       <div class="page-actions">
-        <a class="button primary" href="/metroid-fusion/downloads/MetroidFusionPC-windows-x64-v1.3.11.zip" download>Download for Windows</a>
+        <a class="button primary" href="/metroid-fusion/downloads/MetroidFusionPC-windows-x64-v1.3.12.zip" download>Download for Windows</a>
         <a class="button" href="#changelog">Changelog</a>
         <a class="button" href="https://discord.gg/PE5XAfsuud">Discord</a>
       </div>
-      <p class="release-meta">Windows 10 or 11, 64-bit · Version 1.3.11 · ZIP</p>
+      <p class="release-meta">Windows 10 or 11, 64-bit · Version 1.3.12 · ZIP</p>
     </header>
 
     <section class="release-section">
@@ -49,7 +49,7 @@
           <li>Open <code>MetroidFusionPC.exe</code> and select <strong>Play</strong>.</li>
         </ol>
         <p>Version 1.1.0 and later can update through the launcher. To update version 1.0.0, download the ZIP.</p>
-        <p>Version 1.3.11 ZIP SHA-256 <code>7834523bdd9424b097b9a3f0f20403589172303888ebe87eb93f0c95630696bc</code></p>
+        <p>Version 1.3.12 ZIP SHA-256 <code>b2985357713fb5a18ed468ee55d0c17bb637201270916748f48934915c8cca10</code></p>
       </div>
     </section>
 
@@ -98,6 +98,16 @@
       <h2>Changelog</h2>
       <div class="release-body">
         <div class="release-log">
+          <div>
+            <h3>1.3.12 <time datetime="2026-12-05">2026-12-05</time></h3>
+            <ul>
+              <li><strong>Multiplayer lobby options: Healthlink, Deathlink, and Instant pickups.</strong> On the Netplay <strong>HOST</strong> tab you can now toggle <strong>Healthlink</strong> (shared energy pool across all players), <strong>Deathlink</strong> (any player&#x27;s death kills all players), and <strong>Instant pickups</strong> (skip item/tank pickup freezes online). All three are <strong>Off</strong> by default and shown in the lobby room panel.</li>
+              <li><strong>Co-op pickup alerts.</strong> When a teammate picks up an upgrade, tank, security lock, map, or randomizer Infant Metroid, an on-screen banner shows who found it and what it was. Enabled by default; toggleable under <strong>ROM Options → Co-op pickup alerts</strong>.</li>
+              <li><strong>Custom music in randomizer &amp; co-op.</strong> Custom Music/SFX now works in MARS randomizer ROMs and in online co-op / co-op randomizer (played locally without affecting rollback or other players).</li>
+              <li><strong>Fixed multi-second co-op freeze during simultaneous boss fights.</strong> Running two players fighting different bosses at the same time no longer stalls for several seconds; each co-op console now runs full frames independently with tighter rollback replay budgets.</li>
+              <li><strong>Fixed the final hangar bay (Omega Metroid) and ending in co-op.</strong> All players now enter the final hangar bay together (including in MARS randomizer), can see each other in the room (including with hi-res skins), and any player — host or guest — can trigger the Omega Metroid spawn, SA-X sequence, and shared boss fight. Once any player enters the ship at the end of the game, all players board and proceed to the ending and credits together.</li>
+            </ul>
+          </div>
           <div>
             <h3>1.3.11 <time datetime="2026-12-05">2026-12-05</time></h3>
             <ul>

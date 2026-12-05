@@ -203,7 +203,8 @@ constexpr std::uint8_t kVanillaTankCaveTemplate[] = {
 };
 constexpr std::uint32_t kFinishCollectingTank = 0x0806C498u;
 
-constexpr std::uint32_t kRemovalCallSite = 0x0802ABB0u;
+constexpr std::uint32_t kMarsRemovalCallSite = 0x0802ABB0u;
+constexpr std::uint32_t kVanillaRemovalCallSite = 0x0802ABBCu;
 constexpr std::uint32_t kMarsFinishHelper = 0x08104D6Au;
 
 // ---------------------------------------------------------------------------
@@ -314,16 +315,16 @@ bool patch_rom(const std::vector<std::uint8_t>& src, bool mars,
         mars ? matches(src, kMarsTankPickupSite, kMarsTankPickupGuard)
              : matches(src, kTankInitSite, kTankInitGuard);
 
-    const auto removal_at = [&]() {
+    const auto read_bl_at = [&](std::uint32_t addr) {
         std::array<std::uint8_t, 4> value{};
-        const std::size_t off = kRemovalCallSite - kRomBase;
+        const std::size_t off = addr - kRomBase;
         std::copy_n(src.begin() + off, 4, value.begin());
         return value;
-    }();
+    };
     const bool removal_is_mars =
-        removal_at == thumb_bl(kRemovalCallSite, kMarsFinishHelper);
+        read_bl_at(kMarsRemovalCallSite) == thumb_bl(kMarsRemovalCallSite, kMarsFinishHelper);
     const bool removal_is_vanilla =
-        removal_at == thumb_bl(kRemovalCallSite, kFinishCollectingTank);
+        read_bl_at(kVanillaRemovalCallSite) == thumb_bl(kVanillaRemovalCallSite, kFinishCollectingTank);
 
     const auto display_bl = thumb_bl(kDisplaySite, kCave);
     const auto tank_bl = thumb_bl(tank_site, kCaveTank);
@@ -416,7 +417,7 @@ bool patch_rom(const std::vector<std::uint8_t>& src, bool mars,
     }
     // Vanilla: the init cave already finished the tank, so skip the second
     // finish call in MessageBanner_RemovalInit.
-    if (removal_is_vanilla) put_zero(rom, kRemovalCallSite, 4);
+    if (removal_is_vanilla) put_zero(rom, kVanillaRemovalCallSite, 4);
 
     // 3. Remove the direct freeze stores for unfrozen popups.
     for (const TimerSite& site : kTimerSites) put_zero(rom, site.addr, 2);
@@ -436,8 +437,8 @@ bool patch_rom(const std::vector<std::uint8_t>& src, bool mars,
 
 bool mf_apply_text_no_freeze(std::uint8_t* rom, std::size_t size,
                              std::string* error) {
-    if (!rom || size != kRomBytes) {
-        if (error) *error = "not an 8 MiB GBA ROM";
+    if (!rom || size < kRomBytes || size > 32u * 1024u * 1024u) {
+        if (error) *error = "not a supported GBA ROM size";
         return false;
     }
     std::vector<std::uint8_t> src(rom, rom + size);

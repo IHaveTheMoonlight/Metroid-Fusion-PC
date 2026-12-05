@@ -186,11 +186,15 @@ def _member(room: "Room", account: dict) -> dict | None:
 class Room:
     def __init__(self, code: str, name: str, account: dict, port: int,
                  relay: asyncio.subprocess.Process, max_slots: int = 2,
-                 private: bool = False) -> None:
+                 private: bool = False, healthlink: bool = False,
+                 deathlink: bool = False, instant_pickups: bool = False) -> None:
         self.id = secrets.token_hex(6)
         self.code = code
         self.name = name
         self.private = bool(private)
+        self.healthlink = bool(healthlink)
+        self.deathlink = bool(deathlink)
+        self.instant_pickups = bool(instant_pickups)
         self.host_account = account["account_id"]
         self.max_slots = max(MIN_MEMBERS, min(MAX_MEMBERS, int(max_slots)))
         self.members: list[dict] = [{
@@ -222,6 +226,9 @@ class Room:
             "code": self.code,
             "name": self.name,
             "private": self.private,
+            "healthlink": self.healthlink,
+            "deathlink": self.deathlink,
+            "instant_pickups": self.instant_pickups,
             "relay": f"{RELAY_HOST}:{self.relay_port}",
             "session_id": self.session_id,
             "started": self.started,
@@ -257,7 +264,9 @@ async def _watch_relay(room: Room) -> None:
 
 
 async def _create_relay(room_code: str, name: str, account: dict,
-                        max_slots: int, private: bool = False) -> Room:
+                        max_slots: int, private: bool = False,
+                        healthlink: bool = False, deathlink: bool = False,
+                        instant_pickups: bool = False) -> Room:
     ports = list(range(RELAY_PORT_MIN, RELAY_PORT_MAX + 1))
     random.shuffle(ports)
     for port in ports:
@@ -273,7 +282,9 @@ async def _create_relay(room_code: str, name: str, account: dict,
                 sys.executable, str(Path(__file__).with_name("mf_relay.py")), str(fd),
                 str(max_slots),
                 pass_fds=(fd,), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
-        room = Room(room_code, name, account, port, relay, max_slots, private=private)
+        room = Room(room_code, name, account, port, relay, max_slots,
+                    private=private, healthlink=healthlink,
+                    deathlink=deathlink, instant_pickups=instant_pickups)
         task = asyncio.create_task(_watch_relay(room))
         _RELAY_TASKS.add(task)
         task.add_done_callback(_RELAY_TASKS.discard)
@@ -364,7 +375,12 @@ async def lobby_create(request: web.Request) -> web.Response:
     _ensure_cleanup()
     code = _room_code()
     private = bool(data.get("private", False))
-    room = await _create_relay(code, _name(data), account, slots, private=private)
+    healthlink = bool(data.get("healthlink", False))
+    deathlink = bool(data.get("deathlink", False))
+    instant_pickups = bool(data.get("instant_pickups", False))
+    room = await _create_relay(code, _name(data), account, slots,
+                               private=private, healthlink=healthlink,
+                               deathlink=deathlink, instant_pickups=instant_pickups)
     _update_identity(room.members[0], data)
     ROOMS[code] = room
     return web.json_response(room.public(account))
@@ -448,6 +464,9 @@ async def lobby_list(request: web.Request) -> web.Response:
             "code": "" if room.private else room.code,
             "name": room.name,
             "private": room.private,
+            "healthlink": room.healthlink,
+            "deathlink": room.deathlink,
+            "instant_pickups": room.instant_pickups,
             "players": len(room.members),
             "max_slots": room.max_slots,
             "host": room.members[0]["name"],

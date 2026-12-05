@@ -1,10 +1,15 @@
 #include "mf_coop.h"
+#include "mf_music.h"
+#include "mf_options.h"
 #include "mf_quit.h"
 #include "mf_skin.h"
 #include "mf_skin_pack.h"
 #include "mf_hooks.h"
+#include "mf_text_no_freeze.h"
 #include "mf_widescreen.h"
+#include "gba_audio.h"
 #include "gba_ppu.h"
+#include "runtime_bus_bridge.h"
 #include "../gbarecomp/src/gba/sha1.h"
 #include "multiplayer_launch.h"
 #include "multiplayer_session.h"
@@ -12,13 +17,17 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -28,6 +37,7 @@ using Byte = std::uint8_t;
 using Word = std::uint16_t;
 
 // AMTE USA RAM layout, with separate progress handling for the MARS patch.
+constexpr unsigned samus_on_top_offset = 0x001a;
 constexpr unsigned area_offset = 0x002c;
 constexpr unsigned room_offset = 0x002d;
 constexpr unsigned minimap_x_offset = 0x0031;
@@ -37,23 +47,121 @@ constexpr unsigned disable_soft_reset_offset = 0x0025;
 constexpr unsigned sprites_offset = 0x0140;
 constexpr unsigned sprite_size = 56;
 constexpr unsigned sprite_count = 24;
+constexpr unsigned subsprite_data1_offset = 0x0784;
+constexpr unsigned subsprite_data_size = 16;
+constexpr unsigned boss_work1_offset = 0x07f2;
+constexpr unsigned boss_work5_offset = 0x07f6;
 constexpr unsigned projectiles_offset = 0x0960;
 constexpr unsigned projectile_size = 32;
 constexpr unsigned projectile_count = 16;
 constexpr unsigned map_reason_offset = 0x0b84;
 constexpr unsigned pause_phase_offset = 0x0b85;
 constexpr unsigned event_offset = 0x0b87;
+constexpr unsigned cutscene_offset = 0x0bdc;
 constexpr unsigned mode_offset = 0x0bde;
 constexpr unsigned submode_offset = 0x0be0;
+constexpr unsigned submode2_offset = 0x0be2;
 constexpr unsigned camera_offset = 0x1228;
+constexpr unsigned pose_lock_offset = 0x1243;
 constexpr unsigned samus_offset = 0x1244;
 constexpr unsigned equipment_offset = 0x1310;
+constexpr unsigned prevent_movement_offset = 0x1348;
 constexpr unsigned hide_samus_offset = 0x134a;
 constexpr unsigned pause_data_offset = 0x1484;
+constexpr unsigned color_fading_offset = 0x4e58;
 constexpr unsigned collected_tanks_offset = 0x37200;
 constexpr unsigned tank_counts_offset = 0x003b;
 constexpr unsigned collecting_tank_offset = 0x0026;
 constexpr unsigned area_count = 7;
+constexpr Byte pose_dying = 62;
+constexpr Byte pose_on_save_pad = 0x20;
+constexpr Word submode_dying = 5;
+constexpr Word mode_game_over = 8;
+constexpr Word mode_ending = 9;
+constexpr Word mode_sr388_death = 10;
+constexpr Word mode_credits = 11;
+constexpr Byte color_fading_final_escape = 18;
+constexpr Byte psprite_omega_husk = 0x4c;
+constexpr Byte psprite_omega_metroid = 0xc3;
+constexpr Byte psprite_gunship_end = 0xc4;
+constexpr Byte event_orbit_change = 0x67;
+constexpr Byte event_ice_beam_recovered = 0x6b;
+constexpr Byte event_escaped_on_ship = 0x6d;
+constexpr Byte omega_hangar_area = 0;
+constexpr Byte omega_hangar_room = 63;
+
+// Active multiplayer session options (agreed via lobby/handshake).
+std::uint32_t g_coop_options = 0;
+unsigned g_coop_local_seat = 0;
+bool g_pickup_alerts_enabled = true;
+
+// Host-only pickup alert queue (presentation only; never enters guest state).
+struct PickupAlert {
+    unsigned seat = 0;
+    std::string label;
+    int frames_left = 240;
+};
+constexpr int kPickupAlertFrames = 240;
+constexpr int kPickupAlertFadeFrames = 30;
+constexpr std::size_t kMaxVisibleAlerts = 3;
+std::deque<PickupAlert> g_pickup_alerts;
+std::unordered_set<std::uint64_t> g_seen_pickup_keys;
+
+void reset_pickup_alerts() {
+    g_pickup_alerts.clear();
+    g_seen_pickup_keys.clear();
+}
+
+void push_pickup_alert(unsigned picker_seat, std::string_view item_name, std::uint64_t dedupe_key) {
+    if (!g_pickup_alerts_enabled || item_name.empty()) return;
+    if (!g_seen_pickup_keys.insert(dedupe_key).second) return;
+    if (g_pickup_alerts.size() >= 8) g_pickup_alerts.pop_front();
+    g_pickup_alerts.push_back(PickupAlert{picker_seat, std::string(item_name), kPickupAlertFrames});
+}
+
+std::string format_picker_tag(unsigned seat) {
+    if (const char* raw = mf_coop_seat_name(seat); raw && raw[0]) {
+        std::string clean;
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(raw); *p; ++p) {
+            if (std::isalnum(*p) || *p == '-' || *p == '_') {
+                clean.push_back(static_cast<char>(std::toupper(*p)));
+                if (clean.size() >= 10) break;
+            }
+        }
+        if (!clean.empty()) return clean;
+    }
+    return "P" + std::to_string(seat + 1);
+}
+
+constexpr std::array<std::string_view, 5> kBeamNames = {
+    "CHARGE BEAM", "WIDE BEAM", "PLASMA BEAM", "WAVE BEAM", "ICE BEAM"
+};
+constexpr std::array<std::string_view, 6> kWeaponNames = {
+    "MISSILE DATA", "SUPER MISSILE", "ICE MISSILE",
+    "DIFFUSION MISSILE", "BOMB DATA", "POWER BOMB DATA"
+};
+constexpr std::array<std::string_view, 7> kSuitNames = {
+    "HI-JUMP", "SPEED BOOSTER", "SPACE JUMP", "SCREW ATTACK",
+    "VARIA SUIT", "GRAVITY SUIT", "MORPH BALL"
+};
+constexpr std::array<std::string_view, 7> kMapNames = {
+    "MAIN DECK MAP", "SECTOR 1 MAP", "SECTOR 2 MAP", "SECTOR 3 MAP",
+    "SECTOR 4 MAP", "SECTOR 5 MAP", "SECTOR 6 MAP"
+};
+constexpr std::array<std::string_view, 5> kSecurityNames = {
+    "LEVEL 0 LOCK", "LEVEL 1 LOCK", "LEVEL 2 LOCK", "LEVEL 3 LOCK", "LEVEL 4 LOCK"
+};
+
+struct SeatProgressSnapshot {
+    Byte beams = 0;
+    Byte weapons = 0;
+    Byte suits = 0;
+    Byte maps = 0;
+    Byte security = 0;
+    std::array<Byte, area_count> tank_counts{};
+    std::array<Byte, 13> mars_minors{};
+    std::array<Byte, 3> mars_majors{};
+};
 
 Word read16(const Byte* bytes) {
     return Word(bytes[0] | unsigned(bytes[1]) << 8);
@@ -133,6 +241,149 @@ struct Room {
         return playing() && other.playing() && same_location(other) && spriteset==other.spriteset;
     }
 };
+
+template <bool mars>
+SeatProgressSnapshot snapshot_progress(const GbaBus& bus) {
+    SeatProgressSnapshot s{};
+    const auto* ram = bus.iwram_ptr();
+    const auto* eq = ram + equipment_offset;
+    s.beams = eq[10];
+    s.weapons = eq[11];
+    s.suits = Byte(eq[12] & 0x7fu);
+    s.maps = eq[14];
+    if constexpr (mars) {
+        const bool outage = ram[event_offset] >= 0x47 && ram[event_offset] < 0x4e;
+        s.security = Byte(ram[outage ? 0x001d : equipment_offset + 13] & 0x1fu);
+        std::copy_n(bus.ewram_ptr() + collected_tanks_offset, s.mars_minors.size(), s.mars_minors.begin());
+        std::copy_n(ram + mars_major_locations, s.mars_majors.size(), s.mars_majors.begin());
+    } else {
+        s.security = eq[13];
+        std::copy_n(ram + tank_counts_offset, area_count, s.tank_counts.begin());
+    }
+    return s;
+}
+
+template <bool mars>
+void detect_coop_pickups(GbaMultiplayerSession& session, unsigned seats,
+                         const std::vector<Room>& before, const std::vector<Room>& after,
+                         const std::vector<SeatProgressSnapshot>& snap_before) {
+    if (!g_pickup_alerts_enabled || g_coop_local_seat >= seats) return;
+    const unsigned local = g_coop_local_seat;
+    if (!before[local].playing() || !after[local].playing()) return;
+    const auto& local_bus = session.input_machine(local).bus;
+    const auto local_after = snapshot_progress<mars>(local_bus);
+    const auto& local_before = snap_before[local];
+
+    const auto rom = std::span(local_bus.rom_ptr(), local_bus.rom_size());
+    const Byte* mars_minors_tbl = mars ? mars_table(rom, mars_minor_ptr, mars_minor_count * mars_minor_stride) : nullptr;
+    const Byte* mars_majors_tbl = mars ? mars_table(rom, mars_major_ptr, mars_major_count * mars_major_stride) : nullptr;
+
+    for (unsigned s = 0; s < seats; ++s) {
+        if (s == local || !before[s].playing() || !after[s].playing()) continue;
+        const auto& peer_bus = session.input_machine(s).bus;
+        const auto peer_after = snapshot_progress<mars>(peer_bus);
+        const auto& peer_before = snap_before[s];
+
+        auto check_bits = [&](Byte p_before, Byte p_after, Byte l_have,
+                              std::uint64_t tag, auto const& names) {
+            const unsigned gained = unsigned(p_after & ~p_before) & ~unsigned(l_have);
+            for (unsigned b = 0; b < names.size(); ++b) {
+                if (gained & (1u << b))
+                    push_pickup_alert(s, names[b], (tag << 32) | b);
+            }
+        };
+        check_bits(peer_before.beams, peer_after.beams, local_after.beams, 1, kBeamNames);
+        check_bits(peer_before.weapons, peer_after.weapons, local_after.weapons, 2, kWeaponNames);
+        check_bits(peer_before.suits, peer_after.suits, local_after.suits, 3, kSuitNames);
+        check_bits(peer_before.maps, peer_after.maps, local_after.maps, 4, kMapNames);
+
+        if constexpr (mars) {
+            check_bits(peer_before.security, peer_after.security, local_after.security, 5, kSecurityNames);
+            if (mars_minors_tbl) {
+                for (unsigned byte = 0; byte < local_after.mars_minors.size(); ++byte) {
+                    unsigned gained = unsigned(peer_after.mars_minors[byte] & ~peer_before.mars_minors[byte]) &
+                                      ~unsigned(local_after.mars_minors[byte]);
+                    while (gained) {
+                        const unsigned bit = std::countr_zero(gained);
+                        gained &= gained - 1;
+                        const unsigned idx = byte * 8 + bit;
+                        if (idx >= mars_minor_count) continue;
+                        const Byte kind = mars_minors_tbl[idx * mars_minor_stride + 5];
+                        std::string_view label;
+                        switch (kind) {
+                        case 24: label = "MISSILE TANK"; break;
+                        case 25: label = "ENERGY TANK"; break;
+                        case 26: label = "POWER BOMB TANK"; break;
+                        case 28: label = "INFANT METROID"; break;
+                        default: break;
+                        }
+                        if (!label.empty())
+                            push_pickup_alert(s, label, (std::uint64_t{6} << 32) | idx);
+                    }
+                }
+            }
+            if (mars_majors_tbl) {
+                for (unsigned byte = 0; byte < local_after.mars_majors.size(); ++byte) {
+                    unsigned gained = unsigned(peer_after.mars_majors[byte] & ~peer_before.mars_majors[byte]) &
+                                      ~unsigned(local_after.mars_majors[byte]);
+                    while (gained) {
+                        const unsigned bit = std::countr_zero(gained);
+                        gained &= gained - 1;
+                        const unsigned idx = byte * 8 + bit;
+                        if (idx >= mars_major_count) continue;
+                        const Byte kind = mars_majors_tbl[idx * mars_major_stride];
+                        std::string_view label;
+                        switch (kind) {
+                        case 24: label = "MISSILE TANK"; break;
+                        case 25: label = "ENERGY TANK"; break;
+                        case 26: label = "POWER BOMB TANK"; break;
+                        case 28: label = "INFANT METROID"; break;
+                        default: break;
+                        }
+                        if (!label.empty())
+                            push_pickup_alert(s, label, (std::uint64_t{7} << 32) | idx);
+                    }
+                }
+            }
+        } else {
+            if (peer_after.security > peer_before.security &&
+                peer_after.security > local_before.security &&
+                peer_after.security < kSecurityNames.size()) {
+                push_pickup_alert(s, kSecurityNames[peer_after.security],
+                                  (std::uint64_t{5} << 32) | peer_after.security);
+            }
+            constexpr unsigned stride = 4, section_size = 256, per_section = section_size / stride;
+            for (unsigned area = 0; area < area_count; ++area) {
+                const unsigned limit = area == 0 ? per_section * 2 : per_section;
+                const unsigned offset = collected_tanks_offset + (area == 0 ? 0 : (area + 1) * section_size);
+                const auto* peer_list = peer_bus.ewram_ptr() + offset;
+                const auto* local_list = local_bus.ewram_ptr() + offset;
+                unsigned local_size = 0;
+                while (local_size < limit && local_list[local_size * stride] != 0xff) ++local_size;
+                for (unsigned i = 0; i < limit; ++i) {
+                    const auto* rec = peer_list + i * stride;
+                    if (rec[0] == 0xff) break;
+                    if (rec[1] < 1 || rec[1] > 3) continue;
+                    bool local_has = false;
+                    for (unsigned j = 0; j < local_size; ++j) {
+                        if (std::equal(rec, rec + stride, local_list + j * stride)) {
+                            local_has = true;
+                            break;
+                        }
+                    }
+                    if (local_has) continue;
+                    const std::string_view label =
+                        rec[1] == 1 ? "MISSILE TANK" :
+                        rec[1] == 2 ? "ENERGY TANK" : "POWER BOMB TANK";
+                    const std::uint64_t key = (std::uint64_t{8} << 32) |
+                        (std::uint64_t(area) << 24) | (std::uint64_t(rec[0]) << 16) |
+                        (std::uint64_t(rec[2]) << 8) | std::uint64_t(rec[3]);
+                    push_pickup_alert(s, label, key);
+                }
+            }
+        }
+    }
+}
 
 struct Enemy {
     static constexpr Word exists = 1;
@@ -416,6 +667,16 @@ void share_mars_progress(GbaBus& a, GbaBus& b, const Room& room_a, const Room& r
     share_ability(left,right,mars_story_flags);
     share_ability(left,right,mars_story_flags+1);
 
+    // Endgame escape sequence events (0x67..0x6D) still live in gEventCounter
+    // in MARS (room-states.s CheckEvent(0x67), open-escape.s, and
+    // CheckOmegaMetroidVulnerable >= 0x6B). Sync them once any player triggers
+    // the Operations Room orbit change so every player enters the final hangar
+    // bay (Room 63) together instead of splitting between Room 0 and Room 63.
+    if (left[event_offset] >= event_orbit_change || right[event_offset] >= event_orbit_change) {
+        const Byte max_event = std::max(left[event_offset], right[event_offset]);
+        left[event_offset] = right[event_offset] = max_event;
+    }
+
     // Security upgrades are independent bits. A seed can start with no
     // unlocks. The reactor-outage event, rather than the mask, identifies
     // whether this console is temporarily disabling its locks.
@@ -555,6 +816,343 @@ void share_cartridge_save(GbaBus& source, GbaBus& destination) {
     std::copy_n(source.ewram_ptr()+data,slot_pair_size,destination.ewram_ptr()+data);
 }
 
+bool is_omega_hangar(const Room& room) {
+    return room.area == omega_hangar_area && room.number == omega_hangar_room;
+}
+
+unsigned find_primary_sprite(const Byte* ram, Byte sprite_id) {
+    for (unsigned i = 0; i < sprite_count; ++i) {
+        const auto* s = ram + sprites_offset + i * sprite_size;
+        if ((read16(s) & Enemy::exists) && !(s[0x34] & Enemy::secondary) && s[0x1d] == sprite_id)
+            return i;
+    }
+    return sprite_count;
+}
+
+struct OmegaRank {
+    unsigned stage = 0;
+    unsigned sub = 0;
+    bool operator>(const OmegaRank& o) const {
+        return stage != o.stage ? stage > o.stage : sub > o.sub;
+    }
+};
+
+bool omega_in_sax_cutscene(Byte pose) {
+    return pose >= 0x07 && pose <= 0x0f;
+}
+
+bool omega_in_dying_pose(Byte pose) {
+    return pose == 0x44 || pose == 0x46 || pose == 0x48 || pose == 0x4a;
+}
+
+OmegaRank rank_omega_state(const Byte* ram, unsigned omega_slot, unsigned ship_slot) {
+    if (ship_slot < sprite_count) {
+        const auto* ship = ram + sprites_offset + ship_slot * sprite_size;
+        return {7u, ship[0x24]};
+    }
+    if (omega_slot >= sprite_count) return {0u, 0u};
+    const auto* s = ram + sprites_offset + omega_slot * sprite_size;
+    const Byte pose = s[0x24];
+    const Word hp = read16(s + 0x14);
+    const Word sub_hp = read16(ram + subsprite_data1_offset + 12);
+    if (omega_in_dying_pose(pose) || hp == 0 || sub_hp == 0) {
+        unsigned phase = 0;
+        if (pose == 0x44) phase = 1;
+        else if (pose == 0x46) phase = 2;
+        else if (pose == 0x48) phase = 3;
+        else if (pose == 0x4a) phase = 4;
+        return {6u, (phase << 8) | (255u - s[0x2e])};
+    }
+    const bool immune = (s[0x34] & 0x40u) != 0;
+    if (pose == 0x10 || !immune || ram[event_offset] >= event_ice_beam_recovered) {
+        const unsigned combat = pose == 0x10 ? 0u : 1u;
+        return {5u, (combat << 16) | (0xffffu - hp)};
+    }
+    if (omega_in_sax_cutscene(pose)) {
+        unsigned order = 0;
+        switch (pose) {
+        case 0x07: order = 0; break;
+        case 0x08: order = 1; break;
+        case 0x0b: order = 2; break;
+        case 0x0c: order = 3; break;
+        case 0x09: order = 4; break;
+        case 0x0a: order = 5; break;
+        case 0x0d: order = 6; break;
+        case 0x0e: order = 7; break;
+        case 0x0f: order = 8; break;
+        }
+        return {4u, (order << 8) | s[0x2d]};
+    }
+    if (pose == 0x37) {
+        if (s[0x31] == 0) return {1u, 255u - s[0x2e]};
+        return {0u, 0u};
+    }
+    if (pose == 0x38 || pose == 0x3a || pose == 0x3c || pose == 0x3e || pose == 0x40)
+        return {2u, pose};
+    return {3u, pose};
+}
+
+void copy_omega_sprite(Byte* dest_ram, unsigned dest_slot, unsigned dest_husk_slot,
+                       const Byte* src_ram, unsigned src_slot, bool preserve_husk_slot) {
+    auto* dst = dest_ram + sprites_offset + dest_slot * sprite_size;
+    const auto* src = src_ram + sprites_offset + src_slot * sprite_size;
+    const Byte local_gfx = dst[0x1f];
+    const Byte local_primary = dst[0x23];
+    const Byte local_collision_timer = dst[0x26];
+    const Byte local_standing = dst[0x33];
+    const Byte local_claw = dst[0x37];
+    constexpr Word contact_bits = 0x1800;
+    const Word local_contact = read16(dst) & contact_bits;
+    std::copy_n(src, sprite_size, dst);
+    dst[0x1f] = local_gfx;
+    dst[0x23] = local_primary;
+    dst[0x37] = local_claw;
+    if (preserve_husk_slot && dest_husk_slot < sprite_count)
+        dst[0x2f] = Byte(dest_husk_slot);
+    dst[0x26] = local_collision_timer;
+    dst[0x33] = local_standing;
+    write16(dst, Word((read16(dst) & ~contact_bits) | local_contact));
+    std::copy_n(src_ram + subsprite_data1_offset, subsprite_data_size,
+                dest_ram + subsprite_data1_offset);
+    dest_ram[boss_work1_offset] = src_ram[boss_work1_offset];
+    dest_ram[boss_work5_offset] = src_ram[boss_work5_offset];
+    update_sprite_visibility(dst, dest_ram);
+}
+
+void start_omega_dying3_for_ship(Byte* ram, unsigned omega_slot, unsigned husk_slot) {
+    auto* s = ram + sprites_offset + omega_slot * sprite_size;
+    write16(s, Word(read16(s) | 0x0004u)); // SPRITE_STATUS_NOT_DRAWN
+    write16(s + 0x14, 0);
+    write16(ram + subsprite_data1_offset + 12, 0);
+    s[0x24] = 0x4a; // OMEGA_METROID_POSE_DYING_3
+    s[0x2e] = 29;   // loads GunshipEnd palette + 28 GFX chunks then spawns ship
+    if (husk_slot < sprite_count)
+        write16(ram + sprites_offset + husk_slot * sprite_size, 0);
+}
+
+void board_gunship_end(Byte* ram, unsigned ship_slot) {
+    auto* ship = ram + sprites_offset + ship_slot * sprite_size;
+    auto* samus = ram + samus_offset;
+    samus[1] = pose_on_save_pad;
+    samus[5] = 0; // invincibilityTimer
+    write16(samus + 22, read16(ship + 4)); // xPosition
+    write16(samus + 24, Word(read16(ship + 2) + 0x120)); // yPosition + 0x120
+    write16(samus + 26, 0); // xVelocity
+    write16(samus + 28, 0); // yVelocity
+    samus[33] = 0; // animationDurationCounter
+    samus[34] = 0; // currentAnimationFrame
+    ship[0x24] = 0x37; // GunshipEndLockingSamus
+    ship[0x2e] = 0x1e; // work1 = 30
+    ship[0x22] = 4;    // drawOrder
+    ram[event_offset] = std::max<Byte>(ram[event_offset], event_escaped_on_ship);
+}
+
+void sync_omega_hangar(GbaMultiplayerSession& session, unsigned seats,
+                       const std::vector<Room>& before, const std::vector<Room>& after,
+                       const std::vector<EnemyList>& enemies_before) {
+    std::vector<unsigned> hangar_seats;
+    hangar_seats.reserve(seats);
+    for (unsigned s = 0; s < seats; ++s) {
+        if (after[s].playing() && is_omega_hangar(after[s]))
+            hangar_seats.push_back(s);
+    }
+    if (hangar_seats.size() >= 2) {
+        std::vector<unsigned> omega_slot(seats, sprite_count);
+        std::vector<unsigned> husk_slot(seats, sprite_count);
+        std::vector<unsigned> ship_slot(seats, sprite_count);
+        std::vector<OmegaRank> ranks(seats);
+        unsigned leader = hangar_seats[0];
+        bool any_ship_boarded = false;
+        for (unsigned s : hangar_seats) {
+            auto* ram = session.input_machine(s).bus.iwram_ptr();
+            omega_slot[s] = find_primary_sprite(ram, psprite_omega_metroid);
+            husk_slot[s] = find_primary_sprite(ram, psprite_omega_husk);
+            ship_slot[s] = find_primary_sprite(ram, psprite_gunship_end);
+            ranks[s] = rank_omega_state(ram, omega_slot[s], ship_slot[s]);
+            if (ship_slot[s] < sprite_count) {
+                const auto* ship = ram + sprites_offset + ship_slot[s] * sprite_size;
+                if (ship[0x24] >= 0x37) any_ship_boarded = true;
+            }
+            if (ranks[s] > ranks[leader]) leader = s;
+        }
+
+        // If any player enters the Gunship at the end of the hangar bay, pull
+        // every teammate in the hangar bay into the ship on the same frame so
+        // everyone takes off together into the ending and credits.
+        if (any_ship_boarded) {
+            for (unsigned s : hangar_seats) {
+                if (ship_slot[s] >= sprite_count) continue;
+                auto* ram = session.input_machine(s).bus.iwram_ptr();
+                const auto* ship = ram + sprites_offset + ship_slot[s] * sprite_size;
+                if (ship[0x24] < 0x37) board_gunship_end(ram, ship_slot[s]);
+            }
+            return;
+        }
+
+        const auto* leader_ram = session.input_machine(leader).bus.iwram_ptr();
+        const OmegaRank leader_rank = ranks[leader];
+
+        if (leader_rank.stage == 7) {
+            // Leader already spawned GunshipEnd; advance any latecomer's Omega
+            // into DYING_3 so its native code DMAs GunshipEnd GFX/PAL and spawns it.
+            for (unsigned s : hangar_seats) {
+                if (s == leader || ship_slot[s] < sprite_count || omega_slot[s] >= sprite_count)
+                    continue;
+                auto* ram = session.input_machine(s).bus.iwram_ptr();
+                if (ram[sprites_offset + omega_slot[s] * sprite_size + 0x24] != 0x4a)
+                    start_omega_dying3_for_ship(ram, omega_slot[s], husk_slot[s]);
+            }
+            return;
+        }
+
+        if (omega_slot[leader] < sprite_count && leader_rank.stage > 0) {
+            // In vulnerable combat (stage 5), accumulate simultaneous hits from
+            // multiple players into one shared HP pool, and prefer a seat that
+            // actually landed a hit on tie-break.
+            unsigned shared_source = leader;
+            Word combined_hp = read16(leader_ram + sprites_offset + omega_slot[leader] * sprite_size + 0x14);
+            bool combined_hit = false;
+            if (leader_rank.stage == 5) {
+                Word common_before_hp = 0;
+                int total_damage = 0;
+                unsigned hitters = 0;
+                for (unsigned s : hangar_seats) {
+                    if (ranks[s].stage != 5 || omega_slot[s] >= sprite_count) continue;
+                    const bool was_here = before[s].playing() && is_omega_hangar(before[s]);
+                    if (!was_here) continue;
+                    const auto& old_e = enemies_before[s][omega_slot[s]];
+                    if (!old_e.active() || old_e.id != psprite_omega_metroid) continue;
+                    const auto* ram = session.input_machine(s).bus.iwram_ptr();
+                    const auto* sp = ram + sprites_offset + omega_slot[s] * sprite_size;
+                    const Word cur_hp = read16(sp + 0x14);
+                    if (cur_hp < old_e.health) {
+                        if (hitters == 0) common_before_hp = old_e.health;
+                        if (old_e.health == common_before_hp) {
+                            total_damage += int(old_e.health) - int(cur_hp);
+                            ++hitters;
+                        }
+                        if (cur_hp == combined_hp && s != shared_source &&
+                            !(before[shared_source].playing() && is_omega_hangar(before[shared_source]) &&
+                              enemies_before[shared_source][omega_slot[shared_source]].health > combined_hp)) {
+                            shared_source = s;
+                        }
+                    }
+                }
+                if (hitters >= 2 && total_damage > 0) {
+                    combined_hp = Word(std::max(0, int(common_before_hp) - total_damage));
+                    combined_hit = true;
+                }
+            }
+
+            auto* src_ram = session.input_machine(shared_source).bus.iwram_ptr();
+            const unsigned src_omega = omega_slot[shared_source];
+            if (combined_hit) {
+                write16(src_ram + sprites_offset + src_omega * sprite_size + 0x14, combined_hp);
+                if (combined_hp == 0 && read16(src_ram + subsprite_data1_offset + 12) == 0)
+                    write16(src_ram + subsprite_data1_offset + 12, 1);
+            }
+
+            const Byte src_pose = src_ram[sprites_offset + src_omega * sprite_size + 0x24];
+            for (unsigned s : hangar_seats) {
+                if (s == shared_source || omega_slot[s] >= sprite_count) continue;
+                auto* ram = session.input_machine(s).bus.iwram_ptr();
+                const unsigned dst_omega = omega_slot[s];
+                const OmegaRank dst_rank = ranks[s];
+
+                if (leader_rank.stage == 6) {
+                    if (dst_rank.stage == 6) continue; // let DYING_1/2/3 finish natively
+                    if (src_pose == 0x4a)
+                        start_omega_dying3_for_ship(ram, dst_omega, husk_slot[s]);
+                    else
+                        copy_omega_sprite(ram, dst_omega, husk_slot[s], src_ram, src_omega, false);
+                } else if (leader_rank.stage == 4) {
+                    if (dst_rank.stage == 4) continue; // let SA-X cutscene + VRAM load run natively
+                    copy_omega_sprite(ram, dst_omega, husk_slot[s], src_ram, src_omega, false);
+                    ram[sprites_offset + dst_omega * sprite_size + 0x24] = 0x07; // WAITING_FOR_SA_X_INIT
+                } else {
+                    const bool keep_husk = leader_rank.stage <= 2;
+                    copy_omega_sprite(ram, dst_omega, husk_slot[s], src_ram, src_omega, keep_husk);
+                    if (leader_rank.stage == 5) {
+                        ram[sprites_offset + dst_omega * sprite_size + 0x34] &= ~Byte(0x40);
+                        if (ram[pose_lock_offset] & 0x80u) ram[pose_lock_offset] = 0;
+                    }
+                }
+            }
+
+            // Sync the Omega Metroid Husk so whichever player triggers the
+            // boss spawn (Host or Client) crushes/removes the husk cleanly
+            // without prematurely walling off a teammate still walking in.
+            const unsigned leader_husk_slot = husk_slot[shared_source];
+            const Byte leader_husk_pose = leader_husk_slot < sprite_count
+                ? src_ram[sprites_offset + leader_husk_slot * sprite_size + 0x24]
+                : Byte(0xff);
+            for (unsigned s : hangar_seats) {
+                if (s == shared_source || husk_slot[s] >= sprite_count) continue;
+                auto* ram = session.input_machine(s).bus.iwram_ptr();
+                auto* husk = ram + sprites_offset + husk_slot[s] * sprite_size;
+                const Byte hp = husk[0x24];
+                const int samus_x = int(read16(ram + samus_offset + 22));
+                const int husk_x = int(read16(husk + 4));
+                const bool in_arena = hp >= 2 || samus_x >= husk_x - 13 * 64;
+                if (leader_husk_slot >= sprite_count || leader_husk_pose >= 0x17) {
+                    if (leader_rank.stage >= 3) {
+                        write16(husk, 0);
+                    } else if (in_arena && hp < 0x17) {
+                        husk[0x24] = 0x17; // OmegaMetroidHuskGettingCrushedInit
+                    }
+                } else if (leader_husk_pose == 8 && in_arena && (hp == 1 || hp == 2)) {
+                    husk[0x24] = 8;
+                }
+            }
+        }
+    }
+}
+
+void sync_ending_credits(GbaMultiplayerSession& session, unsigned seats,
+                         const std::vector<Room>& after) {
+    bool any_ending_or_credits = false;
+    for (unsigned s = 0; s < seats; ++s) {
+        if (after[s].mode == mode_ending || after[s].mode == mode_credits) {
+            any_ending_or_credits = true;
+            break;
+        }
+    }
+    if (!any_ending_or_credits) return;
+
+    for (unsigned s = 0; s < seats; ++s) {
+        const Word m = after[s].mode;
+        // Only pull seats that are still in active gameplay/pause/cutscene/death;
+        // never yank a player who already finished credits back from Title/File Select.
+        const bool pullable = m == 1 || m == 3 || m == 4 || m == 5 ||
+                              m == mode_game_over || m == mode_sr388_death;
+        if (!pullable) continue;
+        auto* ram = session.input_machine(s).bus.iwram_ptr();
+        ram[event_offset] = std::max<Byte>(ram[event_offset], event_escaped_on_ship);
+        if (m == 1 && after[s].phase == 3 &&
+            ram[color_fading_offset] == color_fading_final_escape) {
+            continue; // already fading into GAME_MODE_ENDING
+        }
+        if (m == 1 && after[s].phase == 2) {
+            // Native 2-frame final escape fade -> FadeMusic -> GAME_MODE_ENDING -> CREDITS.
+            auto* cf = ram + color_fading_offset;
+            std::fill_n(cf, 8, Byte(0));
+            cf[0] = color_fading_final_escape;
+            ram[map_reason_offset] = 0;
+            write16(ram + submode_offset, 3); // SUB_GAME_MODE_LOADING_ROOM
+        } else {
+            // Paused, in transition, cutscene, or death: jump straight to GAME_MODE_ENDING.
+            write16(ram + mode_offset, mode_ending);
+            write16(ram + submode_offset, 0);
+            write16(ram + submode2_offset, 0);
+            ram[map_reason_offset] = 0;
+            ram[cutscene_offset] = 0x80;
+            ram[hide_samus_offset] = 0;
+            write16(ram + prevent_movement_offset, 0);
+            ram[pose_lock_offset] = 0;
+        }
+    }
+}
+
 unsigned coop_game_input_mask(GbaMultiplayerSession& session) {
     const unsigned seats=session.input_count();
     const auto& host=session.input_machine(0).bus;
@@ -580,11 +1178,25 @@ void coop_frame(GbaMultiplayerSession& session, const Word* buttons, std::size_t
 
     std::vector<Room> before;
     std::vector<EnemyList> enemies_before;
+    std::vector<Word> energy_before;
+    std::vector<Word> max_energy_before;
+    std::vector<Byte> pose_before;
+    std::vector<SeatProgressSnapshot> progress_before;
     before.reserve(seats);
     enemies_before.reserve(seats);
+    energy_before.reserve(seats);
+    max_energy_before.reserve(seats);
+    pose_before.reserve(seats);
+    if (g_pickup_alerts_enabled) progress_before.reserve(seats);
     for (unsigned seat=0; seat<seats; ++seat) {
-        before.emplace_back(bus(seat));
-        enemies_before.push_back(sample_enemies(bus(seat)));
+        const auto& b = bus(seat);
+        before.emplace_back(b);
+        enemies_before.push_back(sample_enemies(b));
+        const auto* ram = b.iwram_ptr();
+        energy_before.push_back(read16(ram + equipment_offset));
+        max_energy_before.push_back(read16(ram + equipment_offset + 2));
+        pose_before.push_back(ram[samus_offset + 1]);
+        if (g_pickup_alerts_enabled) progress_before.push_back(snapshot_progress<mars>(b));
     }
 
     std::vector<Word> inputs(buttons,buttons+count);
@@ -595,8 +1207,21 @@ void coop_frame(GbaMultiplayerSession& session, const Word* buttons, std::size_t
 
     session.run_frame(inputs);
     std::vector<Room> after;
+    std::vector<Word> energy_post_run;
+    std::vector<Word> max_energy_post_run;
+    std::vector<Byte> pose_after;
     after.reserve(seats);
-    for (unsigned seat=0; seat<seats; ++seat) after.emplace_back(bus(seat));
+    energy_post_run.reserve(seats);
+    max_energy_post_run.reserve(seats);
+    pose_after.reserve(seats);
+    for (unsigned seat=0; seat<seats; ++seat) {
+        const auto& b = bus(seat);
+        after.emplace_back(b);
+        const auto* ram = b.iwram_ptr();
+        energy_post_run.push_back(read16(ram + equipment_offset));
+        max_energy_post_run.push_back(read16(ram + equipment_offset + 2));
+        pose_after.push_back(ram[samus_offset + 1]);
+    }
     if (const char* trace=std::getenv("GBARECOMP_COOP_TRACE"); trace && *trace) {
         static unsigned last_mode=~0u;
         if (after[0].mode!=last_mode) {
@@ -618,7 +1243,7 @@ void coop_frame(GbaMultiplayerSession& session, const Word* buttons, std::size_t
     // native state. The hub's live pre-merge snapshot is used for each fold,
     // preserving the existing hit/despawn rules.
     for (unsigned hub=0; hub<seats; ++hub) {
-        if (!after[hub].playing()) continue;
+        if (!after[hub].playing() || is_omega_hangar(after[hub])) continue;
         bool is_hub=true;
         for (unsigned earlier=0; earlier<hub; ++earlier)
             if (after[earlier].shares_enemies(after[hub])) { is_hub=false; break; }
@@ -635,6 +1260,11 @@ void coop_frame(GbaMultiplayerSession& session, const Word* buttons, std::size_t
         }
     }
 
+    // Detect teammate item/upgrade/tank pickups before share_progress merges
+    // them so multi-player attribution identifies the true picker.
+    if (g_pickup_alerts_enabled && !progress_before.empty())
+        detect_coop_pickups<mars>(session, seats, before, after, progress_before);
+
     // Permanent progress is global. The lowest playing seat is the hub; two
     // passes let a pickup found on any player reach every other player the
     // same frame without O(N^2) full-RAM comparisons.
@@ -648,6 +1278,88 @@ void coop_frame(GbaMultiplayerSession& session, const Word* buttons, std::size_t
         for (unsigned other=0; other<seats; ++other)
             if (other!=hub && after[other].playing())
                 share_progress<mars>(bus(hub),bus(other),after[hub],after[other]);
+    }
+
+    sync_omega_hangar(session, seats, before, after, enemies_before);
+    sync_ending_credits(session, seats, after);
+
+    // Healthlink: share one energy pool across all players (off by default).
+    if (g_coop_options & MF_COOP_OPT_HEALTHLINK) {
+        bool max_increased = false;
+        Word highest_max = 0;
+        for (unsigned seat = 0; seat < seats; ++seat) {
+            const Word cur_max = read16(bus(seat).iwram_ptr() + equipment_offset + 2);
+            if (cur_max > max_energy_before[seat]) max_increased = true;
+            if (after[seat].playing()) highest_max = std::max(highest_max, cur_max);
+        }
+        if (max_increased && highest_max > 0) {
+            for (unsigned seat = 0; seat < seats; ++seat) {
+                const bool syncable = (after[seat].mode == 1 && after[seat].phase != submode_dying) ||
+                                      after[seat].mode == 3;
+                if (!syncable) continue;
+                auto* eq = bus(seat).iwram_ptr() + equipment_offset;
+                const Word cap = read16(eq + 2);
+                if (cap > 0) write16(eq, cap);
+            }
+        } else {
+            unsigned active_ref = seats;
+            int total_delta = 0;
+            for (unsigned seat = 0; seat < seats; ++seat) {
+                const bool active = before[seat].playing() && energy_before[seat] > 0 &&
+                    (after[seat].playing() ||
+                     (after[seat].mode == 1 && after[seat].phase == submode_dying));
+                if (!active) continue;
+                if (active_ref == seats) active_ref = seat;
+                total_delta += int(energy_post_run[seat]) - int(energy_before[seat]);
+            }
+            if (active_ref < seats) {
+                const int ref_cap = int(read16(bus(active_ref).iwram_ptr() + equipment_offset + 2));
+                const int shared = std::clamp(int(energy_before[active_ref]) + total_delta,
+                                              0, std::max(ref_cap, 0));
+                for (unsigned seat = 0; seat < seats; ++seat) {
+                    const bool syncable = (after[seat].mode == 1 && after[seat].phase != submode_dying) ||
+                                          after[seat].mode == 3;
+                    if (!syncable) continue;
+                    auto* eq = bus(seat).iwram_ptr() + equipment_offset;
+                    const int cap = int(read16(eq + 2));
+                    write16(eq, Word(std::clamp(shared, 0, std::max(cap, 0))));
+                }
+            }
+        }
+    }
+
+    // Deathlink: when any living player dies, every other player dies too
+    // (off by default). Checking energy_before > 0 prevents bounce-back loops
+    // when a paused teammate later unpauses with 0 energy.
+    if (g_coop_options & MF_COOP_OPT_DEATHLINK) {
+        unsigned dead_seat = seats;
+        for (unsigned seat = 0; seat < seats; ++seat) {
+            const bool was_alive = before[seat].mode == 1 &&
+                                   before[seat].phase != submode_dying &&
+                                   pose_before[seat] != pose_dying &&
+                                   energy_before[seat] > 0;
+            if (!was_alive) continue;
+            const bool now_dead =
+                (after[seat].mode == 1 &&
+                 (after[seat].phase == submode_dying ||
+                  pose_after[seat] == pose_dying ||
+                  energy_post_run[seat] == 0)) ||
+                after[seat].mode == mode_game_over ||
+                after[seat].mode == mode_sr388_death;
+            if (now_dead) {
+                dead_seat = seat;
+                break;
+            }
+        }
+        if (dead_seat < seats) {
+            for (unsigned seat = 0; seat < seats; ++seat) {
+                if (seat == dead_seat) continue;
+                const bool killable = (after[seat].mode == 1 && after[seat].phase != submode_dying) ||
+                                      after[seat].mode == 3;
+                if (!killable) continue;
+                write16(bus(seat).iwram_ptr() + equipment_offset, 0);
+            }
+        }
     }
 
     if (saving && !native_save_in_progress(session)) {
@@ -855,28 +1567,96 @@ void map_pixel(std::span<Byte> output, int x, int y, const Color& color,
               output.data()+(y*view.width+x+view.offset)*3);
 }
 
+void map_pixel_blend(std::span<Byte> output, int x, int y, const Color& color,
+                     unsigned alpha, const OutputView& view) {
+    if (x < -view.offset || y < 0 ||
+        x >= view.width - view.offset || y >= int(screen_height)) return;
+    auto* dst = output.data() + (y * view.width + x + view.offset) * 3;
+    const unsigned inv = 255u - alpha;
+    dst[0] = Byte((unsigned(color[0]) * alpha + unsigned(dst[0]) * inv) / 255u);
+    dst[1] = Byte((unsigned(color[1]) * alpha + unsigned(dst[1]) * inv) / 255u);
+    dst[2] = Byte((unsigned(color[2]) * alpha + unsigned(dst[2]) * inv) / 255u);
+}
+
+const std::array<Byte, 5>* hud_glyph(char ch) {
+    struct Glyph { char character; std::array<Byte, 5> rows; };
+    static constexpr Glyph glyphs[] = {
+        {'0', {7,5,5,5,7}}, {'1', {2,6,2,2,7}}, {'2', {7,1,7,4,7}}, {'3', {7,1,7,1,7}},
+        {'4', {5,5,7,1,1}}, {'5', {7,4,7,1,7}}, {'6', {7,4,7,5,7}}, {'7', {7,1,2,2,2}},
+        {'8', {7,5,7,5,7}}, {'9', {7,5,7,1,7}},
+        {'A', {2,5,7,5,5}}, {'B', {6,5,6,5,6}}, {'C', {7,4,4,4,7}}, {'D', {6,5,5,5,6}},
+        {'E', {7,4,6,4,7}}, {'F', {7,4,6,4,4}}, {'G', {7,4,5,5,7}}, {'H', {5,5,7,5,5}},
+        {'I', {7,2,2,2,7}}, {'J', {1,1,1,5,7}}, {'K', {5,5,6,5,5}}, {'L', {4,4,4,4,7}},
+        {'M', {5,7,7,5,5}}, {'N', {5,7,7,7,5}}, {'O', {7,5,5,5,7}}, {'P', {6,5,6,4,4}},
+        {'Q', {7,5,5,7,3}}, {'R', {6,5,6,5,5}}, {'S', {7,4,7,1,7}}, {'T', {7,2,2,2,2}},
+        {'U', {5,5,5,5,7}}, {'V', {5,5,5,5,2}}, {'W', {5,5,7,7,5}}, {'X', {5,5,2,5,5}},
+        {'Y', {5,5,2,2,2}}, {'Z', {7,1,2,4,7}},
+        {'-', {0,0,7,0,0}}, {':', {0,2,0,2,0}}, {'+', {0,2,7,2,0}}, {'/', {1,1,2,4,4}},
+        {'!', {2,2,2,0,2}}, {'.', {0,0,0,0,2}}, {'_', {0,0,0,0,7}},
+    };
+    const auto* it = std::ranges::find(glyphs, ch, &Glyph::character);
+    return it == std::end(glyphs) ? nullptr : &it->rows;
+}
+
+void draw_hud_text(std::span<Byte> output, int x, int y, const Color& color,
+                   unsigned alpha, std::string_view text, const OutputView& view) {
+    for (const char ch : text) {
+        if (const auto* rows = hud_glyph(ch)) {
+            for (unsigned r = 0; r < 5; ++r)
+                for (unsigned c = 0; c < 3; ++c)
+                    if ((*rows)[r] & (4u >> c))
+                        map_pixel_blend(output, x + int(c), y + int(r), color, alpha, view);
+        }
+        x += 4;
+    }
+}
+
+void draw_pickup_alerts(std::span<Byte> output, const OutputView& view) {
+    if (!g_pickup_alerts_enabled || g_pickup_alerts.empty()) return;
+    const std::size_t count = std::min(g_pickup_alerts.size(), kMaxVisibleAlerts);
+    const std::size_t start = g_pickup_alerts.size() - count;
+    int base_y = int(screen_height) - 12;
+    for (std::size_t idx = g_pickup_alerts.size(); idx > start; --idx) {
+        const auto& alert = g_pickup_alerts[idx - 1];
+        const unsigned seat = std::min<unsigned>(alert.seat, std::size(map_player_colors) - 1);
+        const Color& seat_col = map_player_colors[seat];
+        const std::string tag = format_picker_tag(seat) + ": ";
+        const int text_w = int(tag.size() + alert.label.size()) * 4 - 1;
+        const int box_w = text_w + 8;
+        const int box_h = 9;
+        const int bx = (int(screen_width) - box_w) / 2;
+        const int by = base_y;
+        const unsigned alpha = alert.frames_left >= kPickupAlertFadeFrames
+            ? 255u
+            : static_cast<unsigned>((alert.frames_left * 255) / kPickupAlertFadeFrames);
+        const unsigned bg_alpha = (alpha * 215u) / 255u;
+        const unsigned border_alpha = (alpha * 235u) / 255u;
+        for (int row = 0; row < box_h; ++row) {
+            for (int col = 0; col < box_w; ++col) {
+                const bool border = row == 0 || row == box_h - 1 || col == 0 || col == box_w - 1;
+                map_pixel_blend(output, bx + col, by + row,
+                                border ? seat_col : map_label_background,
+                                border ? border_alpha : bg_alpha, view);
+            }
+        }
+        draw_hud_text(output, bx + 4, by + 2, seat_col, alpha, tag, view);
+        draw_hud_text(output, bx + 4 + int(tag.size()) * 4, by + 2,
+                      Color{245, 252, 255}, alpha, alert.label, view);
+        base_y -= box_h + 2;
+    }
+    for (auto it = g_pickup_alerts.begin(); it != g_pickup_alerts.end();) {
+        if (--it->frames_left <= 0) it = g_pickup_alerts.erase(it);
+        else ++it;
+    }
+}
+
 void map_label(std::span<Byte> output, int x, int y, const Color& color,
                std::string_view text, const OutputView& view) {
-    struct Glyph { char character; std::array<Byte,5> rows; };
-    static constexpr Glyph glyphs[]={
-        {'1',{2,6,2,2,7}}, {'2',{7,1,7,4,7}}, {'3',{7,1,7,1,7}}, {'4',{5,5,7,1,1}},
-        {'5',{7,4,7,1,7}}, {'6',{7,4,7,5,7}}, {'A',{2,5,7,5,5}}, {'C',{7,4,4,4,7}},
-        {'D',{6,5,5,5,6}}, {'E',{7,4,6,4,7}}, {'I',{7,2,2,2,7}}, {'K',{5,5,6,5,5}},
-        {'M',{5,7,7,5,5}}, {'N',{5,7,7,7,5}}, {'O',{7,5,5,5,7}}, {'P',{6,5,6,4,4}},
-        {'R',{6,5,6,5,5}}, {'S',{7,4,7,1,7}}, {'T',{7,2,2,2,2}},
-    };
-    const int width=int(text.size())*4+1;
-    for (int row=-1; row<6; ++row)
-        for (int col=-1; col<width-1; ++col)
-            map_pixel(output,x+col,y+row,map_label_background,view);
-    for (const char character:text) {
-        const auto* glyph=std::ranges::find(glyphs,character,&Glyph::character);
-        if (glyph!=std::end(glyphs))
-            for (unsigned row=0; row<5; ++row)
-                for (unsigned col=0; col<3; ++col)
-                    if (glyph->rows[row]&(4u>>col)) map_pixel(output,x+col,y+row,color,view);
-        x+=4;
-    }
+    const int width = int(text.size()) * 4 + 1;
+    for (int row = -1; row < 6; ++row)
+        for (int col = -1; col < width - 1; ++col)
+            map_pixel(output, x + col, y + row, map_label_background, view);
+    draw_hud_text(output, x, y, color, 255u, text, view);
 }
 
 void draw_coop_map(std::span<Byte> output, const GbaBus& local, const GbaBus& remote,
@@ -934,7 +1714,7 @@ void enqueue_hires_oam(unsigned view_width, int view_offset, const GbaBus& remot
                        std::uint32_t address, int anchor_x, int anchor_y,
                        std::uint32_t atlas_id, unsigned scale,
                        const Byte* samus_pal, unsigned samus_pal_colors,
-                       int clip_left, int clip_right) {
+                       int clip_left, int clip_right, unsigned default_prio = 2u) {
     const auto* header = rom_region(remote, address, 2);
     if (!header || header[0] > 32) return;
     const auto* data = rom_region(remote, address + 2, header[0] * 6);
@@ -966,9 +1746,10 @@ void enqueue_hires_oam(unsigned view_width, int view_offset, const GbaBus& remot
         draw.atlas_id = atlas_id;
         draw.tile_count = 128u;
         draw.scale = scale;
-        // Remote teammates default to priority 2 (behind foreground BG0/HUD, in front of BG2/3).
+        // Match SamusDraw priority: 1 when gSamusOnTopOfBackgrounds is active
+        // (such as the final hangar bay), otherwise 2.
         const unsigned prio = (attr2 >> 10) & 3u;
-        draw.key = static_cast<std::uint16_t>((prio > 0 ? prio : 2u) * 256u + 127u);
+        draw.key = static_cast<std::uint16_t>((prio > 0 ? prio : default_prio) * 256u + 127u);
         draw.respect_occlusion = true;
         const unsigned palette_start = ((attr2 >> 12) & 15u) * 16u;
         for (unsigned c = 0; c < 16; ++c) {
@@ -1043,6 +1824,7 @@ void compose_coop(GbaMultiplayerSession& session, unsigned seat, Byte* pixels, s
             samus_pal = custom_palette.data();
         }
         const int hue_shift = skin.empty() ? player_hue_shifts[remote_seat] : 0;
+        const unsigned default_prio = local.iwram_ptr()[samus_on_top_offset] ? 1u : 2u;
         if (skin.scale() > 1) {
             thread_local std::vector<Byte> peer_hires;
             mf_samus_hires_tiles(remote, peer_hires, skin);
@@ -1052,7 +1834,7 @@ void compose_coop(GbaMultiplayerSession& session, unsigned seat, Byte* pixels, s
             if (placement & 0x1000)
                 enqueue_hires_oam(static_cast<unsigned>(view.width), view.offset, remote, arm, x, y,
                                   atlas_id, skin.scale(), samus_pal, pal_colors,
-                                  clip_left, clip_right);
+                                  clip_left, clip_right, default_prio);
             const std::uint32_t body_oam_addr = read32(graphics);
             MfSkinPack::ResolvedFrame rf{};
             if (body_oam_addr >= 0x08000000u && skin.find_frame(body_oam_addr - 0x08000000u, rf)) {
@@ -1068,7 +1850,7 @@ void compose_coop(GbaMultiplayerSession& session, unsigned seat, Byte* pixels, s
                 draw.vflip = rf.vflip;
                 draw.atlas_id = fs_atlas;
                 draw.scale = skin.scale();
-                draw.key = static_cast<std::uint16_t>(2u * 256u + 127u);
+                draw.key = static_cast<std::uint16_t>(default_prio * 256u + 127u);
                 draw.respect_occlusion = true;
                 draw.is_full_sprite = true;
                 draw.fs_offset_x = rf.offset_x;
@@ -1087,12 +1869,12 @@ void compose_coop(GbaMultiplayerSession& session, unsigned seat, Byte* pixels, s
             } else {
                 enqueue_hires_oam(static_cast<unsigned>(view.width), view.offset, remote, body_oam_addr, x, y,
                                   atlas_id, skin.scale(), samus_pal, pal_colors,
-                                  clip_left, clip_right);
+                                  clip_left, clip_right, default_prio);
             }
             if (placement & 0x2000)
                 enqueue_hires_oam(static_cast<unsigned>(view.width), view.offset, remote, arm, x, y,
                                   atlas_id, skin.scale(), samus_pal, pal_colors,
-                                  clip_left, clip_right);
+                                  clip_left, clip_right, default_prio);
         } else {
             if (placement&0x1000)
                 draw_oam(output,remote,arm,x,y,false,false,0,hue_shift,samus_sheet.data(),samus_pal,pal_colors,
@@ -1104,6 +1886,42 @@ void compose_coop(GbaMultiplayerSession& session, unsigned seat, Byte* pixels, s
                          clip_left,clip_right);
         }
     }
+    draw_pickup_alerts(output, view);
+}
+
+int coop_music_playback_active() {
+    auto* bus = gbarecomp::active_bus();
+    return (bus && bus->audio().playback_active()) ? 1 : 0;
+}
+
+void coop_session_init(std::uint32_t game_options, unsigned local_seat) {
+    g_coop_options = game_options;
+    g_coop_local_seat = local_seat;
+    g_pickup_alerts_enabled = mf_coop_pickup_alerts_enabled();
+    reset_pickup_alerts();
+    mf_music_reload();
+    mf_music_netplay_begin(&coop_music_playback_active);
+    gba::GbaAudio::HostOverlayFilter filter{};
+    filter.active = &mf_music_netplay_filter_active;
+    filter.read_fifo_word = &mf_music_netplay_read_fifo_word;
+    filter.psg_mute_mask = &mf_music_netplay_psg_mute_mask;
+    gba::GbaAudio::set_host_overlay_filter(filter);
+}
+
+void coop_session_shutdown() {
+    gba::GbaAudio::set_host_overlay_filter({});
+    mf_music_netplay_end();
+    reset_pickup_alerts();
+    g_coop_options = 0;
+}
+
+void coop_audio_overlay_mix(GbaMultiplayerSession& session, unsigned seat,
+                            std::int16_t* samples, std::size_t frames) {
+    if (!samples || frames == 0 || seat >= session.input_count()) return;
+    auto* prev = gbarecomp::active_bus();
+    gbarecomp::set_active_bus(&session.input_machine(seat).bus);
+    mf_music_netplay_mix(samples, frames);
+    gbarecomp::set_active_bus(prev);
 }
 } // namespace
 
@@ -1130,14 +1948,25 @@ void mf_configure_coop(gbarecomp::GbaNetplayLaunch& launch) {
         mf_widescreen_set_rom(rom, size);
         mf_skin_begin_rom(rom, size);
     };
+    launch.game_rules.session_init=coop_session_init;
+    launch.game_rules.session_shutdown=coop_session_shutdown;
     launch.game_rules.shared_cartridge=true;
     launch.game_rules.immediate_rollback=true;
+    launch.game_rules.independent_machines=true;
     launch.game_rules.run_frame=coop_frame<false>;
     launch.game_rules.game_input_mask=coop_game_input_mask;
     launch.game_rules.compose=compose_coop;
+    launch.game_rules.audio_overlay_mix=coop_audio_overlay_mix;
     launch.game_rules.save_in_progress=native_save_in_progress;
     launch.game_rules.patch_rom=[](std::uint8_t* rom, std::size_t size) {
         mf_apply_quit_patch(rom,size,true);
+        if (g_coop_options & MF_COOP_OPT_INSTANT_PICKUPS) {
+            std::string error;
+            if (mf_apply_text_no_freeze(rom, size, &error))
+                std::fprintf(stderr, "coop: instant pickups applied in memory\n");
+            else if (!error.empty())
+                std::fprintf(stderr, "coop: instant pickups skipped: %s\n", error.c_str());
+        }
     };
     launch.game_rules.quit_stage=[](GbaMultiplayerSession& session, unsigned seat) {
         return mf_quit_prompt_stage(session.input_machine(seat).bus.iwram_ptr());

@@ -160,11 +160,22 @@ install(TARGETS MetroidFusionRecomp RUNTIME DESTINATION .)
 
 if(GBARECOMP_NETPLAY)
     add_executable(mf_skin_tests tests/mf_skin_test.cpp src/mf_skin.cpp src/mf_beta_hud.cpp
-        src/mf_coop.cpp src/mf_quit.cpp
+        src/mf_coop.cpp src/mf_quit.cpp src/mf_music_playback.cpp
         "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
     target_include_directories(mf_skin_tests PRIVATE src
         "${GBARECOMP_ROOT}/src/runtime" "${GBARECOMP_ROOT}/src/armv4t")
     target_link_gbarecomp_runtime_stack(mf_skin_tests game_launcher_ui)
     target_link_libraries(mf_skin_tests PRIVATE gbarecomp_netplay)
     add_test(NAME mf_skin_tests COMMAND mf_skin_tests)
+
+    add_executable(mf_coop_features_test tests/mf_coop_features_test.cpp src/mf_skin.cpp
+        src/mf_beta_hud.cpp src/mf_coop.cpp src/mf_quit.cpp src/mf_music_playback.cpp
+        src/mf_widescreen.cpp src/mf_solo.cpp src/mf_sax.cpp src/mf_fast_load.cpp
+        "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
+    target_include_directories(mf_coop_features_test PRIVATE src
+        "${GBARECOMP_ROOT}/src/runtime" "${GBARECOMP_ROOT}/src/armv4t"
+        "${RECOMP_UI_ROOT}/src")
+    target_link_gbarecomp_runtime_stack(mf_coop_features_test game_launcher_ui)
+    target_link_libraries(mf_coop_features_test PRIVATE gbarecomp_netplay)
+    add_test(NAME mf_coop_features_test COMMAND mf_coop_features_test)
 endif()

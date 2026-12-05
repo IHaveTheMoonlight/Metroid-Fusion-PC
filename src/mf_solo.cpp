@@ -1,5 +1,6 @@
 #include "mf_fast_load.h"
 #include "mf_hooks.h"
+#include "mf_music.h"
 #include "mf_sax.h"
 #include "mf_skin.h"
 #include "mf_widescreen.h"
@@ -62,6 +63,8 @@ bool mf_is_usa_debug_rom(const uint8_t* rom, std::size_t size) {
 void mf_solo_rom_init(const uint8_t* rom, std::size_t size, bool, bool, const char* executable) {
     mf_widescreen_set_rom(rom, size);
     mf_skin_begin_rom(rom, size);
+    mf_music_reset_overlay();
+    mf_music_reload();
     config_path = (std::filesystem::path(executable).parent_path() / "config.ini").string();
     skip_intro = false;
     no_item_freeze = false;

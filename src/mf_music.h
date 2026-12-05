@@ -7,6 +7,7 @@
 // 100-744 sound effects (see mf_sound_catalog.h for names and categories).
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -37,6 +38,16 @@ void mf_music_set_track_path(int index, const char* path);
 // producer stream and keep the replaced cartridge sounds muted. Safe to call
 // from the emulation thread only.
 void mf_music_audio_mix(int16_t* samples, size_t frames);
+
+// Local-only netplay overlay (zero guest RAM mutation, safe under rollback).
+// `playback_active` returns non-zero only while the executing bus is the local
+// player's console on a non-replaying frame.
+void mf_music_netplay_begin(int (*playback_active)(void));
+void mf_music_netplay_end(void);
+void mf_music_netplay_mix(int16_t* samples, size_t frames);
+bool mf_music_netplay_filter_active(void);
+bool mf_music_netplay_read_fifo_word(uint32_t src_addr, uint32_t* out_word);
+uint8_t mf_music_netplay_psg_mute_mask(void);
 
 // Drops all overlay playback state (tests, ROM reloads).
 void mf_music_reset_overlay(void);

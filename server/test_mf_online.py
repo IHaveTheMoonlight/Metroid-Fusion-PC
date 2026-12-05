@@ -262,11 +262,13 @@ async def main():
         pcode = priv["code"]
         pid = priv["id"]
         assert priv["private"] is True and pcode and pid
+        assert priv["healthlink"] is False and priv["deathlink"] is False and priv["instant_pickups"] is False
 
         r = await client.get("/api/mf/lobby/list", headers=hb)
         listing = await r.json()
         prow = next(row for row in listing["rooms"] if row["id"] == pid)
         assert prow["private"] is True and prow["code"] == "" and prow["name"] == "Secret room"
+        assert prow["healthlink"] is False and prow["deathlink"] is False and prow["instant_pickups"] is False
 
         r = await client.post("/api/mf/lobby/join", headers=hb, json={"room_id": pid})
         assert r.status == 403
@@ -286,6 +288,29 @@ async def main():
         r = await client.post("/api/mf/lobby/leave", headers=ha, json={"code": pcode})
         assert r.status == 200
         assert pcode not in mf_online.ROOMS
+
+        # Multiplayer options (healthlink, deathlink, instant_pickups) propagate
+        # from create -> list -> join -> room poll.
+        r = await client.post("/api/mf/lobby/create", headers=ha,
+                              json={"name": "Hardcore", "max_slots": 2,
+                                    "healthlink": True, "deathlink": True,
+                                    "instant_pickups": True})
+        assert r.status == 200, await r.text()
+        hc = await r.json()
+        assert hc["healthlink"] is True and hc["deathlink"] is True and hc["instant_pickups"] is True
+        hcode = hc["code"]
+        r = await client.get("/api/mf/lobby/list", headers=hb)
+        hrow = next(row for row in (await r.json())["rooms"] if row["code"] == hcode)
+        assert hrow["healthlink"] is True and hrow["deathlink"] is True and hrow["instant_pickups"] is True
+        r = await client.post("/api/mf/lobby/join", headers=hb, json={"code": hcode})
+        assert r.status == 200, await r.text()
+        joined_hc = await r.json()
+        assert joined_hc["healthlink"] is True and joined_hc["deathlink"] is True and joined_hc["instant_pickups"] is True
+        r = await client.post("/api/mf/lobby/leave", headers=hb, json={"code": hcode})
+        assert r.status == 200
+        r = await client.post("/api/mf/lobby/leave", headers=ha, json={"code": hcode})
+        assert r.status == 200
+        assert hcode not in mf_online.ROOMS
         print("mf_online local test: PASS")
     finally:
         await client.close()

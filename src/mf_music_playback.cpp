@@ -66,9 +66,22 @@ constexpr uint32_t kMusicInfo = 0x030019D0;         // gMusicInfo
 constexpr uint32_t kMusicInfoTrack = 0x1C;          // .musicTrack (player 0)
 constexpr uint32_t kMusicInfoTrackAlt = 0x1E;       // .unk_1E     (player 1)
 constexpr uint32_t kMusicInfoVolumeDown = 0x0B;     // .volumeDownFlag
+constexpr uint32_t kMusicRawData = 0x030019F4;      // gMusicInfo.musicRawData[768]
+constexpr uint32_t kSoundRawData = 0x030025F4;      // gMusicInfo.soundRawData[0xC00]
+constexpr uint32_t kSoundRawDataSize = 0x0C00;
+constexpr uint32_t kSoundRawHalf = 0x0600;
+constexpr uint32_t kPsgSounds = 0x03003464;         // gPsgSounds[4], stride 0x28
+constexpr uint32_t kPsgSoundStride = 0x28;
+constexpr uint32_t kPsgSoundVarsOffset = 0x24;
+constexpr uint32_t kSoundChannelVarsOffset = 0x28;
+constexpr uint32_t kSoundCodeAVeneer = 0x03003658;  // gSoundCodeA (CallSoundCodeA)
+constexpr uint32_t kSoundCodeBVeneer = 0x03003CB4;  // gSoundCodeB (CallSoundCodeB)
+constexpr uint32_t kSoundCodeCVeneer = 0x03003D5C;  // gSoundCodeC (CallSoundCodeC)
+constexpr uint32_t kSoundClampTable = 0x080A548A;   // 512-byte clamp table for SoundCodeC
 constexpr uint32_t kMusicTrackDataRom = 0x080A8CDC; // sMusicTrackDataRom[8]
 constexpr uint32_t kTrackGroupStride = 12;
-constexpr uint32_t kSoundDataEntries = 0x080A8D3C;  // sSoundDataEntries[745]
+constexpr uint32_t kSoundDataEntriesDefault = 0x080A8D3C;  // sSoundDataEntries[745]
+constexpr uint32_t kSoundPlayEntriesPool = 0x08002734;     // SoundPlay() literal pool ptr
 constexpr uint32_t kSoundEntryStride = 8;
 constexpr uint32_t kInitTrack = 0x080045A8;         // InitTrack(pTrack, pHeader)
 constexpr uint32_t kUpdateAudio = 0x080047A8;       // per-frame sequencer
@@ -227,13 +240,38 @@ uint32_t track_data(int player) {
                         static_cast<uint32_t>(player) * kTrackGroupStride);
 }
 
+uint32_t track_vars_base(int player) {
+    return bus_read_u32(kMusicTrackDataRom +
+                        static_cast<uint32_t>(player) * kTrackGroupStride + 4);
+}
+
+uint16_t track_vars_max(int player) {
+    return bus_read_u16(kMusicTrackDataRom +
+                        static_cast<uint32_t>(player) * kTrackGroupStride + 8);
+}
+
+// Discover sSoundDataEntries from SoundPlay's literal pool when valid (handles
+// randomizers/ROM hacks that relocate the sound table into expanded ROM).
+uint32_t g_sound_data_entries_addr = 0;
+
+uint32_t sound_data_entries_addr() {
+    if (g_sound_data_entries_addr == 0) {
+        const uint32_t pool = bus_read_u32(kSoundPlayEntriesPool);
+        if (in_rom(pool) && in_rom(bus_read_u32(pool)))
+            g_sound_data_entries_addr = pool;
+        else
+            g_sound_data_entries_addr = kSoundDataEntriesDefault;
+    }
+    return g_sound_data_entries_addr;
+}
+
 uint32_t sound_header(int id) {
-    return bus_read_u32(kSoundDataEntries +
+    return bus_read_u32(sound_data_entries_addr() +
                         static_cast<uint32_t>(id) * kSoundEntryStride);
 }
 
 int sound_group(int id) {
-    return bus_read_u16(kSoundDataEntries +
+    return bus_read_u16(sound_data_entries_addr() +
                         static_cast<uint32_t>(id) * kSoundEntryStride + 4);
 }
 
@@ -262,14 +300,20 @@ bool has_replacement(int id) {
 // order: gMusicInfo's song id (players 0/1), a replaced id meant for this
 // player, any replaced id, the first id meant for this player, the first id.
 int resolve_sound(int player, uint32_t header) {
+    int hinted = -1;
     if (player < 2) {
-        const int hinted = bus_read_u16(
+        hinted = bus_read_u16(
             kMusicInfo + (player == 0 ? kMusicInfoTrack : kMusicInfoTrackAlt));
         if (hinted >= 0 && hinted < 100 && sound_header(hinted) == header)
             return hinted;
     }
     const std::vector<int>* ids = ids_for_header(header);
-    if (!ids || ids->empty()) return -1;
+    if (!ids || ids->empty()) {
+        // Randomizer / ROM hack fallback: if PlayMusic set a custom header for
+        // a known song slot without updating the stock table, trust gMusicInfo.
+        if (player < 2 && hinted >= 0 && hinted < 100) return hinted;
+        return -1;
+    }
     auto meant_for = [&](int id) {
         return player < 2 ? id < 100 : sound_group(id) == player;
     };
@@ -412,6 +456,82 @@ std::vector<StartEvent> g_starts;    // InitTrack calls since the last pass
 bool g_update_since_mix = false;
 bool g_hooks_enabled = false;
 
+// --- Netplay host-only shadow mixer state (never touches guest RAM) ---------
+bool g_netplay_mode = false;
+bool g_netplay_hooks_enabled = false;
+bool g_netplay_any_configured = false;
+bool g_netplay_any_muted = false;
+uint8_t g_netplay_psg_mute = 0;
+int (*g_netplay_playback_active)(void) = nullptr;
+
+int32_t g_shadow_mix[768] = {};
+int32_t g_prev_mix[768] = {};
+uint8_t g_shadow_sound_raw[kSoundRawDataSize] = {};
+bool g_shadow_sound_ready = false;
+bool g_frame_mix_started = false;
+bool g_pending_ch = false;
+bool g_pending_muted = false;
+uint32_t g_pending_words = 0;
+
+struct PlayerVarRange {
+    uint32_t begin = 0;
+    uint32_t end = 0;
+};
+PlayerVarRange g_player_var_ranges[kPlayers];
+bool g_player_var_ranges_built = false;
+
+int player_for_vars(uint32_t pvars) {
+    if (!in_iwram(pvars)) return -1;
+    if (!g_player_var_ranges_built) {
+        g_player_var_ranges_built = true;
+        for (int p = 0; p < kPlayers; ++p) {
+            const uint32_t base = track_vars_base(p);
+            const uint32_t count = std::min<uint32_t>(track_vars_max(p), 16u);
+            g_player_var_ranges[p] = {base, base + count * kTrackVariablesStride};
+        }
+    }
+    for (int p = 0; p < kPlayers; ++p) {
+        if (pvars >= g_player_var_ranges[p].begin &&
+            pvars < g_player_var_ranges[p].end)
+            return p;
+    }
+    return -1;
+}
+
+bool any_replacement_configured() {
+    for (int i = 0; i < MF_MUSIC_TRACK_COUNT; ++i)
+        if (has_replacement(i)) return true;
+    return false;
+}
+
+bool netplay_local_active() {
+    return g_netplay_mode && g_netplay_playback_active &&
+           g_netplay_playback_active() != 0;
+}
+
+void update_netplay_psg_mute() {
+    uint8_t mask = 0;
+    for (int c = 0; c < 4; ++c) {
+        const uint32_t base = kPsgSounds + static_cast<uint32_t>(c) * kPsgSoundStride;
+        if (bus_read_u8(base) == 0) continue;
+        const int p = player_for_vars(bus_read_u32(base + kPsgSoundVarsOffset));
+        if (p >= 0 && g_players[p].muted) mask |= static_cast<uint8_t>(1u << c);
+    }
+    g_netplay_psg_mute = mask;
+}
+
+void flush_pending_channel() {
+    if (!g_pending_ch) return;
+    const uint32_t words = std::min<uint32_t>(g_pending_words, 768u);
+    for (uint32_t k = 0; k < words; ++k) {
+        const int32_t curr =
+            static_cast<int32_t>(bus_read_u32(kMusicRawData + k * 4u));
+        if (!g_pending_muted) g_shadow_mix[k] += (curr - g_prev_mix[k]);
+        g_prev_mix[k] = curr;
+    }
+    g_pending_ch = false;
+}
+
 void start_voice(Voice& v, int id, const char* path, uint32_t header) {
     v.stop();
     v.id = id;
@@ -496,9 +616,12 @@ bool consume_start(uint32_t track, uint32_t header) {
 }
 
 // One detection + mute pass over every music player.
-void update_from_guest() {
+// When `mutate_guest` is false (netplay), no guest memory is ever written;
+// replaced tracks are muted strictly on the host shadow audio path.
+void update_from_guest(bool mutate_guest) {
     const bool lowered =
         (bus_read_u8(kMusicInfo + kMusicInfoVolumeDown) & 0x80) != 0;
+    bool any_muted = false;
 
     for (int p = 0; p < kPlayers; ++p) {
         Player& player = g_players[p];
@@ -521,7 +644,7 @@ void update_from_guest() {
         if (!replaced) {
             if (v.active()) release_voice(v);
             if (player.muted) {
-                if (playing) set_player_scale(track, restore);
+                if (mutate_guest && playing) set_player_scale(track, restore);
                 player.muted = false;
             }
             continue;
@@ -534,13 +657,14 @@ void update_from_guest() {
         if (!resolve_voice(v)) {
             // Unreadable file: fall back to the cartridge sound.
             v.stop();
-            if (player.muted) set_player_scale(track, restore);
+            if (mutate_guest && player.muted) set_player_scale(track, restore);
             player.muted = false;
             continue;
         }
 
-        set_player_scale(track, 0);
+        if (mutate_guest) set_player_scale(track, 0);
         player.muted = true;
+        any_muted = true;
 
         // Follow the cartridge's fades (room transitions, events) and the
         // lowered music volume during navigation dialogue.
@@ -552,10 +676,16 @@ void update_from_guest() {
         v.level = level;
 
         // A replacement jingle that already finished: bring the room music
-        // back now instead of after the original jingle's length.
-        if (!v.loop && v.finished &&
+        // back now instead of after the original jingle's length (solo only;
+        // netplay never mutates guest script cursors).
+        if (mutate_guest && !v.loop && v.finished &&
             (bus_read_u8(track + kTrackQueueFlags) & kQueueReturnToMusic))
             end_jingle_now(track, header);
+    }
+
+    if (!mutate_guest) {
+        g_netplay_any_muted = any_muted;
+        update_netplay_psg_mute();
     }
 
     // Starts whose InitTrack has not taken effect yet get one more pass.
@@ -567,20 +697,83 @@ void update_from_guest() {
 
 int init_track_hook(uint32_t, int, ArmCpuState* cpu) {
     if (!cpu) return 0;
+    if (g_netplay_mode && !netplay_local_active()) return 0;
     if (g_starts.size() < 64)
         g_starts.push_back({cpu->R[0], cpu->R[1], 0});
     return 0;  // observe only; the guest InitTrack runs unchanged
 }
 
 int update_audio_hook(uint32_t, int, ArmCpuState*) {
+    if (g_netplay_mode && !netplay_local_active()) return 0;
     static bool announced = false;
     if (!announced) {
         announced = true;
-        std::fprintf(stderr, "[mf_music] UpdateAudio hook active\n");
+        std::fprintf(stderr, "[mf_music] UpdateAudio hook active%s\n",
+                     g_netplay_mode ? " (netplay shadow)" : "");
         std::fflush(stderr);
     }
-    update_from_guest();
+    update_from_guest(!g_netplay_mode);
     g_update_since_mix = true;
+    return 0;
+}
+
+int sound_b_hook(uint32_t, int, ArmCpuState* cpu) {
+    if (!cpu || !netplay_local_active()) return 0;
+    if (cpu->R[2] == kMusicRawData) {
+        g_frame_mix_started = false;
+        g_pending_ch = false;
+        g_pending_words = 0;
+        std::memset(g_shadow_mix, 0, sizeof(g_shadow_mix));
+    }
+    return 0;
+}
+
+int sound_a_hook(uint32_t, int, ArmCpuState* cpu) {
+    if (!cpu || !netplay_local_active()) return 0;
+    const uint32_t channel = cpu->R[0];
+    const uint32_t words = std::min<uint32_t>(cpu->R[2] * 8u, 768u);
+    if (!g_frame_mix_started) {
+        for (uint32_t k = 0; k < words; ++k)
+            g_prev_mix[k] = static_cast<int32_t>(bus_read_u32(kMusicRawData + k * 4u));
+        g_frame_mix_started = true;
+    } else {
+        flush_pending_channel();
+    }
+    const uint32_t pvars = in_iwram(channel)
+        ? bus_read_u32(channel + kSoundChannelVarsOffset) : 0;
+    const int p = player_for_vars(pvars);
+    g_pending_ch = true;
+    g_pending_muted = (p >= 0 && g_players[p].muted);
+    g_pending_words = words;
+    return 0;
+}
+
+int sound_c_hook(uint32_t, int, ArmCpuState* cpu) {
+    if (!cpu || !netplay_local_active()) return 0;
+    flush_pending_channel();
+    const uint32_t dst = cpu->R[0];
+    const uint32_t src = cpu->R[1];
+    const uint32_t count = cpu->R[2];
+    if (dst < kSoundRawData || src < kMusicRawData ||
+        src >= kMusicRawData + 768u * 4u)
+        return 0;
+    const uint32_t dst_off = dst - kSoundRawData;
+    const uint32_t src_word = (src - kMusicRawData) / 4u;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t wbase = src_word + i * 8u;
+        const uint32_t bbase = dst_off + i * 4u;
+        if (wbase + 8u > 768u || bbase + 4u > kSoundRawHalf) break;
+        for (uint32_t j = 0; j < 4u; ++j) {
+            const uint32_t l_idx =
+                (static_cast<uint32_t>(g_shadow_mix[wbase + j * 2u]) >> 7) & 0x1FFu;
+            const uint32_t r_idx =
+                (static_cast<uint32_t>(g_shadow_mix[wbase + j * 2u + 1u]) >> 7) & 0x1FFu;
+            g_shadow_sound_raw[bbase + j] = bus_read_u8(kSoundClampTable + l_idx);
+            g_shadow_sound_raw[bbase + kSoundRawHalf + j] =
+                bus_read_u8(kSoundClampTable + r_idx);
+        }
+    }
+    g_shadow_sound_ready = true;
     return 0;
 }
 
@@ -595,21 +788,36 @@ void enable_hooks() {
     gba_mod_set_function_hook_enabled("mf-music-update-audio", 1);
 }
 
-}  // namespace
-
-extern "C" void mf_music_audio_mix(int16_t* samples, std::size_t frames) {
-    if (!samples || frames == 0) return;
-
-    static bool prefetched = false;
-    if (!prefetched) {
-        prefetched = true;
-        prefetch_configured();
-    }
+void enable_netplay_hooks() {
     enable_hooks();
+    if (g_netplay_hooks_enabled) return;
+    g_netplay_hooks_enabled = true;
+    gba_mod_register_function_entry_plugin("mf-music-sound-b", kSoundCodeBVeneer, 1,
+                                           &sound_b_hook);
+    gba_mod_register_function_entry_plugin("mf-music-sound-a", kSoundCodeAVeneer, 1,
+                                           &sound_a_hook);
+    gba_mod_register_function_entry_plugin("mf-music-sound-c", kSoundCodeCVeneer, 1,
+                                           &sound_c_hook);
+    gba_mod_set_function_hook_enabled("mf-music-sound-b", 1);
+    gba_mod_set_function_hook_enabled("mf-music-sound-a", 1);
+    gba_mod_set_function_hook_enabled("mf-music-sound-c", 1);
+}
 
-    if (!g_update_since_mix) update_from_guest();
-    g_update_since_mix = false;
+void disable_netplay_hooks() {
+    if (g_netplay_hooks_enabled) {
+        gba_mod_set_function_hook_enabled("mf-music-sound-b", 0);
+        gba_mod_set_function_hook_enabled("mf-music-sound-a", 0);
+        gba_mod_set_function_hook_enabled("mf-music-sound-c", 0);
+        g_netplay_hooks_enabled = false;
+    }
+    if (g_hooks_enabled) {
+        gba_mod_set_function_hook_enabled("mf-music-init-track", 0);
+        gba_mod_set_function_hook_enabled("mf-music-update-audio", 0);
+        g_hooks_enabled = false;
+    }
+}
 
+void mix_active_voices(int16_t* samples, std::size_t frames) {
     for (Player& player : g_players) {
         Voice& v = player.voice;
         if (!v.active()) continue;
@@ -623,12 +831,91 @@ extern "C" void mf_music_audio_mix(int16_t* samples, std::size_t frames) {
     }
 }
 
+}  // namespace
+
+extern "C" void mf_music_audio_mix(int16_t* samples, std::size_t frames) {
+    if (!samples || frames == 0) return;
+
+    static bool prefetched = false;
+    if (!prefetched) {
+        prefetched = true;
+        prefetch_configured();
+    }
+    enable_hooks();
+
+    if (!g_update_since_mix) update_from_guest(true);
+    g_update_since_mix = false;
+
+    mix_active_voices(samples, frames);
+}
+
+extern "C" void mf_music_netplay_begin(int (*playback_active)(void)) {
+    mf_music_reset_overlay();
+    g_netplay_mode = true;
+    g_netplay_playback_active = playback_active;
+    g_netplay_any_configured = any_replacement_configured();
+    g_netplay_any_muted = false;
+    g_netplay_psg_mute = 0;
+    g_shadow_sound_ready = false;
+    g_frame_mix_started = false;
+    g_pending_ch = false;
+    g_pending_words = 0;
+    std::memset(g_shadow_mix, 0, sizeof(g_shadow_mix));
+    std::memset(g_prev_mix, 0, sizeof(g_prev_mix));
+    std::memset(g_shadow_sound_raw, 0, sizeof(g_shadow_sound_raw));
+    if (g_netplay_any_configured) {
+        prefetch_configured();
+        enable_netplay_hooks();
+    }
+}
+
+extern "C" void mf_music_netplay_end(void) {
+    disable_netplay_hooks();
+    g_netplay_mode = false;
+    g_netplay_playback_active = nullptr;
+    g_netplay_any_configured = false;
+    g_netplay_any_muted = false;
+    g_netplay_psg_mute = 0;
+    g_shadow_sound_ready = false;
+    mf_music_reset_overlay();
+}
+
+extern "C" void mf_music_netplay_mix(int16_t* samples, std::size_t frames) {
+    if (!samples || frames == 0 || !g_netplay_mode || !g_netplay_any_configured) return;
+    if (!g_update_since_mix) update_from_guest(false);
+    g_update_since_mix = false;
+    mix_active_voices(samples, frames);
+}
+
+extern "C" bool mf_music_netplay_filter_active(void) {
+    return g_netplay_mode && g_netplay_any_configured &&
+           (g_netplay_any_muted || g_netplay_psg_mute != 0);
+}
+
+extern "C" bool mf_music_netplay_read_fifo_word(uint32_t src_addr, uint32_t* out_word) {
+    if (!out_word || !g_shadow_sound_ready ||
+        src_addr < kSoundRawData || src_addr + 4u > kSoundRawData + kSoundRawDataSize)
+        return false;
+    const uint32_t off = src_addr - kSoundRawData;
+    *out_word = static_cast<uint32_t>(g_shadow_sound_raw[off]) |
+                (static_cast<uint32_t>(g_shadow_sound_raw[off + 1u]) << 8) |
+                (static_cast<uint32_t>(g_shadow_sound_raw[off + 2u]) << 16) |
+                (static_cast<uint32_t>(g_shadow_sound_raw[off + 3u]) << 24);
+    return true;
+}
+
+extern "C" uint8_t mf_music_netplay_psg_mute_mask(void) {
+    return g_netplay_psg_mute;
+}
+
 extern "C" void mf_music_reset_overlay(void) {
     for (Player& player : g_players) player = Player();
     g_tails.clear();
     g_starts.clear();
     g_update_since_mix = false;
+    g_sound_data_entries_addr = 0;
     g_header_index = HeaderIndex();
+    g_player_var_ranges_built = false;
     g_loop_cache.clear();
     g_return_end_cache.clear();
 }

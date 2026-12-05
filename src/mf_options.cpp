@@ -30,11 +30,13 @@ std::string trim(std::string s) {
     return s.substr(first, last - first);
 }
 
-bool read_option(const char* key) {
-    if (g_config_path.empty()) return false;
+bool read_option_default(const char* key, bool default_value) {
+    if (g_config_path.empty()) return default_value;
     std::ifstream file(g_config_path);
-    if (!file) return false;
+    if (!file) return default_value;
     bool in_section = false;
+    bool found = false;
+    bool result = default_value;
     std::string line;
     while (std::getline(file, line)) {
         line = trim(line);
@@ -54,10 +56,17 @@ bool read_option(const char* key) {
         if (!in_section) continue;
         const auto eq = line.find('=');
         if (eq == std::string::npos) continue;
-        if (trim(line.substr(0, eq)) == key && trim(line.substr(eq + 1)) == "1")
-            return true;
+        if (trim(line.substr(0, eq)) == key) {
+            const std::string val = trim(line.substr(eq + 1));
+            found = true;
+            result = (val == "1");
+        }
     }
-    return false;
+    return found ? result : default_value;
+}
+
+bool read_option(const char* key) {
+    return read_option_default(key, false);
 }
 
 void write_option(const char* key, int value) {
@@ -76,6 +85,12 @@ int get_fast_save_loading() { return read_option("fast_save_loading") ? 1 : 0; }
 void set_fast_save_loading(int value) { write_option("fast_save_loading", value); }
 int get_beta_life_bar() { return read_option("beta_life_bar") ? 1 : 0; }
 void set_beta_life_bar(int value) { write_option("beta_life_bar", value); }
+int get_coop_pickup_alerts() {
+    return read_option_default("coop_pickup_notifications", true) ? 1 : 0;
+}
+void set_coop_pickup_alerts(int value) {
+    write_option("coop_pickup_notifications", value);
+}
 
 const RecompLauncherCGameOption kOptions[] = {
     {
@@ -123,6 +138,14 @@ const RecompLauncherCGameOption kOptions[] = {
         get_roaming_sax,
         set_roaming_sax,
     },
+    {
+        "fusion.coop_pickup_notifications",
+        "Co-op pickup alerts",
+        "Shows a banner on screen when a teammate picks up an item, upgrade, "
+        "tank, security lock or map in multiplayer. On by default.",
+        get_coop_pickup_alerts,
+        set_coop_pickup_alerts,
+    },
 };
 
 }  // namespace
@@ -138,4 +161,8 @@ void mf_options_init(const char* executable) {
 const RecompLauncherCGameOption* mf_game_options(int* count) {
     if (count) *count = static_cast<int>(std::size(kOptions));
     return kOptions;
+}
+
+bool mf_coop_pickup_alerts_enabled() {
+    return read_option_default("coop_pickup_notifications", true);
 }

@@ -38,7 +38,18 @@ namespace {
 std::array<std::string, MF_MUSIC_TRACK_COUNT> g_paths;
 bool g_loaded = false;
 
-const char* ini_path() { return "music.ini"; }
+std::string exe_dir();
+
+std::string ini_path() {
+    std::error_code ec;
+    const std::filesystem::path next_to_exe =
+        std::filesystem::path(exe_dir()) / "music.ini";
+    if (std::filesystem::exists(next_to_exe, ec))
+        return next_to_exe.string();
+    if (std::filesystem::exists("music.ini", ec))
+        return "music.ini";
+    return next_to_exe.string();
+}
 
 std::string trim(std::string s) {
     if (s.size() >= 3 && static_cast<unsigned char>(s[0]) == 0xEF &&
@@ -66,7 +77,8 @@ void load_locked() {
     g_loaded = true;
     for (auto& path : g_paths) path.clear();
 
-    std::FILE* f = std::fopen(ini_path(), "r");
+    const std::string path = ini_path();
+    std::FILE* f = std::fopen(path.c_str(), "r");
     if (!f) return;
     char line[2048];
     bool in_music = false;
@@ -94,7 +106,8 @@ void load_locked() {
 }
 
 void save_locked() {
-    std::FILE* f = std::fopen(ini_path(), "w");
+    const std::string path = ini_path();
+    std::FILE* f = std::fopen(path.c_str(), "w");
     if (!f) return;
     std::fputs("; Metroid Fusion custom music and sound effect replacements.\n", f);
     std::fputs("; Keys are sound ids: 0-99 songs, 100-744 sound effects.\n", f);

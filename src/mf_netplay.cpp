@@ -57,7 +57,7 @@ using json::Value;
 
 constexpr const char* kDefaultApiBase = "https://uwucammie.com/api";
 constexpr const char* kProject = "metroid-fusion";
-constexpr const char* kVersion = "1.3.11";   // also the self-update version
+constexpr const char* kVersion = "1.3.12";   // also the self-update version
 constexpr int kMinPlayers = 2;
 constexpr int kMaxPlayers = 4;
 
@@ -491,6 +491,8 @@ struct State {
     bool in_room = false;
     bool host = false;
     bool is_private = false;
+    uint32_t host_game_options = 0;  // pre-create host selection (all off by default)
+    uint32_t room_game_options = 0;  // active room's agreed multiplayer options
     int seat = 0;
     int max_slots = kMinPlayers;
     std::string code;
@@ -672,6 +674,13 @@ bool poll_room() {
     if (!json::parse(r.body, v, &err)) return false;
     g.started = v.flag("started", false);
     g.is_private = v.flag("private", g.is_private);
+    {
+        uint32_t opts = 0;
+        if (v.flag("healthlink", (g.room_game_options & 1u) != 0)) opts |= 1u;
+        if (v.flag("deathlink", (g.room_game_options & 2u) != 0)) opts |= 2u;
+        if (v.flag("instant_pickups", (g.room_game_options & 4u) != 0)) opts |= 4u;
+        g.room_game_options = opts;
+    }
     g.relay = v.str("relay", g.relay);
     g.room_name = v.str("name", g.room_name);
     g.session = static_cast<uint32_t>(v.integer("session_id", g.session));
@@ -993,6 +1002,9 @@ int cb_create(void*, const char* lobby_name, char* host_endpoint,
         "{\"name\":" + quote(lobby_name && *lobby_name ? lobby_name : g.local_name) +
         ",\"max_slots\":" + std::to_string(max_slots) +
         ",\"private\":" + (is_private ? "true" : "false") +
+        ",\"healthlink\":" + ((g.host_game_options & 1u) ? "true" : "false") +
+        ",\"deathlink\":" + ((g.host_game_options & 2u) ? "true" : "false") +
+        ",\"instant_pickups\":" + ((g.host_game_options & 4u) ? "true" : "false") +
         ",\"bind\":" + quote(kRelayBind) + ",\"version\":" + quote(kVersion) +
         identity_fields() + "}";
     const HttpResponse r = mf_api_request("POST", "/mf/lobby/create", body);
@@ -1015,6 +1027,13 @@ int cb_create(void*, const char* lobby_name, char* host_endpoint,
                              kMinPlayers, kMaxPlayers);
     g.host = true;
     g.is_private = v.flag("private", is_private);
+    {
+        uint32_t opts = 0;
+        if (v.flag("healthlink", (g.host_game_options & 1u) != 0)) opts |= 1u;
+        if (v.flag("deathlink", (g.host_game_options & 2u) != 0)) opts |= 2u;
+        if (v.flag("instant_pickups", (g.host_game_options & 4u) != 0)) opts |= 4u;
+        g.room_game_options = opts;
+    }
     g.in_room = true;
     g.started = false;
     g.launch_pending = false;
@@ -1089,6 +1108,13 @@ int cb_join(void*, const char* lobby_id, const char* password, char* guest_bind)
                              kMinPlayers, kMaxPlayers);
     g.host = false;
     g.is_private = v.flag("private", false);
+    {
+        uint32_t opts = 0;
+        if (v.flag("healthlink", false)) opts |= 1u;
+        if (v.flag("deathlink", false)) opts |= 2u;
+        if (v.flag("instant_pickups", false)) opts |= 4u;
+        g.room_game_options = opts;
+    }
     g.in_room = true;
     g.started = false;
     g.launch_pending = false;
@@ -1114,6 +1140,7 @@ int cb_leave(void*) {
     g.in_room = false;
     g.host = false;
     g.is_private = false;
+    g.room_game_options = 0;
     g.started = false;
     g.launch_pending = false;
     g.local_ready = false;
@@ -1206,6 +1233,13 @@ int cb_request_start(void*, const RecompLauncherCSettings*) {
                             0, kMaxPlayers - 1);
         g.max_slots = std::clamp(static_cast<int>(room.integer("max_slots", g.max_slots)),
                                  kMinPlayers, kMaxPlayers);
+        {
+            uint32_t opts = 0;
+            if (room.flag("healthlink", (g.room_game_options & 1u) != 0)) opts |= 1u;
+            if (room.flag("deathlink", (g.room_game_options & 2u) != 0)) opts |= 2u;
+            if (room.flag("instant_pickups", (g.room_game_options & 4u) != 0)) opts |= 4u;
+            g.room_game_options = opts;
+        }
         parse_members(room, g.host, g.seat);
     }
     // If the response was incomplete, confirm via the next room poll.
@@ -1249,6 +1283,9 @@ int cb_fill_launch(void*, RecompLauncherCNetplayLaunch* out) {
     out->slot_port_valid = 1;
     for (int seat = 0; seat < players; ++seat)
         out->slot_port[seat] = seat;
+#if defined(RECOMP_LAUNCHER_HAS_GAME_OPTIONS)
+    out->game_options = g.room_game_options;
+#endif
     return 1;
 }
 
@@ -1316,6 +1353,14 @@ RecompLauncherCNetplayCallbacks make_callbacks() {
     c.lobby_code = [](void*) -> const char* { return g.in_room ? g.code.c_str() : ""; };
     c.lobby_name = [](void*) -> const char* { return g.in_room ? g.room_name.c_str() : ""; };
     c.lobby_is_private = [](void*) -> int { return g.in_room && g.is_private ? 1 : 0; };
+#if defined(RECOMP_LAUNCHER_HAS_GAME_OPTIONS)
+    c.lobby_game_options_get = [](void*) -> uint32_t {
+        return g.in_room ? g.room_game_options : g.host_game_options;
+    };
+    c.lobby_game_options_set = [](void*, uint32_t options) {
+        g.host_game_options = options & 7u;
+    };
+#endif
     return c;
 }
 
@@ -1374,3 +1419,11 @@ int mf_configure_netplay(RecompLauncherCGameInfo& gi,
 }
 
 }  // namespace gbarecomp_seam
+
+const char* mf_coop_seat_name(unsigned seat) {
+    for (const auto& m : gbarecomp_seam::g.members) {
+        if (m.slot >= 0 && static_cast<unsigned>(m.slot) == seat && !m.name.empty())
+            return m.name.c_str();
+    }
+    return nullptr;
+}

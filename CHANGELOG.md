@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.12 — 2026-12-05
+
+- **Multiplayer lobby options: Healthlink, Deathlink, and Instant pickups.** On the Netplay **HOST** tab you can now toggle **Healthlink** (shared energy pool across all players), **Deathlink** (any player's death kills all players), and **Instant pickups** (skip item/tank pickup freezes online). All three are **Off** by default and shown in the lobby room panel.
+- **Co-op pickup alerts.** When a teammate picks up an upgrade, tank, security lock, map, or randomizer Infant Metroid, an on-screen banner shows who found it and what it was. Enabled by default; toggleable under **ROM Options → Co-op pickup alerts**.
+- **Custom music in randomizer & co-op.** Custom Music/SFX now works in MARS randomizer ROMs and in online co-op / co-op randomizer (played locally without affecting rollback or other players).
+- **Fixed multi-second co-op freeze during simultaneous boss fights.** Running two players fighting different bosses at the same time no longer stalls for several seconds; each co-op console now runs full frames independently with tighter rollback replay budgets.
+- **Fixed the final hangar bay (Omega Metroid) and ending in co-op.** All players now enter the final hangar bay together (including in MARS randomizer), can see each other in the room (including with hi-res skins), and any player — host or guest — can trigger the Omega Metroid spawn, SA-X sequence, and shared boss fight. Once any player enters the ship at the end of the game, all players board and proceed to the ending and credits together.
+
 ## 1.3.11 — 2026-12-05
 
 - **Private lobbies.** On the Netplay **HOST** tab you can now set **Visibility** to **Private** (or keep it **Public**). Private lobbies still appear under **BROWSE** marked **PRIVATE**, without exposing their room code, and ask for the join code when you try to enter. Friends can also join directly with the room code from the **CODE** tab.

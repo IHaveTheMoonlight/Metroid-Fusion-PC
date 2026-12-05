@@ -73,23 +73,26 @@ index e624e49..4a0b27f 100644
  
  Emerald and Mario Kart desktop builds enable `GBARECOMP_NETPLAY` by default;
 diff --git a/external/arm-recomp-core b/external/arm-recomp-core
+index c626f4e..4ac2248 160000
 --- a/external/arm-recomp-core
 +++ b/external/arm-recomp-core
 @@ -1 +1 @@
 -Subproject commit c626f4e53fcdca0c72d2a7d34d41663d87c7e175
-+Subproject commit c626f4e53fcdca0c72d2a7d34d41663d87c7e175-dirty
++Subproject commit 4ac2248e8de7a935761b0f6726cea2babba484e1-dirty
 diff --git a/external/rbengine b/external/rbengine
+index 2a03e73..c5a55f8 160000
 --- a/external/rbengine
 +++ b/external/rbengine
 @@ -1 +1 @@
 -Subproject commit 2a03e73693acee0fb78076ea058642c931bef12e
-+Subproject commit 2a03e73693acee0fb78076ea058642c931bef12e-dirty
++Subproject commit c5a55f8cb8cf1b725b8800512d61528654a9ede1
 diff --git a/external/recomp-net b/external/recomp-net
+index d3524c6..cc9816b 160000
 --- a/external/recomp-net
 +++ b/external/recomp-net
 @@ -1 +1 @@
 -Subproject commit d3524c6fef49dcfd511d2de7df4ba5a6e7900732
-+Subproject commit d3524c6fef49dcfd511d2de7df4ba5a6e7900732-dirty
++Subproject commit cc9816b61ebe75c6f4829c03a9cbe16185934f4f-dirty
 diff --git a/src/armv4t/runtime_arm.cpp b/src/armv4t/runtime_arm.cpp
 index a69176d..0625f3a 100644
 --- a/src/armv4t/runtime_arm.cpp
@@ -385,7 +388,7 @@ index b0edd75..e3c08cb 100644
          char tail[64];
          std::snprintf(tail, sizeof(tail), ",\"cpsr\":%u}",
 diff --git a/src/gba/gba_audio.cpp b/src/gba/gba_audio.cpp
-index 333b3ed..4cbcc35 100644
+index 333b3ed..7c68ec0 100644
 --- a/src/gba/gba_audio.cpp
 +++ b/src/gba/gba_audio.cpp
 @@ -25,6 +25,12 @@ constexpr uint8_t kDutyPatterns[4][8] = {
@@ -415,7 +418,85 @@ index 333b3ed..4cbcc35 100644
      reset();
  }
  GbaAudio::~GbaAudio() = default;
-@@ -466,13 +474,14 @@ void GbaAudio::ch4_trigger() {
+@@ -123,6 +131,52 @@ void GbaAudio::deserialize(gbarecomp::debug::SnapshotReader& r) {
+     sample_index_      = r.u32();
+ }
+ 
++namespace {
++GbaAudio::HostOverlayFilter g_host_overlay_filter{};
++}  // namespace
++
++void GbaAudio::set_host_overlay_filter(const HostOverlayFilter& filter) {
++    g_host_overlay_filter = filter;
++}
++
++bool GbaAudio::host_filter_active() const {
++    return playback_active() && g_host_overlay_filter.active &&
++           g_host_overlay_filter.active();
++}
++
++void GbaAudio::push_host_fifo_word(int fifo_id, uint32_t src_addr, uint32_t fallback_word) {
++    uint32_t word = fallback_word;
++    if (g_host_overlay_filter.read_fifo_word)
++        (void)g_host_overlay_filter.read_fifo_word(src_addr, &word);
++    DirectFifo& canonical = (fifo_id == 0) ? fifo_a_ : fifo_b_;
++    DirectFifo& shadow = (fifo_id == 0) ? host_fifo_a_ : host_fifo_b_;
++    bool& valid = (fifo_id == 0) ? host_fifo_a_valid_ : host_fifo_b_valid_;
++    if (!valid) {
++        shadow = canonical;
++        shadow.words[(shadow.write + 7u) & 7u] = word;
++        valid = true;
++    } else {
++        fifo_push_word(shadow, word);
++    }
++}
++
++void GbaAudio::host_fifo_timer_step(DirectFifo& fifo, uint32_t start, uint32_t slots) {
++    if (fifo.bytes_remaining == 0 && fifo.count != 0) {
++        fifo.shift_word = fifo.words[fifo.read];
++        fifo.read = static_cast<uint8_t>((fifo.read + 1) & 7u);
++        --fifo.count;
++        fifo.bytes_remaining = 4;
++    }
++    int8_t sample = static_cast<int8_t>(fifo.shift_word & 0xFFu);
++    for (uint32_t i = start; i < slots; ++i) {
++        fifo.samples[i] = sample;
++    }
++    if (fifo.bytes_remaining != 0) {
++        fifo.shift_word >>= 8;
++        --fifo.bytes_remaining;
++    }
++}
++
+ void GbaAudio::reset() {
+     ch1_ = Sound1{};
+     ch2_ = Sound2{};
+@@ -143,6 +197,10 @@ void GbaAudio::reset() {
+     dmg_volume_ratio_ = 1;
+     fifo_reset(fifo_a_);
+     fifo_reset(fifo_b_);
++    fifo_reset(host_fifo_a_);
++    fifo_reset(host_fifo_b_);
++    host_fifo_a_valid_ = false;
++    host_fifo_b_valid_ = false;
+     direct_a_left_ = false;
+     direct_a_right_ = false;
+     direct_a_timer1_ = false;
+@@ -345,11 +403,11 @@ void GbaAudio::write_io8(uint32_t off, uint8_t v) {
+             direct_a_right_ = (v & 0x01) != 0;
+             direct_a_left_  = (v & 0x02) != 0;
+             direct_a_timer1_ = (v & 0x04) != 0;
+-            if (v & 0x08) fifo_clear_queue(fifo_a_);
++            if (v & 0x08) { fifo_clear_queue(fifo_a_); host_fifo_a_valid_ = false; }
+             direct_b_right_ = (v & 0x10) != 0;
+             direct_b_left_  = (v & 0x20) != 0;
+             direct_b_timer1_ = (v & 0x40) != 0;
+-            if (v & 0x80) fifo_clear_queue(fifo_b_);
++            if (v & 0x80) { fifo_clear_queue(fifo_b_); host_fifo_b_valid_ = false; }
+             break;
+         }
+         // SOUNDBIAS (0x088..0x089): bias + output resolution.
+@@ -466,13 +524,14 @@ void GbaAudio::ch4_trigger() {
  }
  
  void GbaAudio::ring_push(int16_t s) {
@@ -431,7 +512,7 @@ index 333b3ed..4cbcc35 100644
  }
  
  void GbaAudio::cap_push(const CapSample& s) {
-@@ -529,7 +538,8 @@ void GbaAudio::fifo_push_word(DirectFifo& fifo, uint32_t word) {
+@@ -529,7 +588,8 @@ void GbaAudio::fifo_push_word(DirectFifo& fifo, uint32_t word) {
      }
  }
  
@@ -441,7 +522,7 @@ index 333b3ed..4cbcc35 100644
      if (fifo.bytes_remaining == 0 && fifo.count != 0) {
          fifo.shift_word = fifo.words[fifo.read];
          fifo.read = static_cast<uint8_t>((fifo.read + 1) & 7u);
-@@ -537,12 +547,6 @@ void GbaAudio::fifo_timer_step(DirectFifo& fifo, int fifo_id) {
+@@ -537,12 +597,6 @@ void GbaAudio::fifo_timer_step(DirectFifo& fifo, int fifo_id) {
          fifo.bytes_remaining = 4;
      }
      int8_t sample = static_cast<int8_t>(fifo.shift_word & 0xFFu);
@@ -454,16 +535,12 @@ index 333b3ed..4cbcc35 100644
      for (uint32_t i = start; i < slots; ++i) {
          fifo.samples[i] = sample;
      }
-@@ -574,12 +578,18 @@ void GbaAudio::update_soundbias(uint16_t value) {
+@@ -574,11 +628,23 @@ void GbaAudio::update_soundbias(uint16_t value) {
  }
  
  void GbaAudio::timer_overflow(int timer_id) {
 -    if (timer_id == (direct_a_timer1_ ? 1 : 0)) {
 -        fifo_timer_step(fifo_a_, 0);
--    }
--    if (timer_id == (direct_b_timer1_ ? 1 : 0)) {
--        fifo_timer_step(fifo_b_, 1);
--    }
 +    const bool clock_a = timer_id == (direct_a_timer1_ ? 1 : 0);
 +    const bool clock_b = timer_id == (direct_b_timer1_ ? 1 : 0);
 +    if (!clock_a && !clock_b) return;
@@ -474,12 +551,19 @@ index 333b3ed..4cbcc35 100644
 +    const uint32_t until = ((until_cycles - 1u) + cycles_per_sample_) /
 +        cycles_per_sample_;
 +    const uint32_t start = slots - std::min(until, slots);
-+    if (clock_a) fifo_timer_step(fifo_a_, 0, start, slots, until_cycles);
-+    if (clock_b) fifo_timer_step(fifo_b_, 1, start, slots, until_cycles);
++    if (clock_a) {
++        fifo_timer_step(fifo_a_, 0, start, slots, until_cycles);
++        if (host_fifo_a_valid_) host_fifo_timer_step(host_fifo_a_, start, slots);
+     }
+-    if (timer_id == (direct_b_timer1_ ? 1 : 0)) {
+-        fifo_timer_step(fifo_b_, 1);
++    if (clock_b) {
++        fifo_timer_step(fifo_b_, 1, start, slots, until_cycles);
++        if (host_fifo_b_valid_) host_fifo_timer_step(host_fifo_b_, start, slots);
+     }
  }
  
- bool GbaAudio::fifo_needs_dma(int fifo_id) const {
-@@ -879,22 +889,10 @@ int16_t GbaAudio::mix_one_sample(uint32_t direct_slot, bool include_direct,
+@@ -879,22 +945,10 @@ int16_t GbaAudio::mix_one_sample(uint32_t direct_slot, bool include_direct,
      // Direct Sound FIFO contribution. Omitted when the MP2K shadow is
      // substituting (the caller adds the shadow's direct mix instead).
      if (include_direct) {
@@ -506,7 +590,7 @@ index 333b3ed..4cbcc35 100644
      }
  
      if (out > 32767)  out = 32767;
-@@ -917,15 +915,13 @@ int16_t GbaAudio::mix_one_sample(uint32_t direct_slot, bool include_direct,
+@@ -917,15 +971,13 @@ int16_t GbaAudio::mix_one_sample(uint32_t direct_slot, bool include_direct,
      return static_cast<int16_t>(out);
  }
  
@@ -523,7 +607,7 @@ index 333b3ed..4cbcc35 100644
      shadow_cursor_ = 0;
      shadow_samples_since_hook_ = 0;
      shadow_hook_period_ = sample_rate() / 60u;
-@@ -937,7 +933,8 @@ void GbaAudio::configure_shadow(const std::vector<Mp2kSig>& sigs,
+@@ -937,7 +989,8 @@ void GbaAudio::configure_shadow(const std::vector<Mp2kSig>& sigs,
      if (const char* e = std::getenv("GBARECOMP_AUDIO_SHADOW")) {
          want = !(e[0] == '0' && e[1] == '\0');
      }
@@ -533,7 +617,7 @@ index 333b3ed..4cbcc35 100644
      if (shadow_enabled_) {
          std::fprintf(stderr, "[audio] MP2K shadow mixer ARMED (verified-"
                               "enhancement; reverts to hardware mix on divergence)\n");
-@@ -946,6 +943,7 @@ void GbaAudio::configure_shadow(const std::vector<Mp2kSig>& sigs,
+@@ -946,6 +999,7 @@ void GbaAudio::configure_shadow(const std::vector<Mp2kSig>& sigs,
  
  void GbaAudio::run_sample_event() {
      uint32_t samples = samples_per_event();
@@ -541,7 +625,7 @@ index 333b3ed..4cbcc35 100644
      CapSample caps[kMaxSamplesPerEvent] = {};
      while (sample_index_ < samples) {
          uint32_t slot = sample_index_;
-@@ -970,7 +968,7 @@ void GbaAudio::run_sample_event() {
+@@ -970,7 +1024,7 @@ void GbaAudio::run_sample_event() {
          // When the shadow is proven-live, mix PSG-only canon + the shadow's
          // direct-sound render; otherwise the full canon mix (incl. FIFO).
          ChannelTap tap;
@@ -550,7 +634,7 @@ index 333b3ed..4cbcc35 100644
          if (substitute) {
              // Shadow output is the bus float domain (full-scale FIFO DAC =
              // 0.25). kShadowOutputScale maps it to our int16 direct-sound
-@@ -985,21 +983,53 @@ void GbaAudio::run_sample_event() {
+@@ -985,34 +1039,117 @@ void GbaAudio::run_sample_event() {
              s = static_cast<int16_t>(o);
          }
          current_samples_[slot] = s;
@@ -584,6 +668,9 @@ index 333b3ed..4cbcc35 100644
 +
 +void GbaAudio::run_plain_sample_event() {
 +    const uint32_t samples = samples_per_event();
++    const bool filter = host_filter_active();
++    ChannelTap taps[kMaxSamplesPerEvent]{};
++    bool has_taps = false;
 +    // A register write can already have mixed part of this event. Keep
 +    // those samples and advance the remaining canonical mixer state.
 +    if (!master_enable_) {
@@ -597,11 +684,43 @@ index 333b3ed..4cbcc35 100644
 +            current_samples_[i] = static_cast<int16_t>(std::clamp(mix, -32767, 32767));
 +        }
 +    } else {
++        has_taps = filter;
 +        for (uint32_t i = sample_index_; i < samples; ++i)
-+            current_samples_[i] = mix_one_sample(i);
++            current_samples_[i] = mix_one_sample(i, true, has_taps ? &taps[i] : nullptr);
 +    }
 +    if (playback_enabled_ && !playback_suppressed_) {
-+        for (uint32_t i = 0; i < samples; ++i) ring_push(current_samples_[i]);
++        if (filter && master_enable_ && (host_fifo_a_valid_ || host_fifo_b_valid_ ||
++            (g_host_overlay_filter.psg_mute_mask && g_host_overlay_filter.psg_mute_mask()))) {
++            const uint8_t psg_mute = g_host_overlay_filter.psg_mute_mask
++                ? g_host_overlay_filter.psg_mute_mask() : 0;
++            const auto gain_a = direct_gain(direct_a_left_, direct_a_right_, direct_a_full_volume_);
++            const auto gain_b = direct_gain(direct_b_left_, direct_b_right_, direct_b_full_volume_);
++            int32_t dmg_num = 1, dmg_den = 4;
++            switch (dmg_volume_ratio_) {
++                case 0: dmg_num = 1; dmg_den = 4; break;
++                case 1: dmg_num = 1; dmg_den = 2; break;
++                case 2: dmg_num = 1; dmg_den = 1; break;
++                default: dmg_num = 0; dmg_den = 1; break;
++            }
++            const int32_t master_avg = volume_l_ + volume_r_;
++            for (uint32_t i = 0; i < samples; ++i) {
++                int32_t out = 0;
++                if (has_taps && i >= sample_index_) {
++                    int32_t mix = 0;
++                    if (!(psg_mute & 1u) && (ch1_left_enable_ || ch1_right_enable_)) mix += taps[i].ch[0];
++                    if (!(psg_mute & 2u) && (ch2_left_enable_ || ch2_right_enable_)) mix += taps[i].ch[1];
++                    if (!(psg_mute & 4u) && (ch3_left_enable_ || ch3_right_enable_)) mix += taps[i].ch[2];
++                    if (!(psg_mute & 8u) && (ch4_left_enable_ || ch4_right_enable_)) mix += taps[i].ch[3];
++                    out = ((mix * master_avg) / 14 * dmg_num / dmg_den) * 600;
++                }
++                const int8_t sa = host_fifo_a_valid_ ? host_fifo_a_.samples[i] : fifo_a_.samples[i];
++                const int8_t sb = host_fifo_b_valid_ ? host_fifo_b_.samples[i] : fifo_b_.samples[i];
++                out += sa * gain_a + sb * gain_b;
++                ring_push(static_cast<int16_t>(std::clamp(out, -32767, 32767)));
++            }
++        } else {
++            for (uint32_t i = 0; i < samples; ++i) ring_push(current_samples_[i]);
++        }
 +    } else {
 +        samples_generated_ += samples;
 +    }
@@ -612,7 +731,18 @@ index 333b3ed..4cbcc35 100644
      sample_index_ = 0;
  
      int8_t last_a = fifo_a_.samples[samples - 1u];
-@@ -1010,9 +1040,17 @@ void GbaAudio::run_sample_event() {
+     int8_t last_b = fifo_b_.samples[samples - 1u];
+     std::fill(std::begin(fifo_a_.samples), std::end(fifo_a_.samples), last_a);
+     std::fill(std::begin(fifo_b_.samples), std::end(fifo_b_.samples), last_b);
++    if (host_fifo_a_valid_) {
++        int8_t last_ha = host_fifo_a_.samples[samples - 1u];
++        std::fill(std::begin(host_fifo_a_.samples), std::end(host_fifo_a_.samples), last_ha);
++    }
++    if (host_fifo_b_valid_) {
++        int8_t last_hb = host_fifo_b_.samples[samples - 1u];
++        std::fill(std::begin(host_fifo_b_.samples), std::end(host_fifo_b_.samples), last_hb);
++    }
+ }
  
  void GbaAudio::tick(uint32_t cycles) {
      cycle_accumulator_ += cycles;
@@ -634,7 +764,7 @@ index 333b3ed..4cbcc35 100644
  }
  
 diff --git a/src/gba/gba_audio.h b/src/gba/gba_audio.h
-index ed4b6f7..592eff2 100644
+index ed4b6f7..5fe7ba0 100644
 --- a/src/gba/gba_audio.h
 +++ b/src/gba/gba_audio.h
 @@ -34,6 +34,7 @@ namespace gba {
@@ -645,7 +775,7 @@ index ed4b6f7..592eff2 100644
      ~GbaAudio();
  
      // GBA runs at 16.777216 MHz; we sample at exactly 16777216 / 512 =
-@@ -69,6 +70,18 @@ public:
+@@ -69,6 +70,35 @@ public:
      std::size_t drain_samples(int16_t* out, std::size_t max);
      // Drop host playback only; preserve deterministic mixer/FIFO state.
      void discard_output() { ring_tail_ = ring_head_; }
@@ -657,14 +787,31 @@ index ed4b6f7..592eff2 100644
 +        playback_suppressed_ = suppressed;
 +        if (suppressed) discard_output();
 +    }
++    bool playback_active() const { return playback_enabled_ && !playback_suppressed_; }
 +    void copy_playback_policy(const GbaAudio& source) {
 +        set_playback_enabled(source.playback_enabled_);
 +        set_playback_suppressed(source.playback_suppressed_);
++        host_fifo_a_ = source.host_fifo_a_;
++        host_fifo_b_ = source.host_fifo_b_;
++        host_fifo_a_valid_ = source.host_fifo_a_valid_;
++        host_fifo_b_valid_ = source.host_fifo_b_valid_;
 +    }
++
++    // Host-only, non-serialized audio filter for local custom music/SFX
++    // replacement during deterministic rollback netplay. Never alters guest
++    // FIFO, PSG, or serialized simulation state.
++    struct HostOverlayFilter {
++        bool (*active)() = nullptr;
++        bool (*read_fifo_word)(uint32_t src_addr, uint32_t* out_word) = nullptr;
++        uint8_t (*psg_mute_mask)() = nullptr;
++    };
++    static void set_host_overlay_filter(const HostOverlayFilter& filter);
++    bool host_filter_active() const;
++    void push_host_fifo_word(int fifo_id, uint32_t src_addr, uint32_t fallback_word);
  
      uint32_t sample_rate() const { return kSystemHz / cycles_per_sample_; }
  
-@@ -94,8 +107,8 @@ public:
+@@ -94,8 +124,8 @@ public:
  
      // Earliest absolute sample index still retained in the capture ring.
      uint64_t capture_oldest_index() const {
@@ -675,7 +822,7 @@ index ed4b6f7..592eff2 100644
                     : 0;
      }
      // Copy up to `count` capture samples starting at absolute index `start`
-@@ -142,13 +155,11 @@ public:
+@@ -142,13 +172,11 @@ public:
      bool fifo_needs_dma(int fifo_id) const;
  
      // Arm the MP2K HLE shadow mixer (QoL — verified-enhancement HLE, see
@@ -692,20 +839,27 @@ index ed4b6f7..592eff2 100644
                            const uint8_t* ewram, std::size_t ewram_len,
                            const uint8_t* iwram, std::size_t iwram_len,
                            bool enable_request);
-@@ -296,9 +307,10 @@ private:
+@@ -296,9 +324,16 @@ private:
      std::size_t ring_head_ = 0;
      std::size_t ring_tail_ = 0;
      uint64_t    samples_generated_ = 0;
-+    bool playback_enabled_ = true;
-+    bool playback_suppressed_ = false;
- 
+-
 -    // Always-on capture ring (see CapSample / query_capture above). Indexed
 -    // by (absolute sample index % kCapRingSize). Allocated lazily on reset.
++    bool playback_enabled_ = true;
++    bool playback_suppressed_ = false;
++    // Host-only shadow DirectSound FIFOs (never serialized).
++    DirectFifo host_fifo_a_{};
++    DirectFifo host_fifo_b_{};
++    bool host_fifo_a_valid_ = false;
++    bool host_fifo_b_valid_ = false;
++    void host_fifo_timer_step(DirectFifo& fifo, uint32_t start, uint32_t slots);
++
 +    // Optional diagnostic ring indexed by absolute sample index % kCapRingSize.
      std::vector<CapSample> cap_ring_;
      void cap_push(const CapSample& s);
      int16_t current_samples_[kMaxSamplesPerEvent] = {};
-@@ -311,12 +323,15 @@ private:
+@@ -311,12 +346,15 @@ private:
      void fifo_push_word(DirectFifo& fifo, uint32_t word);
      void fifo_clear_queue(DirectFifo& fifo);
      void fifo_reset(DirectFifo& fifo);
@@ -907,7 +1061,7 @@ index ca91837..1bb0602 100644
      BusWriteObserver* exchange_write_observer(BusWriteObserver* obs) {
          BusWriteObserver* previous = write_observer_;
 diff --git a/src/gba/gba_io.cpp b/src/gba/gba_io.cpp
-index 7726080..d4c911c 100644
+index 7726080..57b8d5b 100644
 --- a/src/gba/gba_io.cpp
 +++ b/src/gba/gba_io.cpp
 @@ -21,6 +21,9 @@ extern "C" uint32_t runtime_current_pc(void);
@@ -920,7 +1074,22 @@ index 7726080..d4c911c 100644
  MmioCapEntry* g_mmio_ring  = nullptr;
  uint64_t      g_mmio_write = 0;      // total committed writes (monotonic)
  bool          g_mmio_split = false;  // suppress nested write16 from write32
-@@ -435,7 +438,6 @@ void GbaIo::run_sound_fifo_dma(int channel) {
+@@ -412,8 +415,13 @@ void GbaIo::run_sound_fifo_dma(int channel) {
+     // Sound-FIFO DMA is always 4 units of 32-bit; dest (FIFO) is fixed.
+     dma_steal_cycles_ += dma_transfer_cost(sad, dad, /*transfer_32=*/true, 4);
+     uint32_t s = sad;
++    const bool filter_fifo = audio_ && audio_->host_filter_active() &&
++        (dad == 0x040000A0u || dad == 0x040000A4u);
++    const int filter_fifo_id = (dad == 0x040000A4u) ? 1 : 0;
+     for (int i = 0; i < 4; ++i) {
+-        bus_->write32(dad, bus_->read32(s));
++        const uint32_t word = bus_->read32(s);
++        bus_->write32(dad, word);
++        if (filter_fifo) audio_->push_host_fifo_word(filter_fifo_id, s, word);
+         switch (src_ctrl) {
+             case 0: s += 4; break;
+             case 1: s -= 4; break;
+@@ -435,7 +443,6 @@ void GbaIo::run_sound_fifo_dma(int channel) {
  }
  
  void GbaIo::tick_timers(uint32_t cycles) {
@@ -928,7 +1097,7 @@ index 7726080..d4c911c 100644
      uint64_t overflow_count[4] = {0, 0, 0, 0};
  
      for (int t = 0; t < 4; ++t) {
-@@ -449,12 +451,12 @@ void GbaIo::tick_timers(uint32_t cycles) {
+@@ -449,12 +456,12 @@ void GbaIo::tick_timers(uint32_t cycles) {
          if (t > 0 && (ctrl & 0x0004u)) {
              ticks = overflow_count[t - 1];
          } else {
@@ -944,7 +1113,7 @@ index 7726080..d4c911c 100644
          }
          if (ticks == 0) continue;
  
-@@ -496,7 +498,6 @@ void GbaIo::tick_timers(uint32_t cycles) {
+@@ -496,7 +503,6 @@ void GbaIo::tick_timers(uint32_t cycles) {
  }
  
  uint32_t GbaIo::cycles_until_next_timer_event() const {
@@ -952,7 +1121,7 @@ index 7726080..d4c911c 100644
      uint32_t best = 0xFFFFFFFFu;
      for (int t = 0; t < 4; ++t) {
          uint16_t ctrl = timer_control_[t];
-@@ -505,14 +506,14 @@ uint32_t GbaIo::cycles_until_next_timer_event() const {
+@@ -505,14 +511,14 @@ uint32_t GbaIo::cycles_until_next_timer_event() const {
          // so only independently clocked timers contribute a master-clock
          // deadline. Timer 0's count-up bit is ignored by hardware.
          if (t > 0 && (ctrl & 0x0004u)) continue;
@@ -972,7 +1141,7 @@ index 7726080..d4c911c 100644
  }
  
  void GbaIo::request_irq(uint16_t bit) {
-@@ -555,17 +556,6 @@ void GbaIo::set_synthesized_keyinput(uint16_t keys) {
+@@ -555,17 +561,6 @@ void GbaIo::set_synthesized_keyinput(uint16_t keys) {
      store_u16(&io_[IoReg::KEYINPUT], composed_keyinput());
  }
  
@@ -7409,7 +7578,7 @@ index 261d693..92b26e4 100644
 +
  }  // namespace gbarecomp
 diff --git a/src/runtime/launcher_netplay_seam.h b/src/runtime/launcher_netplay_seam.h
-index 1e44876..7594923 100644
+index 1e44876..9e19d76 100644
 --- a/src/runtime/launcher_netplay_seam.h
 +++ b/src/runtime/launcher_netplay_seam.h
 @@ -7,6 +7,13 @@
@@ -7490,12 +7659,15 @@ index 1e44876..7594923 100644
  #if defined(RECOMP_LAUNCHER_HAS_SESSION_VARIANT)
      if (selected.session_variant<0 || selected.session_variant>1)
          throw std::invalid_argument("unknown GBA connection type");
-@@ -89,11 +117,13 @@ inline void accept_netplay(const RecompLauncherCNetplayLaunch& selected,const gb
+@@ -89,11 +117,16 @@ inline void accept_netplay(const RecompLauncherCNetplayLaunch& selected,const gb
  #else
      launch.medium=gbarecomp::GbaLinkMedium::Cable;
  #endif
 +    launch.seat_count=static_cast<unsigned>(players);
      launch.local_seat=selected.local_slot; launch.session_id=selected.session_id;
++#if defined(RECOMP_LAUNCHER_HAS_GAME_OPTIONS)
++    launch.game_options=selected.game_options;
++#endif
 +    launch.launcher_session=true;
      launch.bind_endpoint=selected.bind_hostport; launch.peer_endpoint=selected.peer_hostport;
      launch.input_delay=selected.input_delay; launch.prediction=std::clamp(selected.input_prediction,6,16);
@@ -8185,7 +8357,7 @@ index 4bc72fd..5dca8d7 100644
  }
  bool validate_cable_mvp(const GbaSessionConfig& config, std::string* error) {
 diff --git a/src/runtime/multiplayer_launch.cpp b/src/runtime/multiplayer_launch.cpp
-index 6f1282a..23ae37b 100644
+index 6f1282a..db89d4e 100644
 --- a/src/runtime/multiplayer_launch.cpp
 +++ b/src/runtime/multiplayer_launch.cpp
 @@ -16,13 +16,20 @@ void validate_gba_netplay_launch(const GbaNetplayLaunch& l) {
@@ -8228,7 +8400,7 @@ index 6f1282a..23ae37b 100644
              continue;
          }
          staged.enabled=true;
-@@ -67,6 +77,11 @@ void parse_gba_netplay_arguments(std::vector<std::string>& args,GbaNetplayLaunch
+@@ -67,7 +77,13 @@ void parse_gba_netplay_arguments(std::vector<std::string>& args,GbaNetplayLaunch
          else if (key=="--netplay-peer") { staged.peer_endpoint=value; fields|=2; }
          else if (key=="--netplay-seat") { staged.local_seat=number(); fields|=4; }
          else if (key=="--netplay-session") { staged.session_id=number(); fields|=8; }
@@ -8238,10 +8410,12 @@ index 6f1282a..23ae37b 100644
 +                throw std::invalid_argument("--netplay-slots must be 2..4");
 +        }
          else if (key=="--netplay-delay") staged.input_delay=number();
++        else if (key=="--netplay-game-options") staged.game_options=number();
          else throw std::invalid_argument("unknown option "+key);
      }
+     if (staged.enabled) {
 diff --git a/src/runtime/multiplayer_launch.h b/src/runtime/multiplayer_launch.h
-index 1b66e13..7eb0866 100644
+index 1b66e13..877ee8d 100644
 --- a/src/runtime/multiplayer_launch.h
 +++ b/src/runtime/multiplayer_launch.h
 @@ -3,6 +3,8 @@
@@ -8253,7 +8427,7 @@ index 1b66e13..7eb0866 100644
  #include <cstdint>
  #include <filesystem>
  #include <functional>
-@@ -12,9 +14,36 @@
+@@ -12,9 +14,44 @@
  
  namespace gba { class GbaBios; }
  namespace gbarecomp {
@@ -8270,10 +8444,18 @@ index 1b66e13..7eb0866 100644
 +struct GbaNetplayGameRules {
 +    bool shared_cartridge = false;
 +    bool immediate_rollback = false;
++    bool independent_machines = false;
 +    void (*rom_init)(const std::uint8_t*, std::size_t) = nullptr;
++    // Called once before patch_rom and simulation start with agreed match options.
++    void (*session_init)(std::uint32_t game_options, unsigned local_seat) = nullptr;
++    void (*session_shutdown)() = nullptr;
 +    void (*run_frame)(GbaMultiplayerSession&, const std::uint16_t*, std::size_t) = nullptr;
 +    void (*compose)(GbaMultiplayerSession&, unsigned seat, std::uint8_t*, std::size_t,
 +                    const GbaNetplayPresentationState&) = nullptr;
++    // Optional local-only host audio overlay mixed right before speaker output.
++    // Must never mutate guest simulation state.
++    void (*audio_overlay_mix)(GbaMultiplayerSession&, unsigned seat,
++                              std::int16_t* samples, std::size_t frames) = nullptr;
 +    // Nonzero while a native save station is writing its cartridge data.
 +    unsigned (*save_in_progress)(GbaMultiplayerSession&) = nullptr;
 +    // Seats whose game buttons are consumed at the start of this frame.
@@ -8290,7 +8472,7 @@ index 1b66e13..7eb0866 100644
  // The ordinary runtime resolves and verifies assets once, then hands them to
  // the optional netplay runner before activating mods or single-player saves.
  // All borrowed image memory outlives the synchronous run call.
-@@ -25,9 +54,10 @@ struct GbaNetplayBoot {
+@@ -25,9 +62,10 @@ struct GbaNetplayBoot {
      SaveConfiguration save;
      std::filesystem::path local_save, config_directory;
      std::filesystem::path rom_path, bios_path;
@@ -8302,7 +8484,7 @@ index 1b66e13..7eb0866 100644
  };
  
  // Launcher-neutral data: shared UI types stay in launcher_seam.h, networking
-@@ -39,15 +69,21 @@ struct GbaNetplayLaunch {
+@@ -39,15 +77,22 @@ struct GbaNetplayLaunch {
      GbaNetplayViewPolicy view_policy;
      GbaNetplayView view = GbaNetplayView::Native;
      bool view_explicit = false;
@@ -8312,6 +8494,7 @@ index 1b66e13..7eb0866 100644
      unsigned local_seat=0, input_delay=6, prediction=6;
      std::uint32_t session_id=0;
 -    std::array<unsigned,2> seat_machine{0,1};
++    std::uint32_t game_options=0;
 +    std::array<unsigned,4> seat_machine{0,1,2,3};
      std::string bind_endpoint, peer_endpoint;
      std::filesystem::path checkpoint_path;
@@ -8327,7 +8510,7 @@ index 1b66e13..7eb0866 100644
      // Installed by make_gba_netplay_launch. This dependency boundary keeps
      // single-player games free of a recomp-net link requirement.
 diff --git a/src/runtime/multiplayer_match.cpp b/src/runtime/multiplayer_match.cpp
-index bdffaa1..a6959d4 100644
+index bdffaa1..a3f16d3 100644
 --- a/src/runtime/multiplayer_match.cpp
 +++ b/src/runtime/multiplayer_match.cpp
 @@ -1,25 +1,84 @@
@@ -8494,7 +8677,7 @@ index bdffaa1..a6959d4 100644
      }
      phase_=Phase::Running;
  }
-@@ -63,17 +158,467 @@ void GbaNetplayMatch::fail(std::string message) {
+@@ -63,17 +158,473 @@ void GbaNetplayMatch::fail(std::string message) {
      error_=message.empty() ? "rollback driver requested return to lobby" : std::move(message);
      phase_=Phase::Failed;
      replay_ticks_=replay_ticks(); driver_.reset();
@@ -8770,9 +8953,15 @@ index bdffaa1..a6959d4 100644
 +    render_branch_bound_=render_frame_ready_=false;
 +}
 +GbaNetplayMatch::Step GbaNetplayMatch::poll_immediate(bool allow_forward, bool allow_replay) {
-+    if (replay_until_ && render_branch_available_ && !render_branch_allowed_) {
-+        // The host cannot afford a duplicate display timeline. Drop it and
-+        // finish this correction directly instead of extending it forever.
++    const bool branch_falling_behind = replay_until_ && render_branch_available_ &&
++        ((replay_until_ - host_.next_tick() > 16) ||
++         (replay_until_ - render_branch_start_ >= 12 &&
++          replay_until_ - host_.next_tick() > 8));
++    if (replay_until_ && render_branch_available_ &&
++        (!render_branch_allowed_ || branch_falling_behind)) {
++        // The host cannot afford a duplicate display timeline, or replay is
++        // not catching up fast enough. Drop it early and finish this short
++        // correction directly before a deep multi-second backlog forms.
 +        if (replay_until_>render_branch_start_)
 +            if (auto* observer=simulation_.input_machine(seat_).ppu.presentation_observer())
 +                observer->restored();
@@ -8964,7 +9153,7 @@ index bdffaa1..a6959d4 100644
              throw std::runtime_error("GBA match peer unavailable");
          if (phase_==Phase::Starting) {
              bool ready=false;
-@@ -96,25 +641,28 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
+@@ -96,25 +647,28 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
              return Step::Idle;
          }
          if (host_.return_to_lobby_requested()) throw std::runtime_error(host_.error());
@@ -9003,7 +9192,7 @@ index bdffaa1..a6959d4 100644
              agreement_->update_confirmation(through);
              if (!host_.replaying()) {
                  const auto status=agreement_->poll(rbe_mono_ms());
-@@ -137,11 +685,17 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
+@@ -137,11 +691,17 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
                  return Step::Idle;
              }
              replay_ticks_=replay_ticks(); driver_.reset();
@@ -9022,7 +9211,7 @@ index bdffaa1..a6959d4 100644
          if (!allow_simulation) return Step::Idle;
          if (driver_) {
              const auto admit=rnet_rb_driver_poll_admit(driver_.get());
-@@ -157,12 +711,34 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
+@@ -157,12 +717,34 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
      } catch (const std::exception& e) { fail(e.what()); return Step::Idle; }
  }
  bool GbaNetplayMatch::take_output(GbaNetplayOutput& output) {
@@ -9843,7 +10032,7 @@ index ab94268..95d8a1d 100644
      bool tried_timer_ = false;
  };
 diff --git a/src/runtime/multiplayer_runner.cpp b/src/runtime/multiplayer_runner.cpp
-index 7bc6a4a..25581ba 100644
+index 7bc6a4a..fa754fe 100644
 --- a/src/runtime/multiplayer_runner.cpp
 +++ b/src/runtime/multiplayer_runner.cpp
 @@ -6,12 +6,179 @@
@@ -10026,7 +10215,7 @@ index 7bc6a4a..25581ba 100644
  void configure_save(gba::GbaSave& save,const SaveConfiguration& config) {
      switch (config.type) {
      case gba::SaveType::SRAM: save.configure_sram(config.size); break;
-@@ -42,28 +209,53 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -42,28 +209,60 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
      const auto checkpoint_path=launch.checkpoint_path.empty() ?
          boot.config_directory/"netplay"/("session-"+std::to_string(launch.session_id)+".paired") : launch.checkpoint_path;
      const auto checkpoint_absolute=std::filesystem::weakly_canonical(checkpoint_path);
@@ -10055,6 +10244,12 @@ index 7bc6a4a..25581ba 100644
 +    // it is declared before the session, hashed by rom_init while it still
 +    // holds the verified bytes, then patched in place (never resized).
 +    std::vector<std::uint8_t> guest_rom=*boot.rom;
++    if (launch.game_rules.session_init)
++        launch.game_rules.session_init(launch.game_options,launch.local_seat);
++    struct SessionShutdownGuard {
++        void (*fn)() = nullptr;
++        ~SessionShutdownGuard() { if (fn) fn(); }
++    } session_shutdown_guard{launch.game_rules.session_shutdown};
 +    if (launch.game_rules.rom_init)
 +        launch.game_rules.rom_init(guest_rom.data(),guest_rom.size());
 +    if (launch.game_rules.patch_rom)
@@ -10075,6 +10270,7 @@ index 7bc6a4a..25581ba 100644
      GbaMultiplayerSession simulation(std::move(config));
      simulation.set_native_slices(true);
 -    for (unsigned id=0;id<2;++id) {
++    simulation.set_independent_machines(launch.game_rules.independent_machines);
 +    simulation.set_presentation_seat(launch.local_seat);
 +    for (unsigned id=0;id<seat_count;++id) {
          auto& m=simulation.machine(id);
@@ -10089,7 +10285,7 @@ index 7bc6a4a..25581ba 100644
          load_owner_save(simulation.input_machine(launch.local_seat).bus.save(),boot.local_save);
      // Reject unsupported peripheral/enhancement state before opening transport.
      simulation.save_state();
-@@ -71,19 +263,45 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -71,19 +270,47 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
      options.network.local_slot=launch.local_seat;
      options.network.session_id=launch.session_id;
      options.network.input_delay=launch.input_delay;
@@ -10115,6 +10311,8 @@ index 7bc6a4a..25581ba 100644
 +    for (unsigned seat=0;seat<seat_count;++seat)
 +        options.identity+=":"+std::to_string(launch.seat_machine[seat]);
 +    options.identity+=(boot.alternate_rom ? ":hybrid-lle" : ":native-lle");
++    if (launch.game_options)
++        options.identity+=":opts="+std::to_string(launch.game_options);
      const auto identity_digest=gba::sha1(reinterpret_cast<const std::uint8_t*>(options.identity.data()),options.identity.size());
      options.build_fingerprint=std::uint32_t(identity_digest.bytes[0])|
          (std::uint32_t(identity_digest.bytes[1])<<8)|(std::uint32_t(identity_digest.bytes[2])<<16)|
@@ -10137,7 +10335,7 @@ index 7bc6a4a..25581ba 100644
      // Wall time is sampled only here; startup exchanges each owner's seed.
      options.rtc_seed_seconds=std::chrono::duration_cast<std::chrono::seconds>(
          std::chrono::system_clock::now().time_since_epoch()).count();
-@@ -95,12 +313,12 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -95,12 +322,12 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
          options.restored_pair=true;
      }
      std::unique_ptr<GbaNetplayPresentation> presentation;
@@ -10154,7 +10352,7 @@ index 7bc6a4a..25581ba 100644
      }
      struct DetachPresentation {
          GbaMultiplayerSession& simulation;
-@@ -112,25 +330,266 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -112,25 +339,269 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
          throw std::runtime_error("cannot open netplay transport");
      HostWindow window;
      if (!window.open(boot.scale,initial_width,160,boot.title.c_str(),boot.screen.c_str(),
@@ -10342,16 +10540,19 @@ index 7bc6a4a..25581ba 100644
 +    bool branch_allowed=branch_force!=0;
 +    match.set_render_branch_allowed(branch_allowed);
 +    const auto update_branch_budget=[&](GbaNetplayMatch::Step step, double ms) {
-+        if (step==GbaNetplayMatch::Step::Forward)
-+            forward_cost_ms=forward_cost_ms==0.0 ? ms : forward_cost_ms+(ms-forward_cost_ms)*0.05;
-+        else if (step==GbaNetplayMatch::Step::Replay)
-+            replay_cost_ms=replay_cost_ms==0.0 ? ms : replay_cost_ms+(ms-replay_cost_ms)*0.05;
-+        else return;
++        if (step==GbaNetplayMatch::Step::Forward) {
++            const double alpha=ms>forward_cost_ms ? 0.25 : 0.05;
++            forward_cost_ms=forward_cost_ms==0.0 ? ms : forward_cost_ms+(ms-forward_cost_ms)*alpha;
++        } else if (step==GbaNetplayMatch::Step::Replay) {
++            const double alpha=ms>replay_cost_ms ? 0.25 : 0.05;
++            replay_cost_ms=replay_cost_ms==0.0 ? ms : replay_cost_ms+(ms-replay_cost_ms)*alpha;
++        } else return;
 +        if (branch_force>=0) return;
 +        const double period_ms=std::chrono::duration<double,std::milli>(GbaNetplayPacer::frame_period).count();
-+        // A replay frame costs about as much as a forward one; before any
-+        // replay has been measured, use the forward cost.
-+        const double replay=replay_cost_ms>0.0 ? replay_cost_ms : forward_cost_ms;
++        // A replay frame costs nearly as much as a forward one; do not let a
++        // stale pre-boss replay EMA mask a sudden CPU spike (e.g. dual boss
++        // fights) and build up a 40-frame replay backlog.
++        const double replay=std::max(replay_cost_ms, forward_cost_ms*0.85);
 +        const double need=forward_cost_ms+2.0*replay;
 +        const bool allowed=branch_allowed ? need<=period_ms*0.85 : need<=period_ms*0.7;
 +        if (allowed!=branch_allowed) {
@@ -10424,7 +10625,7 @@ index 7bc6a4a..25581ba 100644
          if (events.save_slot && match.phase()==GbaNetplayMatch::Phase::Running) {
              closing=true; match.request_checkpoint();
          }
-@@ -141,28 +600,79 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -141,28 +612,83 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
          if (events.volume_up) window.set_volume(window.volume()+5);
          if (events.volume_down) window.set_volume(window.volume()-5);
          if (events.toggle_fps) window.set_fps_readout(!window.fps_readout());
@@ -10450,10 +10651,14 @@ index 7bc6a4a..25581ba 100644
 +            pacer.stretch(match.take_sync_delay());
 +        }
 +        // Drain rollback replay frames in a tight batch instead of re-pumping
-+        // SDL keyboard/controller state on every single replayed tick.
++        // SDL keyboard/controller state on every single replayed tick. Bound
++        // the burst wall-clock time so heavy scenes never starve window/UI
++        // events or network polling.
++        const auto burst_started=GbaNetplayPacer::Clock::now();
 +        for (int replay_burst=0; step==GbaNetplayMatch::Step::Replay && replay_burst<7; ++replay_burst) {
 +            const auto replay_start=GbaNetplayPacer::Clock::now();
 +            if (match.can_forward_during_replay() && !pacer.can_start_replay(replay_start)) break;
++            if (replay_start-burst_started>=std::chrono::milliseconds(12)) break;
 +            step=poll_frame(replay_start,false);
 +        }
 +        if (match.phase()==GbaNetplayMatch::Phase::Failed) {
@@ -10510,7 +10715,7 @@ index 7bc6a4a..25581ba 100644
              const auto until=GbaNetplayPacer::Clock::now()+std::chrono::seconds(1);
              while (GbaNetplayPacer::Clock::now()<until) {
                  if (launch.pump_lobby) launch.pump_lobby();
-@@ -171,26 +681,101 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -171,26 +697,106 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
              return 0;
          }
          const auto connection=match.connection();
@@ -10590,6 +10795,11 @@ index 7bc6a4a..25581ba 100644
 +                    last_present_time.time_since_epoch()).count();
 +                frame_times << output.tick << ' ' << us << '\n';
 +            }
++            if (launch.game_rules.audio_overlay_mix && !output.audio.empty()) {
++                launch.game_rules.audio_overlay_mix(
++                    simulation, launch.local_seat,
++                    output.audio.data(), output.audio.size());
++            }
              window.push_audio_samples(output.audio.data(),output.audio.size());
 +            has_presented=true;
 +            presented=true;
@@ -10629,7 +10839,7 @@ index 7bc6a4a..25581ba 100644
  }
  }
 diff --git a/src/runtime/multiplayer_session.cpp b/src/runtime/multiplayer_session.cpp
-index 967db7a..fe5acd8 100644
+index 967db7a..6438854 100644
 --- a/src/runtime/multiplayer_session.cpp
 +++ b/src/runtime/multiplayer_session.cpp
 @@ -1,9 +1,12 @@
@@ -10691,7 +10901,7 @@ index 967db7a..fe5acd8 100644
  void GbaMultiplayerSession::run_frame(std::span<const std::uint16_t> buttons) {
      if (buttons.size() != config_.input_machines.size())
          throw std::invalid_argument("input row does not cover every session seat");
-@@ -132,11 +154,56 @@ void GbaMultiplayerSession::run_frame(std::span<const std::uint16_t> buttons) {
+@@ -132,11 +154,166 @@ void GbaMultiplayerSession::run_frame(std::span<const std::uint16_t> buttons) {
  void GbaMultiplayerSession::run_until(std::uint64_t target) {
      if (target < cycle_) throw std::invalid_argument("session clock cannot run backwards");
      ExecutionScope scope;
@@ -10703,6 +10913,116 @@ index 967db7a..fe5acd8 100644
 +    }();
 +    const bool bind_devices = gba::gba_mmio_cap_enabled() || verbose_io ||
 +        gba::g_rom_read16_override || gba::g_rom_read32_override;
++    if (independent_machines_ && !wireless_) {
++        // Shared-cartridge co-op runs without link-cable transfers: each
++        // console can execute its entire frame sequentially with a single
++        // bind/capture and full device-event slices, avoiding 63-cycle
++        // cross-machine interleaving when multiple players are busy (e.g.
++        // fighting different bosses simultaneously).
++        for (auto& ptr : machines_) {
++            auto& instance = *ptr;
++            auto& io = instance.bus.io();
++            const auto& e = instance.execution;
++            const bool can_slice = !e.program_dispatch && !e.immediate_override &&
++                !e.read_override && !e.entry_hook && !e.bios_hook &&
++                !gba::g_rom_read16_override && !gba::g_rom_read32_override;
++            const auto interpreter_region = [&](std::uint32_t pc) {
++                return (pc >= 0x08000000 && pc < 0x0e000000) || pc < 0x00004000 ||
++                    (!e.ram_dispatch && pc >= 0x02000000 && pc < 0x04000000);
++            };
++            bind(instance);
++            struct MachineGuard {
++                GbaMultiplayerSession& self;
++                GbaInstance& inst;
++                ~MachineGuard() { self.capture(inst); }
++            } guard{*this, instance};
++            auto m_cycle = cycle_;
++            auto m_device_cycle = cycle_;
++            const auto next_machine_event = [&] {
++                const auto distance = std::min<std::uint64_t>(target - m_device_cycle, std::min({
++                    instance.ppu.cycles_until_next_event(),
++                    instance.bus.audio().cycles_until_next_sample(),
++                    io.cycles_until_next_timer_event(),
++                    io.cycles_until_next_sio_event()}));
++                return m_device_cycle + distance;
++            };
++            const auto advance_machine_devices = [&](std::uint64_t to) {
++                if (to == m_device_cycle) return;
++                const auto delta = static_cast<std::uint32_t>(to - m_device_cycle);
++                runtime_session_tick_devices(instance.bus, instance.ppu, delta, nullptr);
++                instance.bus.rtc().advance_emulated_clock(delta);
++                g_runtime_cycles += io.take_dma_steal_cycles();
++                m_device_cycle = to;
++            };
++            auto m_device_event = next_machine_event();
++            unsigned zero_cycle_passes = 0;
++            while (m_cycle < target) {
++                if (g_runtime_cycles <= m_cycle) {
++                    if (io.halted()) {
++                        if (io.ie() & io.if_reg()) {
++                            io.clear_halt();
++                            g_runtime_cycles = m_cycle + 4; // ARM7 HALT wake latency
++                        }
++                    } else {
++                        const auto pc = g_cpu.R[15];
++                        const bool ram_callback = e.ram_dispatch &&
++                            pc >= 0x02000000 && pc < 0x04000000 &&
++                            (!e.ram_dispatch_filter ||
++                             e.ram_dispatch_filter(pc, (g_cpu.cpsr & CPSR_T_BIT) ? 1 : 0));
++                        const bool use_interpreter = e.force_interp && (e.interpret_all ||
++                            e.force_interp(pc & ~1u, (g_cpu.cpsr & CPSR_T_BIT) != 0));
++                        const bool slice_ok = native_slices_ && can_slice && !ram_callback;
++                        const bool slice_interpreter = slice_ok && use_interpreter &&
++                            interpreter_region(pc);
++                        const bool slice_native = slice_ok && !use_interpreter;
++                        const bool safe_slice = (slice_native || slice_interpreter) &&
++                            multiplayer_slice_safe(instance.bus, g_cpu);
++                        if (!safe_slice || bind_devices) advance_machine_devices(m_cycle);
++                        g_runtime_cycles = m_cycle;
++                        if (safe_slice) runtime_session_begin_slice(m_device_event);
++                        else runtime_session_begin_instruction();
++                        runtime_set_return_yield((slice_native || slice_interpreter) && return_yields_);
++                        try {
++                            if (slice_interpreter) {
++                                g_runtime_resume_pc = 0;
++                                g_cpu.R[15] &= ~1u;
++                                do {
++                                    runtime_force_interp_step();
++                                    if (runtime_dispatch_suspended()) break;
++                                    runtime_call_should_return(g_cpu.R[15]);
++                                } while (runtime_session_can_continue_slice() &&
++                                         interpreter_region(g_cpu.R[15]) &&
++                                         (e.interpret_all ||
++                                          e.force_interp(g_cpu.R[15] & ~1u,
++                                                         (g_cpu.cpsr & CPSR_T_BIT) != 0)));
++                            } else {
++                                runtime_dispatch(g_cpu.R[15]);
++                            }
++                        } catch (const RuntimeDispatchYield&) { /* all guest residue is explicit */ }
++                        g_runtime_cycles += io.take_dma_steal_cycles();
++                        if (!safe_slice) m_device_event = next_machine_event();
++                    }
++                }
++                std::uint64_t next = m_device_event;
++                if (!io.halted()) next = std::min<std::uint64_t>(next, g_runtime_cycles);
++                if (next == m_cycle) {
++                    if (++zero_cycle_passes > 1024)
++                        throw std::logic_error("GBA dispatch made no cycle progress");
++                    continue;
++                }
++                zero_cycle_passes = 0;
++                if (next < m_cycle) throw std::logic_error("GBA session lost cycle debt");
++                if (next == m_device_event || bind_devices) {
++                    advance_machine_devices(next);
++                    m_device_event = next_machine_event();
++                }
++                m_cycle = next;
++            }
++            if (m_device_cycle < target) advance_machine_devices(target);
++        }
++        cycle_ = target;
++        return;
++    }
 +    auto device_cycle=cycle_;
 +    const auto next_device_event=[&] {
 +        auto distance=target-device_cycle;
@@ -10751,7 +11071,7 @@ index 967db7a..fe5acd8 100644
          for (auto& ptr : machines_) {
              auto& instance = *ptr;
              auto& io = instance.bus.io();
-@@ -147,44 +214,83 @@ void GbaMultiplayerSession::run_until(std::uint64_t target) {
+@@ -147,44 +324,83 @@ void GbaMultiplayerSession::run_until(std::uint64_t target) {
                  instance.timing.cycles = cycle_ + 4; // ARM7 HALT wake latency
                  continue;
              }
@@ -10857,7 +11177,7 @@ index 967db7a..fe5acd8 100644
          }
          if (next == cycle_) {
              // An IRQ entry/return consumed no emulated cycles; the next
-@@ -196,36 +302,63 @@ void GbaMultiplayerSession::run_until(std::uint64_t target) {
+@@ -196,36 +412,63 @@ void GbaMultiplayerSession::run_until(std::uint64_t target) {
          }
          zero_cycle_passes = 0;
          if (next < cycle_) throw std::logic_error("GBA session lost cycle debt");
@@ -10936,7 +11256,7 @@ index 967db7a..fe5acd8 100644
      if (runtime_has_resumable_context()) {
          if (error) *error = "snapshot load inside native dispatch";
          return false;
-@@ -233,40 +366,37 @@ bool GbaMultiplayerSession::load_state(std::span<const std::uint8_t> bytes, std:
+@@ -233,40 +476,37 @@ bool GbaMultiplayerSession::load_state(std::span<const std::uint8_t> bytes, std:
      try {
          gba::SimulationArchive<true> a(bytes);
          manifest(a,config_);
@@ -10997,7 +11317,7 @@ index 967db7a..fe5acd8 100644
          }
          return true;
      } catch (const std::exception& e) {
-@@ -275,17 +405,9 @@ bool GbaMultiplayerSession::load_state(std::span<const std::uint8_t> bytes, std:
+@@ -275,17 +515,9 @@ bool GbaMultiplayerSession::load_state(std::span<const std::uint8_t> bytes, std:
      }
  }
  std::uint32_t GbaMultiplayerSession::state_hash() const {
@@ -11016,7 +11336,7 @@ index 967db7a..fe5acd8 100644
      std::array<std::uint32_t,3> parts{};
      gba::SimulationArchive<false> first, rest, link;
      for (std::size_t i = 0; i < machines_.size(); ++i) {
-@@ -293,15 +415,19 @@ std::array<std::uint32_t,3> GbaMultiplayerSession::state_hash_parts() const {
+@@ -293,15 +525,19 @@ std::array<std::uint32_t,3> GbaMultiplayerSession::state_hash_parts() const {
          const auto& m = *machines_[i];
          execution_state(a,m.execution);
          a(m.timing.cycles,m.timing.vblank_starts);
@@ -11041,7 +11361,7 @@ index 967db7a..fe5acd8 100644
 +}
  } // namespace gbarecomp
 diff --git a/src/runtime/multiplayer_session.h b/src/runtime/multiplayer_session.h
-index 885af7e..e8b4b43 100644
+index 885af7e..5f7e8eb 100644
 --- a/src/runtime/multiplayer_session.h
 +++ b/src/runtime/multiplayer_session.h
 @@ -8,6 +8,7 @@
@@ -11076,7 +11396,17 @@ index 885af7e..e8b4b43 100644
      std::size_t input_count() const { return config_.input_machines.size(); }
      GbaInstance& input_machine(std::size_t seat) { return machine(config_.input_machines.at(seat)); }
      // Experimental event-bounded native batching; reference mode stays
-@@ -54,13 +64,23 @@ public:
+@@ -48,19 +58,34 @@ public:
+     // Differential/performance reference: keep exception-based suspension
+     // while retaining the same slice and device boundaries.
+     void set_return_yields(bool enabled) { return_yields_ = enabled; }
++    // Shared-cartridge co-op titles that never use the GBA serial cable can
++    // run each machine for a full frame independently, avoiding 63-cycle
++    // cross-machine slicing when multiple consoles are busy at once.
++    void set_independent_machines(bool enabled) { independent_machines_ = enabled; }
+     std::uint64_t cycle() const { return cycle_; }
+     std::size_t machine_count() const { return machines_.size(); }
+     gba::GbaLinkHub& cable();
  private:
      void bind(GbaInstance&);
      void capture(GbaInstance&);
@@ -11092,6 +11422,7 @@ index 885af7e..e8b4b43 100644
      std::uint64_t cycle_ = 0;
      bool native_slices_ = false;
      bool return_yields_ = true;
++    bool independent_machines_ = false;
 +    std::optional<GbaMachineId> presentation_machine_;
 +    bool replay_presentation_suppressed_ = false;
 +    mutable std::size_t last_state_size_ = 0;
