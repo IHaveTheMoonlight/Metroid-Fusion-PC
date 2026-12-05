@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.10 — 2026-12-05
+
+- Fixed online co-op between players who are far apart (about 130 ms or more each way). Both games could decide they were the one running ahead and keep pausing for a moment. The timing information the games exchange now covers twice the range, and both sides read it the same way, so only the game that really is ahead waits. Distant players' games now also line up their clocks, which splits the remaining rollbacks evenly between both players instead of leaving nearly all of them on the host.
+- The input delay no longer switches back and forth between two values on uneven connections. It now steps down only after about 5 seconds with clear headroom.
+- Both players need this version (the lobby already requires matching builds).
+
 ## 1.3.9 — 2026-12-04
 
 - **Online co-op responds quickly and almost never rolls back.** Your partner's button presses used to reach your game a few frames late, so each time they pressed or released a button the game rewound and replayed those frames (a rollback). That happened on about 1 in 5 frames even over a LAN, and replayed more frames the farther apart you were. Each player now gets a small input delay set from the measured connection: 1 frame on a LAN, 2–3 frames for most online play, and never more than 4. Your own controls take effect that many frames later, and your partner's presses arrive before your game needs them, so there is nothing to rewind. The delay starts from the lobby's ping and keeps adjusting during the match. It goes up as soon as the connection gets slower and comes back down after a few seconds of headroom. Beyond about 60 ms each way, the 4-frame cap leaves occasional 1–2 frame rollbacks rather than adding more input lag.
