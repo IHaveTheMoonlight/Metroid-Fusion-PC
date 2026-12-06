@@ -22,16 +22,29 @@
 // cannot be moved are removed, unless they matter (bosses, pads, items...), in
 // which case the SA-X does not enter.
 //
+// Between encounters the SA-X walks the sector map one screen at a time,
+// drifting towards Samus (how fast and how hard it homes in depends on the
+// frequency setting). It turns up when Samus enters the room it is in, and it
+// never steps into the room she is standing in, so it is always met at a door.
+//
+// Radar (mf_radar.cpp): the heart monitor next to the minimap reports how close
+// it is: green while it is far off or resting, through yellow to red as it gets
+// closer, red while it is in the room or chasing.
+//
 // State lives in unused EWRAM, so save states and rewind keep it consistent
 // with the game. The netplay runner never calls mf_sax_init.
 
 #include "mf_sax.h"
+
+#include "mf_radar.h"
+#include "mf_sprite_rows.h"
 
 #include "gba_bus.h"
 #include "mod_function_hooks.h"
 #include "runtime_arm_types.h"
 #include "runtime_bus_bridge.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -66,6 +79,11 @@ constexpr uint32_t gIsLoadingFile = 0x03000B8B;
 // over) has loaded; gIsLoadingFile is already clear by then on a file load.
 constexpr uint32_t gFirstRoomLoaded = 0x03000BE3;
 constexpr uint32_t gFrameCounter16 = 0x03000002;
+constexpr uint32_t gMinimapX = 0x03000031;
+constexpr uint32_t gMinimapY = 0x03000032;
+constexpr uint32_t gOamData = 0x03000DE8;
+constexpr uint32_t gNextOamSlot = 0x030011EE;
+constexpr uint32_t gMinimapData = 0x02034800;  // this sector's whole map
 constexpr uint32_t gDemoState = 0x03001242;
 constexpr uint32_t gSamusData = 0x03001244;
 constexpr uint32_t kSamusX = gSamusData + 0x16;
@@ -73,6 +91,8 @@ constexpr uint32_t kSamusY = gSamusData + 0x18;
 
 constexpr uint32_t kRoomEnemyData = gCurrentRoomEntry + 0x08;  // const u8*
 constexpr uint32_t kRoomMusicTrack = gCurrentRoomEntry + 0x16;
+constexpr uint32_t kRoomMapX = gCurrentRoomEntry + 0x0E;
+constexpr uint32_t kRoomMapY = gCurrentRoomEntry + 0x0F;
 
 // struct SpriteData field offsets.
 constexpr int kSpriteSize = 0x38;
@@ -81,7 +101,8 @@ constexpr int kStatus = 0x00, kY = 0x02, kX = 0x04, kSpriteId = 0x1D,
               kRoomSlot = 0x1E, kGfxSlot = 0x1F, kBgPriority = 0x21,
               kDrawOrder = 0x22, kRamSlot = 0x23, kPose = 0x24,
               kSamusCollision = 0x25, kIgnoreSamusTimer = 0x26, kWork1 = 0x2E,
-              kNumberOfX = 0x36;
+              kProperties = 0x34, kNumberOfX = 0x36;
+constexpr uint8_t kSecondarySprite = 1u << 7;  // kProperties
 constexpr uint16_t kStatusExists = 1u << 0, kStatusOnScreen = 1u << 1,
                    kStatusNotDrawn = 1u << 2, kStatusDetected = 1u << 10,
                    kStatusHidden = 1u << 13;
@@ -103,23 +124,6 @@ constexpr uint32_t kObjPalRows = 0x05000300;  // PALRAM_OBJ + 0x100, 32 B/row
 constexpr int kRowBytes = 2048, kPalRowBytes = 32, kRows = 8, kSaXRows = 2;
 
 constexpr uint16_t kMusicSaXAppearance = 21;
-
-// Gfx rows per primary sprite id (sSpritesGraphicsLength / 2 KB).
-constexpr uint8_t kSpriteRows[0xD0] = {
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    1, 2, 3, 2, 2, 3, 1, 1, 3, 3, 6, 2, 3, 1, 3, 3,
-    1, 2, 2, 2, 2, 2, 8, 8, 3, 3, 3, 3, 3, 3, 3, 3,
-    3, 2, 1, 1, 1, 2, 1, 3, 1, 2, 8, 2, 2, 1, 1, 5,
-    1, 1, 1, 1, 5, 5, 8, 5, 5, 5, 1, 8, 2, 2, 1, 1,
-    1, 8, 1, 2, 8, 7, 5, 5, 5, 5, 1, 3, 3, 3, 1, 1,
-    2, 2, 8, 1, 1, 2, 2, 2, 1, 2, 2, 2, 3, 3, 2, 1,
-    1, 1, 1, 3, 2, 1, 3, 8, 1, 1, 1, 1, 1, 1, 1, 1,
-    2, 2, 2, 2, 2, 2, 2, 2, 1, 2, 1, 2, 2, 2, 3, 2,
-    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1,
-    2, 1, 3, 2, 1, 1, 8, 1, 2, 1, 1, 1, 1, 1, 1, 4,
-    1, 1, 1, 2, 3, 2, 4, 4, 4, 1, 1, 1, 2, 1, 2, 1,
-    2, 8, 5, 5, 7, 1, 2, 1, 1, 2, 1, 8, 2, 2, 8, 0,
-};
 
 // Sprites whose presence in a room's enemy list makes it off-limits for a
 // wandering SA-X: bosses and their doors, save / recharge / Navigation / data
@@ -190,13 +194,23 @@ bool is_protected_sprite(uint8_t id) {
 }
 
 // --- Tuning (frames at 60 Hz) -------------------------------------------------
-constexpr uint32_t kGraceAfterLoad = 45 * 60;   // no SA-X right after loading
-constexpr uint32_t kCooldownMin = 90 * 60;      // after it loses you
-constexpr uint32_t kCooldownMax = 180 * 60;
-constexpr uint32_t kRestMin = 60 * 60;          // after it wanders off unnoticed
-constexpr uint32_t kRestMax = 120 * 60;
+// Per frequency setting: rare, normal, frequent, relentless.
+struct Pace {
+    uint32_t grace;               // no SA-X right after loading
+    uint32_t cool_min, cool_max;  // after it loses you
+    uint32_t rest_min, rest_max;  // after it wanders off unnoticed
+    uint32_t step;                // frames per map screen it walks
+    uint32_t bias;                // % of steps taken towards Samus
+    int place_min;                // screens away it starts hunting from
+};
+constexpr Pace kPaces[4] = {
+    {90 * 60, 240 * 60, 360 * 60, 180 * 60, 300 * 60, 6 * 60, 30, 10},
+    {45 * 60, 90 * 60, 180 * 60, 60 * 60, 120 * 60, 4 * 60, 45, 8},
+    {30 * 60, 45 * 60, 90 * 60, 30 * 60, 60 * 60, 150, 60, 7},
+    {15 * 60, 20 * 60, 40 * 60, 15 * 60, 30 * 60, 90, 80, 6},
+};
+const Pace* g_pace = &kPaces[1];
 constexpr uint32_t kLinger = 60 * 60;           // it stays in its room this long
-constexpr uint32_t kWanderChance = 20;          // % per eligible room entered
 constexpr uint32_t kDoorDelay = 45;             // reach the door, open it
 constexpr uint32_t kUnitsPerFrame = 10;         // ~2.5 px/frame while running
 constexpr uint32_t kLoseGap = 5 * 60;           // more than this behind: lost
@@ -205,7 +219,7 @@ constexpr int kMinSpawnBlocks = 6;              // from Samus
 
 // --- Persistent state (guest EWRAM, unused padding before gNeverReformBlocks) -
 constexpr uint32_t kStateAddr = 0x02035E40;
-constexpr uint32_t kMagic = 0x31584153;  // "SAX1"
+constexpr uint32_t kMagic = 0x32584153;  // "SAX2"
 
 enum Mode : uint8_t { kNone = 0, kLingering = 1, kChasing = 2 };
 enum Spawn : uint8_t { kNoSpawn = 0, kWander = 1, kWanderQuiet = 2, kFollow = 3 };
@@ -227,7 +241,9 @@ struct State {
     uint8_t waiting;       // it was still hidden in its doorway
     uint8_t music;         // we changed the music and owe a restore
     uint8_t kill;          // remove sprites that still use rows 0-1
-    uint8_t reserved;
+    uint8_t hunting;       // hunt_* holds where it is on the map
+    uint8_t hunt_area, hunt_x, hunt_y;
+    uint16_t hunt_step;    // frames to its next step
 };
 #pragma pack(pop)
 static_assert(sizeof(State) <= 0x80, "state must fit the free EWRAM gap");
@@ -304,7 +320,8 @@ void reset(State& s, uint32_t cooldown) {
 void lose(State& s) {
     s.mode = kNone;
     s.rooms_ahead = 0;
-    s.timer = g_debug ? 0 : random_between(s, kCooldownMin, kCooldownMax);
+    s.timer = g_debug ? 0 : random_between(s, g_pace->cool_min, g_pace->cool_max);
+    s.hunting = 0;  // it starts again from far away
 }
 
 // --- Host-initiated guest calls -------------------------------------------------
@@ -529,6 +546,118 @@ bool entered_through_door(uint8_t area, uint8_t prev_area) {
            std::abs(y - static_cast<int32_t>(r16(kSamusY))) <= 4 * 64;
 }
 
+// --- The SA-X on the map -----------------------------------------------------------
+// Minimap tiles are one screen (15x10 blocks) each; rooms are rectangles of
+// them starting at the room entry's map position.
+constexpr int kMapDim = 32;
+
+struct Rect {
+    int x = 0, y = 0, w = 0, h = 0;
+    bool contains(int px, int py) const { return px >= x && px < x + w && py >= y && py < y + h; }
+};
+
+Rect room_rect() {
+    Rect r;
+    r.x = r8(kRoomMapX);
+    r.y = r8(kRoomMapY);
+    const int cw = r16(gClipWidth), ch = r16(gClipHeight);
+    r.w = cw > 5 ? (cw - 5) / 15 + 1 : 1;
+    r.h = ch > 5 ? (ch - 5) / 10 + 1 : 1;
+    return r;
+}
+
+// The map screen an object at (x, y) (sub-pixels) in this room is on.
+void map_tile_of(uint16_t x, uint16_t y, uint8_t* tx, uint8_t* ty) {
+    const Rect r = room_rect();
+    const int bx = std::max(0, x / 64 - 2), by = std::max(0, y / 64 - 2);
+    *tx = static_cast<uint8_t>(std::clamp(r.x + std::min(bx / 15, r.w - 1), 0, kMapDim - 1));
+    *ty = static_cast<uint8_t>(std::clamp(r.y + std::min(by / 10, r.h - 1), 0, kMapDim - 1));
+}
+
+bool is_room_tile(int x, int y) {
+    if (x < 0 || y < 0 || x >= kMapDim || y >= kMapDim) return false;
+    return (r16(gMinimapData + 2u * static_cast<uint32_t>(y * kMapDim + x)) & 0x3FF) != 0xA0;
+}
+
+bool samus_tile(int* x, int* y) {
+    *x = r8(gMinimapX);
+    *y = r8(gMinimapY);
+    return *x < kMapDim && *y < kMapDim;
+}
+
+int map_distance(const State& s) {
+    int sx, sy;
+    if (!samus_tile(&sx, &sy)) return -1;
+    return std::abs(sx - s.hunt_x) + std::abs(sy - s.hunt_y);
+}
+
+// Starts it on a random screen of this sector at least place_min screens from
+// Samus (the farthest one in a small sector).
+void place_hunter(State& s) {
+    int sx, sy;
+    if (!samus_tile(&sx, &sy)) return;
+    const Rect here = room_rect();
+    int far_x = -1, far_y = -1, far_d = -1, n = 0, px = -1, py = -1;
+    for (int y = 0; y < kMapDim; ++y) {
+        for (int x = 0; x < kMapDim; ++x) {
+            if (!is_room_tile(x, y) || here.contains(x, y)) continue;
+            const int d = std::abs(x - sx) + std::abs(y - sy);
+            if (d > far_d) { far_d = d; far_x = x; far_y = y; }
+            if (d >= g_pace->place_min && next_random(s) % static_cast<uint32_t>(++n) == 0) {
+                px = x;
+                py = y;
+            }
+        }
+    }
+    if (px < 0) { px = far_x; py = far_y; }
+    if (px < 0) return;
+    s.hunting = 1;
+    s.hunt_area = r8(gCurrentArea);
+    s.hunt_x = static_cast<uint8_t>(px);
+    s.hunt_y = static_cast<uint8_t>(py);
+    s.hunt_step = static_cast<uint16_t>(g_pace->step);
+    if (g_debug) std::fprintf(stderr, "[sax] hunting from %d,%d (samus %d,%d)\n", px, py, sx, sy);
+}
+
+// One screen in any direction along the map, mostly towards Samus, but never
+// into the room she is in: she meets it when she walks into its room.
+void step_hunter(State& s) {
+    int sx, sy;
+    if (!samus_tile(&sx, &sy)) return;
+    const Rect here = room_rect();
+    static constexpr int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    int options[4], count = 0, best = -1, best_d = 1 << 20;
+    const uint32_t tie = next_random(s);
+    for (int i = 0; i < 4; ++i) {
+        const int k = static_cast<int>((i + tie) & 3);
+        const int x = s.hunt_x + kDirs[k][0], y = s.hunt_y + kDirs[k][1];
+        if (!is_room_tile(x, y) || here.contains(x, y)) continue;
+        options[count++] = k;
+        const int d = std::abs(x - sx) + std::abs(y - sy);
+        if (d < best_d) { best_d = d; best = k; }
+    }
+    if (!count) return;
+    const int k = next_random(s) % 100 < g_pace->bias ? best : options[next_random(s) % count];
+    s.hunt_x = static_cast<uint8_t>(s.hunt_x + kDirs[k][0]);
+    s.hunt_y = static_cast<uint8_t>(s.hunt_y + kDirs[k][1]);
+}
+
+// Once a frame while the SA-X is between encounters.
+void tick_hunter(State& s) {
+    if (!g_roaming || s.mode != kNone || s.timer || r8(gEscapeStatus)) return;
+    const uint8_t area = r8(gCurrentArea);
+    if (!s.hunting || s.hunt_area != area) {
+        place_hunter(s);
+        return;
+    }
+    if (s.hunt_step > 1) {
+        --s.hunt_step;
+        return;
+    }
+    s.hunt_step = static_cast<uint16_t>(g_pace->step);
+    step_hunter(s);
+}
+
 // --- Hooks ------------------------------------------------------------------------
 int on_room_load(uint32_t, int, ArmCpuState*) {
     if (!g_enabled) return 0;
@@ -538,7 +667,7 @@ int on_room_load(uint32_t, int, ArmCpuState*) {
     const bool was_present = valid && s.present;
 
     if (r8(gIsLoadingFile) || !r8(gFirstRoomLoaded) || r8(gDemoState)) {
-        reset(s, g_debug ? 0 : kGraceAfterLoad);
+        reset(s, g_debug ? 0 : g_pace->grace);
         s.prev_area = area;
         s.prev_room = room;
         save(s);
@@ -546,7 +675,7 @@ int on_room_load(uint32_t, int, ArmCpuState*) {
     }
     if (!valid) {
         // First room since the option was turned on (or an old save state).
-        reset(s, g_debug ? 0 : kGraceAfterLoad);
+        reset(s, g_debug ? 0 : g_pace->grace);
         s.prev_area = 0xFF;
         s.prev_room = 0xFF;
     }
@@ -583,7 +712,8 @@ int on_room_load(uint32_t, int, ArmCpuState*) {
     } else if (s.mode == kLingering) {
         if (s.area == area && s.room == room && !escape && !room_blocks_wandering()) plan = kWander;
     } else if (g_roaming && s.timer == 0 && !escape && !room_blocks_wandering() &&
-               (g_debug || next_random(s) % 100 < kWanderChance)) {
+               (g_debug || (s.hunting && s.hunt_area == area &&
+                            room_rect().contains(s.hunt_x, s.hunt_y)))) {
         plan = kWander;
     }
 
@@ -679,6 +809,9 @@ int on_sax_ai(uint32_t, int, ArmCpuState*) {
     s.sax_y = r16(gCurrentSprite + kY);
     s.samus_x = r16(kSamusX);
     s.samus_y = r16(kSamusY);
+    map_tile_of(s.sax_x, s.sax_y, &s.hunt_x, &s.hunt_y);
+    s.hunt_area = r8(gCurrentArea);
+    s.hunting = 1;
     save(s);
     return 0;
 }
@@ -705,16 +838,23 @@ int on_sprite_update(uint32_t, int, ArmCpuState* cpu) {
         return 0;
     }
     State s{};
-    if (load(s)) {
+    if (!load(s) && !r8(gIsLoadingFile) && !r8(gDemoState)) {
+        // Enabled mid-room (or an old save state): start the clock here.
+        reset(s, g_debug ? 0 : g_pace->grace);
+        s.prev_area = r8(gCurrentArea);
+        s.prev_room = r8(gCurrentRoom);
+    }
+    if (s.magic == kMagic) {
         if (s.mode == kNone && s.timer) {
             --s.timer;
         } else if (s.mode == kLingering && !s.present) {
             if (s.timer) --s.timer;
             if (!s.timer) {
                 s.mode = kNone;
-                s.timer = random_between(s, kRestMin, kRestMax);
+                s.timer = random_between(s, g_pace->rest_min, g_pace->rest_max);
             }
         }
+        tick_hunter(s);
         save(s);
     }
     if (g_calls.empty() || g_in_call) return 0;
@@ -740,6 +880,41 @@ int on_return_trap(uint32_t, int, ArmCpuState* cpu) {
     return 1;
 }
 
+// --- Radar source -----------------------------------------------------------------
+// Our SA-X's sprite in this room, if any.
+int sax_sprite() {
+    for (int i = 0; i < kMaxSprites; ++i) {
+        const uint32_t base = gSpriteData + i * kSpriteSize;
+        if ((r16(base + kStatus) & kStatusExists) && r8(base + kRoomSlot) == kMarker) return i;
+    }
+    return -1;
+}
+
+float danger_now(float held);
+float g_last_danger = 0;
+float danger() { return g_last_danger = danger_now(g_last_danger); }
+
+float danger_now(float held) {
+    State s{};
+    if (!load(s) || r8(gEscapeStatus)) return 0;
+    if (s.present) {
+        const int i = sax_sprite();
+        if (i >= 0) {
+            const uint32_t base = gSpriteData + i * kSpriteSize;
+            if (s.mode == kChasing || s.waiting || (r16(base + kStatus) & kStatusDetected)) return 1;
+            const int dx = std::abs(r16(base + kX) - r16(kSamusX)) / 64;
+            const int dy = std::abs(r16(base + kY) - r16(kSamusY)) / 64;
+            return 0.82f + 0.18f * std::clamp(1.0f - std::max(dx, dy) / 20.0f, 0.0f, 1.0f);
+        }
+    }
+    if (s.mode == kChasing) return 1;
+    const bool located = s.mode == kLingering || (g_roaming && s.mode == kNone && !s.timer);
+    if (!located || !s.hunting || s.hunt_area != r8(gCurrentArea)) return 0;
+    const int d = map_distance(s);
+    if (d < 0) return held;  // Samus is off the map for a moment
+    return 0.78f * std::clamp(1.0f - (d - 1) / 11.0f, 0.0f, 1.0f);
+}
+
 bool is_thumb_push(const std::uint8_t* rom_bytes, std::size_t size, uint32_t addr) {
     const std::size_t off = addr - 0x08000000u;
     if (off + 2 > size) return false;
@@ -748,9 +923,12 @@ bool is_thumb_push(const std::uint8_t* rom_bytes, std::size_t size, uint32_t add
 
 }  // namespace
 
-void mf_sax_init(const std::uint8_t* rom_bytes, std::size_t size, bool roaming) {
+void mf_sax_init(const std::uint8_t* rom_bytes, std::size_t size, bool roaming,
+                 int frequency, bool monitor) {
     g_enabled = false;
     g_roaming = roaming;
+    g_pace = &kPaces[std::clamp(frequency, 0, 3)];
+    g_last_danger = 0;
     g_calls.clear();
     g_in_call = false;
     g_skip_frame_hook = false;
@@ -776,6 +954,9 @@ void mf_sax_init(const std::uint8_t* rom_bytes, std::size_t size, bool roaming) 
     for (const char* id : {"mf-sax-room-load", "mf-sax-frame", "mf-sax-ai", "mf-sax-event-pb",
                            "mf-sax-event-arc", "mf-sax-return"})
         gba_mod_set_function_hook_enabled(id, 1);
+    mf_radar_set_source(kMfRadarSaX, monitor ? &danger : nullptr);
     g_enabled = true;
-    std::fprintf(stderr, "roaming SA-X: enabled\n");
+    static const char* const kNames[4] = {"rare", "normal", "frequent", "relentless"};
+    std::fprintf(stderr, "roaming SA-X: enabled (%s, heart monitor %s)\n",
+                 kNames[std::clamp(frequency, 0, 3)], monitor ? "on" : "off");
 }

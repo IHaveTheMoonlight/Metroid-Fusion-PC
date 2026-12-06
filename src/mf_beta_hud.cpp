@@ -26,22 +26,32 @@ constexpr std::uint8_t kGrey = 10;        // 404040
 
 constexpr int kW = 64, kH = 16;
 constexpr int kBarInner = kW - 2;
-constexpr int kBoxLeft = 9, kBoxRight = 60, kBoxTop = 6;
-constexpr int kTextTop = 9;
+// The bar's six rows are centred on the missile/power bomb icons, whose
+// boxes take the top eight rows.
+constexpr int kBarRows = 6, kBarTop = (8 - kBarRows) / 2;
+constexpr int kBarInnerRows = kBarRows - 2;
+// The number box matches the missile and power bomb counters: the same seven
+// rows (its bottom level with theirs), digits on rows 2-6 of it. Its right
+// edge is flush with the end of the bar, and its ends are fully round.
+constexpr int kBoxLeft = 13, kBoxRight = kW, kBoxTop = kH - 7, kBoxBottom = kH;
+constexpr int kBoxRadius = (kBoxBottom - kBoxTop) / 2;
+constexpr int kTextTop = kBoxTop + 1;
 
-// 4x5 digits and a slash.
+// The ammo counters' 3x5 digits (sAmmoDigitsGfx, one per 4-pixel cell), plus
+// a slash drawn to match.
+constexpr int kGlyphW = 3, kGlyphAdvance = 4;
 constexpr const char* kFont[11][5] = {
-    {".##.", "#..#", "#..#", "#..#", ".##."},
-    {"..#.", ".##.", "..#.", "..#.", ".###"},
-    {"###.", "...#", ".##.", "#...", "####"},
-    {"###.", "...#", ".##.", "...#", "###."},
-    {"#..#", "#..#", "####", "...#", "...#"},
-    {"####", "#...", "###.", "...#", "###."},
-    {".##.", "#...", "###.", "#..#", ".##."},
-    {"####", "...#", "..#.", ".#..", ".#.."},
-    {".##.", "#..#", ".##.", "#..#", ".##."},
-    {".##.", "#..#", ".###", "...#", ".##."},
-    {"...#", "..#.", "..#.", ".#..", "#..."},
+    {"###", "#.#", "#.#", "#.#", "###"},
+    {".#.", ".#.", ".#.", ".#.", ".#."},
+    {"###", "..#", "###", "#..", "###"},
+    {"###", "..#", "###", "..#", "###"},
+    {"#.#", "#.#", "###", "..#", "..#"},
+    {"###", "#..", "###", "..#", "###"},
+    {"###", "#..", "###", "#.#", "###"},
+    {"###", "..#", "..#", "..#", "..#"},
+    {"###", "#.#", "###", "#.#", "###"},
+    {"###", "#.#", "###", "..#", "###"},
+    {"..#", "..#", ".#.", "#..", "#.."},
 };
 
 bool g_enabled = false;
@@ -55,6 +65,16 @@ bool oam_is_energy_sprite(const std::uint8_t* oam, unsigned slot, unsigned tile)
            (a0 & 0x2000u) == 0 &&         // 16 colours
            (a1 & 0xC000u) == 0x8000u &&   // 32x16
            (a2 & 0x3FFu) == tile && (a2 >> 12) == 3u;
+}
+
+// Inside the number box, whose corners are quarter circles of kBoxRadius.
+bool in_rounded_box(int x, int y) {
+    constexpr int r = kBoxRadius;
+    const int cx = x < kBoxLeft + r ? kBoxLeft + r : x > kBoxRight - 1 - r ? kBoxRight - 1 - r : x;
+    const int cy = y < kBoxTop + r ? kBoxTop + r : y > kBoxBottom - 1 - r ? kBoxBottom - 1 - r : y;
+    const int dx = x - cx, dy = y - cy;
+    // (r + 0.35)^2, in tenths: keeps the arc's pixel steps even.
+    return (dx * dx + dy * dy) * 400 <= (r * 20 + 7) * (r * 20 + 7);
 }
 
 }  // namespace
@@ -96,30 +116,32 @@ void mf_beta_hud_draw(std::uint32_t key, std::uint8_t* tiles) {
     const int fill = energy >= max_energy ? kBarInner
                    : energy <= 0 ? 0
                    : std::clamp(energy * kBarInner / max_energy, 1, kBarInner - 1);
-    constexpr std::uint8_t kFillRows[4] = {kGreenLight, kGreen, kGreenMid, kGreenDark};
-    constexpr std::uint8_t kEmptyRows[4] = {kNavy, kNavy, kNavy, kGrey};
-    for (int x = 1; x < kW - 1; ++x) px[0][x] = px[5][x] = kWhite;
-    for (int y = 1; y <= 4; ++y) {
+    constexpr std::uint8_t kFillRows[kBarInnerRows] = {kGreenLight, kGreen, kGreenMid, kGreenDark};
+    constexpr std::uint8_t kEmptyRows[kBarInnerRows] = {kNavy, kNavy, kNavy, kGrey};
+    for (int x = 1; x < kW - 1; ++x) px[kBarTop][x] = px[kBarTop + kBarRows - 1][x] = kWhite;
+    for (int r = 1; r <= kBarInnerRows; ++r) {
+        const int y = kBarTop + r;
         px[y][0] = px[y][kW - 1] = kWhite;
         for (int x = 1; x < kW - 1; ++x)
-            px[y][x] = x - 1 < fill ? kFillRows[y - 1] : kEmptyRows[y - 1];
+            px[y][x] = x - 1 < fill ? kFillRows[r - 1] : kEmptyRows[r - 1];
     }
 
     // Box under the bar with "current/max": current in white, max in green.
-    for (int y = kBoxTop; y < kH; ++y)
-        for (int x = kBoxLeft; x < kBoxRight; ++x) px[y][x] = kNavy;
+    for (int y = kBoxTop; y < kBoxBottom; ++y)
+        for (int x = kBoxLeft; x < kBoxRight; ++x)
+            if (in_rounded_box(x, y)) px[y][x] = kNavy;
     char cur[8], max[8];
     std::snprintf(cur, sizeof cur, "%d", energy);
     std::snprintf(max, sizeof max, "%d", max_energy);
     const int glyphs = static_cast<int>(std::strlen(cur) + 1 + std::strlen(max));
-    const int width = glyphs * 5 - 1;
+    const int width = glyphs * kGlyphAdvance - (kGlyphAdvance - kGlyphW);
     int x = kBoxLeft + ((kBoxRight - kBoxLeft) - width + 1) / 2;
     auto put = [&](int glyph, std::uint8_t colour) {
         for (int gy = 0; gy < 5; ++gy)
-            for (int gx = 0; gx < 4; ++gx)
+            for (int gx = 0; gx < kGlyphW; ++gx)
                 if (kFont[glyph][gy][gx] == '#' && x + gx >= 0 && x + gx < kW)
                     px[kTextTop + gy][x + gx] = colour;
-        x += 5;
+        x += kGlyphAdvance;
     };
     for (const char* c = cur; *c; ++c) put(*c - '0', kWhite);
     put(10, kWhite);

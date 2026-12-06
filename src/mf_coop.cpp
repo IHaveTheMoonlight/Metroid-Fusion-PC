@@ -26,6 +26,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <cstring>
 #include <string_view>
 #include <unordered_set>
 #include <vector>
@@ -208,13 +209,35 @@ int verify_mars_rom(const Byte* bytes, std::size_t size) {
     return 1;
 }
 
+// A romhack of the USA game that keeps what co-op's retail mode relies on:
+// the game code, the save slot table and header (shared saves), and an event
+// table the game's own pointer leads to (room triggers). Progress is shared
+// through RAM, which hacks of the USA engine leave where it was.
+constexpr unsigned event_table_literal=0x074da4;  // EventCheckAdvance's pool word
+constexpr unsigned stock_event_table=0x575a60;
+constexpr unsigned event_count=110, event_record_size=12;
+bool verify_usa_hack(const Byte* bytes, std::size_t size) {
+    static constexpr Byte slot_table[16]={0x00,0x82,0x03,0x02,0x00,0xa6,0x03,0x02,
+                                          0x00,0xca,0x03,0x02,0x00,0x94,0x03,0x02};
+    if (size<8*1024*1024 || size>32*1024*1024 ||
+        std::string_view(reinterpret_cast<const char*>(bytes+0xac),4)!="AMTE") return false;
+    if (std::memcmp(bytes+0x58225c,slot_table,sizeof(slot_table))!=0 ||
+        std::string_view(reinterpret_cast<const char*>(bytes+0x582200),16)!="MetroidEpisode4A") return false;
+    Word lo=0, hi=0;
+    std::memcpy(&lo,bytes+event_table_literal,2);
+    std::memcpy(&hi,bytes+event_table_literal+2,2);
+    const std::uint32_t table=lo|(std::uint32_t(hi)<<16);
+    return table>=0x08000000 && table-0x08000000+event_count*event_record_size<=size;
+}
+
 // Non-zero = supported for co-op. The value names the ROM in the launcher
 // (see LauncherModel::compatibility_netplay_kind): 1 randomizer (MARS),
-// 2 Fusion Debug, 3 other USA-layout image (e.g. padded retail dump).
+// 2 Fusion Debug, 3 other USA-layout image (e.g. padded retail dump),
+// 4 romhack of the USA game.
 int verify_alternate_rom(const Byte* bytes, std::size_t size) {
     if (verify_mars_rom(bytes,size)) return 1;
-    if (!mf_has_usa_coop_layout(bytes,size)) return 0;
-    return mf_is_usa_debug_rom(bytes,size) ? 2 : 3;
+    if (mf_has_usa_coop_layout(bytes,size)) return mf_is_usa_debug_rom(bytes,size) ? 2 : 3;
+    return verify_usa_hack(bytes,size) ? 4 : 0;
 }
 
 void write16(Byte* bytes, Word value) {
@@ -612,8 +635,15 @@ bool four_tile_block(const GbaBus& bus, unsigned x, unsigned y) {
 void refresh_room_trigger(GbaBus& bus, const Room& room) {
     auto* ram=bus.iwram_ptr();
     constexpr unsigned trigger=0x0b8a;
-    constexpr unsigned event_table=0x575a60, events=110, record_size=12;
+    constexpr unsigned events=event_count, record_size=event_record_size;
     ram[trigger]=0;
+    // Follow the game's pointer: romhacks may move the table.
+    unsigned event_table=stock_event_table;
+    if (bus.rom_size()>=event_table_literal+4) {
+        const std::uint32_t table=read32(bus.rom_ptr()+event_table_literal);
+        if (table>=0x08000000 && table-0x08000000+events*record_size<=bus.rom_size())
+            event_table=table-0x08000000;
+    }
     if (bus.rom_size()<event_table+events*record_size) return;
     for (unsigned event=ram[event_offset]+1; event<events; ++event) {
         const auto* record=bus.rom_ptr()+event_table+event*record_size;

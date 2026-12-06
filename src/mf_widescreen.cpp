@@ -14,9 +14,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -80,23 +82,27 @@ struct RenderRange {
     std::uint32_t offset;
     std::size_t size;
     std::array<std::uint8_t, 20> sha1;
+    // Literal-pool words that point into the ROM (tileset and palette
+    // tables): hacks move that data, so they are hashed as zero.
+    std::initializer_list<std::uint16_t> rom_pointers;
 };
 
-// MARS changes room/tile data but must leave the renderer, streaming, scroll
-// and VBlank register path intact. These hashes are from the pinned USA ROM.
+// The renderer, streaming, scroll and VBlank register path that the margins
+// rely on. MARS and hacks built on the USA game change room/tile data but
+// leave this code alone. These hashes are from the pinned USA ROM.
 constexpr RenderRange kRenderRanges[] = {
-    {0x0646E8u, 311u, {0xb9,0xff,0xd2,0xfb,0x6f,0x85,0x28,0x25,0xb5,0x3b,0xbd,0x09,0xc8,0xa8,0xad,0xbc,0xd0,0x64,0xd7,0x80}},
-    {0x065654u, 591u, {0x83,0xd5,0x5b,0xd3,0x56,0xc8,0x4e,0x7c,0xbe,0xec,0xa2,0x64,0x91,0x38,0xf8,0xd0,0x0b,0x10,0x95,0x81}},
-    {0x065D50u, 295u, {0xd9,0xd4,0xe6,0x95,0x95,0x58,0xaf,0x63,0x1b,0x3b,0xf2,0xe3,0x7a,0x86,0x6d,0x81,0xe0,0x1a,0x0b,0x18}},
-    {0x0672A8u, 2811u, {0x8c,0x22,0x53,0xaa,0x09,0x4a,0xe5,0x78,0xd2,0x6f,0xe5,0x81,0x57,0x75,0x7a,0xc6,0xa6,0x73,0x59,0x8d}},
-    {0x067DA4u, 795u, {0x44,0x73,0xeb,0x78,0x25,0x4c,0xa9,0x54,0xf9,0x26,0xa1,0x94,0x5d,0x38,0x4a,0x76,0x64,0x41,0x53,0xbf}},
-    {0x0626F4u, 1427u, {0xe3,0x9b,0x8c,0xe1,0xb4,0x94,0xba,0xa6,0xa6,0x73,0x89,0xb6,0x9d,0x31,0x55,0xe4,0x6c,0x0f,0x9a,0x4f}},
-    {0x00E2E8u, 299u, {0xf1,0xdc,0x2f,0x62,0xc6,0xfb,0x72,0x6a,0x2b,0x55,0xcc,0x66,0x66,0x45,0x66,0x16,0x4a,0xb0,0x2d,0x52}},
-    {0x069B68u, 243u, {0x0b,0x71,0x23,0x7b,0xb5,0x4d,0x81,0xdf,0xd3,0xa1,0x1b,0x69,0x9f,0x80,0xed,0x37,0xa3,0x36,0xb7,0xfc}},
-    {0x069C5Cu, 63u, {0xc3,0x4b,0x5b,0x14,0x99,0xcd,0x29,0x31,0x4a,0xba,0xdd,0x2d,0xb9,0x83,0x34,0x35,0x7c,0x1a,0x66,0xa4}},
-    {0x069D50u, 383u, {0x1a,0x1a,0x5e,0xb3,0xf3,0x0e,0x3f,0x1e,0xfe,0x72,0x28,0x75,0x5e,0xa9,0x3f,0x52,0xef,0x69,0x14,0x0e}},
-    {0x069ED0u, 235u, {0xd5,0x96,0x7f,0x8c,0xeb,0xa0,0xa2,0x27,0x60,0x78,0xe3,0x52,0xc9,0x14,0x66,0x64,0xbf,0x02,0x51,0x80}},
-    {0x06A058u, 131u, {0x5b,0x98,0xa7,0x6f,0x61,0xe7,0x70,0xe5,0x1d,0x04,0x68,0xbb,0x3d,0x8b,0xc4,0x13,0x25,0xf5,0x27,0xf4}},
+    {0x0646E8u, 311u, {0xae,0x79,0x7f,0x8b,0x04,0x3b,0xd6,0x81,0x36,0xf9,0xbb,0x06,0xa7,0x00,0x53,0x31,0x63,0xa8,0x19,0xe2}, {0x34,0x44,0x48,0xF4,0xF8,0x100,0x114}},
+    {0x065654u, 591u, {0xf4,0x9b,0x37,0x0a,0x38,0xec,0xc7,0xa0,0x33,0x75,0x08,0x06,0xd7,0xae,0x4d,0x07,0x45,0xbf,0x5d,0xe7}, {0x1A0}},
+    {0x065D50u, 295u, {0xd9,0xd4,0xe6,0x95,0x95,0x58,0xaf,0x63,0x1b,0x3b,0xf2,0xe3,0x7a,0x86,0x6d,0x81,0xe0,0x1a,0x0b,0x18}, {}},
+    {0x0672A8u, 2811u, {0xbf,0x9e,0x8c,0xb8,0xb5,0x73,0xea,0x86,0x7f,0x80,0x92,0x39,0x31,0x0a,0x34,0x13,0x8a,0xff,0xe0,0x7f}, {0x178}},
+    {0x067DA4u, 795u, {0x44,0x73,0xeb,0x78,0x25,0x4c,0xa9,0x54,0xf9,0x26,0xa1,0x94,0x5d,0x38,0x4a,0x76,0x64,0x41,0x53,0xbf}, {}},
+    {0x0626F4u, 1427u, {0x89,0xf6,0x56,0x23,0x35,0x2b,0x99,0xbe,0xc9,0x11,0x6d,0xd6,0xf8,0x4a,0x96,0x4b,0x50,0xbc,0x61,0x13}, {0x124,0x29C}},
+    {0x00E2E8u, 299u, {0xf1,0xdc,0x2f,0x62,0xc6,0xfb,0x72,0x6a,0x2b,0x55,0xcc,0x66,0x66,0x45,0x66,0x16,0x4a,0xb0,0x2d,0x52}, {}},
+    {0x069B68u, 243u, {0x0b,0x71,0x23,0x7b,0xb5,0x4d,0x81,0xdf,0xd3,0xa1,0x1b,0x69,0x9f,0x80,0xed,0x37,0xa3,0x36,0xb7,0xfc}, {}},
+    {0x069C5Cu, 63u, {0xc3,0x4b,0x5b,0x14,0x99,0xcd,0x29,0x31,0x4a,0xba,0xdd,0x2d,0xb9,0x83,0x34,0x35,0x7c,0x1a,0x66,0xa4}, {}},
+    {0x069D50u, 383u, {0x1a,0x1a,0x5e,0xb3,0xf3,0x0e,0x3f,0x1e,0xfe,0x72,0x28,0x75,0x5e,0xa9,0x3f,0x52,0xef,0x69,0x14,0x0e}, {}},
+    {0x069ED0u, 235u, {0xd5,0x96,0x7f,0x8c,0xeb,0xa0,0xa2,0x27,0x60,0x78,0xe3,0x52,0xc9,0x14,0x66,0x64,0xbf,0x02,0x51,0x80}, {}},
+    {0x06A058u, 131u, {0x5b,0x98,0xa7,0x6f,0x61,0xe7,0x70,0xe5,0x1d,0x04,0x68,0xbb,0x3d,0x8b,0xc4,0x13,0x25,0xf5,0x27,0xf4}, {}},
 };
 
 const std::uint8_t* g_rom = nullptr;
@@ -113,6 +119,29 @@ std::uint16_t read16(const std::uint8_t* p) {
 std::uint32_t read32(const std::uint8_t* p) {
     return read16(p) | (std::uint32_t(read16(p + 2)) << 16);
 }
+
+// --- Power bomb blast ---------------------------------------------------------
+// Haze_PowerBombExpanding / Haze_PowerBombRetracting (run from IWRAM) write one
+// WIN1H per scanline: the blast ellipse's row from
+// sHaze_PowerBomb_WindowValuesPointers[size] about the bomb's screen position,
+// clamped to [0, 240]. Inside and outside the blast differ by window masks and
+// colour effects, so margins left at WINOUT look untouched. The same rows are
+// rebuilt unclamped from the power bomb's state and used only when their
+// clamped form equals the whole table the game is showing this frame.
+constexpr std::uint32_t kPbTableLiteral = 0x06FA9Cu;       // Haze_PowerBombExpanding's pool word
+constexpr std::uint32_t kCurrentHazeValue = 0x03000043u;   // 8 expanding, 9 retracting
+constexpr std::uint32_t kCurrentPowerBomb = 0x03000110u;   // semiMinorAxis +2, x +4, y +6
+constexpr std::uint32_t kBg1Position = 0x03001228u;        // x, y (sub-pixels)
+constexpr std::uint32_t kHazeTables[] = {0x02024000u, 0x02024A00u};  // gHazeValues, gPreviousHazeValues
+constexpr int kPbRows = 160;
+constexpr int kPbLastRow = 159;   // the haze code's 53 * 3
+constexpr int kScreenW = 240;
+
+std::size_t g_pb_table = 0;  // file offset of the 161 per-size row pointers
+struct PbBlast {
+    bool valid = false;
+    std::int16_t left[kPbRows] = {}, right[kPbRows] = {};
+} g_pb;
 
 const std::uint8_t* ewram_at(const GbaBus& bus, std::uint32_t address,
                              std::size_t bytes) {
@@ -298,7 +327,7 @@ struct Scene {
     GbaBus* bus = nullptr;
     std::uint64_t epoch = std::numeric_limits<std::uint64_t>::max();
     std::array<BgState, 4> backgrounds{};
-    std::array<HudEntry, 6> hud{};
+    std::array<HudEntry, 7> hud{};
     unsigned hud_count = 0;
     int minimap_x = 214;
     bool valid = false;
@@ -528,6 +557,13 @@ void build_transition_background(const GbaBus& bus, int bg, BgState& out) {
     }
 }
 
+// ScreenShakeUpdateHorizontal adds at most 2px to BGxHOFS, one frame at a
+// time; the camera itself does not move. At the widest adaptive view (304px,
+// 32px margins) a camera resting against a room's two-block border leaves
+// zero slack, so without this allowance every shake frame flipped that side
+// of the HUD back to its native 4:3 position.
+constexpr int kScreenShakeSlack = 2;
+
 bool room_sides_available(const std::array<BgState, 4>& backgrounds,
                           std::uint32_t extra_left, std::uint32_t extra_right,
                           bool& left_ok, bool& right_ok) {
@@ -539,8 +575,8 @@ bool room_sides_available(const std::array<BgState, 4>& backgrounds,
         const int x_delta = wrap_delta(int(bg.hofs) - (bg.base_x & 511), 512);
         const int left_world = bg.base_x + x_delta - int(extra_left);
         const int right_world = bg.base_x + x_delta + 239 + int(extra_right);
-        if (left_world < 0) left_ok = false;
-        if (right_world >= int(bg.width) * 16) right_ok = false;
+        if (left_world < -kScreenShakeSlack) left_ok = false;
+        if (right_world >= int(bg.width) * 16 + kScreenShakeSlack) right_ok = false;
     }
     if (!have_map) left_ok = right_ok = true;
     return true;
@@ -572,7 +608,9 @@ bool cache_hud(const GbaBus& bus, std::uint32_t extra_left,
         return false;
     ++slot;
     if (!matches(slot, 0x00FA, 0x80D6, 0x60DC)) return false;
-    const unsigned count = slot + 1;
+    unsigned count = slot + 1;
+    // Roaming SA-X heart monitor (mf_sax.cpp), docked with the minimap.
+    if (matches(count, 0x0004, 0x40C4, 0xF3DE)) ++count;
     if (count > g_scene.hud.size()) return false;
 
     const int left_shift = left_ok && extra_left >= 4 ? int(extra_left - 4) : 0;
@@ -590,7 +628,92 @@ bool cache_hud(const GbaBus& bus, std::uint32_t extra_left,
     return true;
 }
 
+// The haze code's rows for one blast: unclamped left/right per scanline.
+void pb_rows(int size, int cx, int cy, std::int16_t* left, std::int16_t* right) {
+    std::fill_n(left, kPbRows, std::int16_t{0});
+    std::fill_n(right, kPbRows, std::int16_t{0});
+    const std::size_t src = read32(g_rom + g_pb_table + size * 4u) - 0x08000000u;
+    const int end = std::clamp(cy + size + 1, 0, kPbLastRow);
+    int i = cy - size, sub = 0;
+    if (i < 0) { sub = -i; i = 0; }
+    else if (i > kPbLastRow) i = kPbLastRow;
+    for (; i < end && sub <= 2 * size + 1; ++i, ++sub) {
+        const auto outer = static_cast<std::int16_t>(read16(g_rom + src + sub * 4u));
+        const auto inner = static_cast<std::int16_t>(read16(g_rom + src + sub * 4u + 2u));
+        left[i] = static_cast<std::int16_t>(cx + inner * 2);
+        right[i] = static_cast<std::int16_t>(cx + outer * 2);
+    }
+}
+
+// A row as WIN1H holds it (X1 high byte, X2 low byte).
+std::uint16_t pb_clamped(int left, int right) {
+    return static_cast<std::uint16_t>(std::clamp(left, 0, kScreenW) << 8 |
+                                      std::clamp(right, 0, kScreenW));
+}
+
+// Which blast the game's WIN1H table shows this frame, if any.
+void pb_update(const GbaBus& bus) {
+    g_pb.valid = false;
+    if (!g_pb_table) return;
+    const auto* iwram = bus.iwram_ptr();
+    const std::uint8_t haze = iwram[kCurrentHazeValue - kIwramBase];
+    if (haze != 8 && haze != 9) return;
+    const auto* pb = iwram + (kCurrentPowerBomb - kIwramBase);
+    const int size = pb[2];
+    const int step = haze == 8 ? 3 : -3;  // the table was made before this frame's step
+    const int px = read16(pb + 4), py = read16(pb + 6);
+    const int bx = read16(iwram + (kBg1Position - kIwramBase));
+    const int by = read16(iwram + (kBg1Position - kIwramBase) + 2u);
+    const int cx = static_cast<std::int16_t>((px - bx) >> 2);
+    const int cy = static_cast<std::int16_t>((py - by) >> 2);
+    const std::uint8_t* tables[2];
+    for (int t = 0; t < 2; ++t) tables[t] = ewram_at(bus, kHazeTables[t], kPbRows * 2u);
+    const int sizes[3] = {size - step, size, size + step};
+    std::int16_t left[kPbRows], right[kPbRows];
+    for (const int s : sizes) {
+        if (s < 4 || s > kPbLastRow) continue;
+        for (int radius = 0; radius <= 4; ++radius)
+            for (int dy = -radius; dy <= radius; ++dy)
+                for (int dx = -radius; dx <= radius; ++dx) {
+                    if (std::max(std::abs(dx), std::abs(dy)) != radius) continue;
+                    pb_rows(s, cx + dx, cy + dy, left, right);
+                    for (const std::uint8_t* table : tables) {
+                        if (!table) continue;
+                        bool match = true;
+                        for (int row = 0; match && row < kPbRows; ++row)
+                            match = read16(table + row * 2u) == pb_clamped(left[row], right[row]);
+                        if (!match) continue;
+                        std::copy_n(left, kPbRows, g_pb.left);
+                        std::copy_n(right, kPbRows, g_pb.right);
+                        g_pb.valid = true;
+                        return;
+                    }
+                }
+    }
+    if (std::getenv("MF_WIDESCREEN_TRACE"))
+        std::fprintf(stderr, "mf_widescreen: power bomb rows unmatched (size %d)\n", size);
+}
+
+// gba::g_ws_window_h_provider: WIN1 rows of the blast, unclamped.
+int pb_window_provider(int window, int screen_y, int native_start, int native_end,
+                       int* start, int* end) {
+    if (window != 1 || !g_pb.valid || screen_y < 0 || screen_y >= kPbRows) return 0;
+    for (const int d : {0, -1, 1}) {  // HBlank DMA may run a line apart
+        const int row = screen_y + d;
+        if (row < 0 || row >= kPbRows) continue;
+        const int left = g_pb.left[row], right = g_pb.right[row];
+        const int x1 = std::clamp(left, 0, kScreenW), x2 = std::clamp(right, 0, kScreenW);
+        if (x1 != native_start || (x1 > x2 ? kScreenW : x2) != native_end) continue;
+        if (left >= right) return 0;
+        *start = left;
+        *end = right;
+        return 1;
+    }
+    return 0;
+}
+
 void fail_closed() {
+    g_pb.valid = false;
     g_scene.valid = false;
     g_scene.hud_count = 0;
     g_scene.minimap_x = 214;
@@ -686,15 +809,32 @@ void mf_widescreen_set_rom(const std::uint8_t* rom, std::size_t size) {
     g_last_trace_status = -1;
     g_last_trace_reason.clear();
     g_last_mode_key = ~std::uint64_t{0};
+    g_pb_table = 0;
+    g_pb.valid = false;
     if (!rom || size < kCommonTilemapBytes) return;
+    if (kPbTableLiteral + 4u <= size) {
+        const std::uint32_t table = read32(rom + kPbTableLiteral);
+        const std::size_t at = table - 0x08000000u;
+        bool ok = table >= 0x08000000u && at + 161u * 4u <= size;
+        for (std::size_t i = 0; ok && i < 161u; ++i) {
+            const std::uint32_t rows = read32(rom + at + i * 4u);
+            ok = rows >= 0x08000000u && rows - 0x08000000u + (2u * i + 2u) * 4u <= size;
+        }
+        if (ok) g_pb_table = at;
+    }
 
     const bool usa_layout = mf_has_usa_coop_layout(rom, size);
+    // MARS seeds and romhacks of the USA game (game code AMTE): the render
+    // path must be the stock one.
     bool mars_layout = false;
-    if (!usa_layout && mf_is_mars_rom(rom, size)) {
+    if (!usa_layout && size >= 0xB0 && std::memcmp(rom + 0xAC, "AMTE", 4) == 0) {
         mars_layout = true;
         for (const auto& range : kRenderRanges) {
-            if (range.offset + range.size > size ||
-                gba::sha1(rom + range.offset, range.size).bytes != range.sha1) {
+            if (range.offset + range.size > size) { mars_layout = false; break; }
+            std::vector<std::uint8_t> code(rom + range.offset, rom + range.offset + range.size);
+            for (const std::uint16_t at : range.rom_pointers)
+                if (at + 4u <= code.size()) std::fill_n(code.begin() + at, 4, std::uint8_t{0});
+            if (gba::sha1(code.data(), code.size()).bytes != range.sha1) {
                 mars_layout = false;
                 break;
             }
@@ -730,7 +870,7 @@ void mf_widescreen_set_rom(const std::uint8_t* rom, std::size_t size) {
         g_common_tilemap_found = true;
     }
     std::fprintf(stderr, "mf_widescreen: %s layout, common tilemap %s\n",
-                 mars_layout ? "MARS" : "USA/Debug",
+                 !mars_layout ? "USA/Debug" : mf_is_mars_rom(rom, size) ? "MARS" : "USA-based hack",
                  g_common_tilemap_found ? "verified" : "unavailable");
 }
 
@@ -746,9 +886,12 @@ void mf_widescreen_register_bus(GbaBus* bus) {
 std::string mf_widescreen_debug_json() {
     char buf[256];
     std::snprintf(buf, sizeof(buf),
-        "{\"ok\":true,\"valid\":%d,\"pillarbox\":%d,\"authored\":%d,\"obj_clip\":%d,\"bg\":[",
+        "{\"ok\":true,\"valid\":%d,\"pillarbox\":%d,\"authored\":%d,\"obj_clip\":%d,"
+        "\"hud\":%u,\"hud0_x\":%d,\"minimap_x\":%d,\"bg\":[",
         g_scene.valid ? 1 : 0, gba::g_ws_pillarbox,
-        gba::g_ws_authored_margin_layers, gba::g_ws_obj_native_clip);
+        gba::g_ws_authored_margin_layers, gba::g_ws_obj_native_clip,
+        g_scene.hud_count, g_scene.hud_count ? g_scene.hud[0].x : 0,
+        g_scene.minimap_x);
     std::string out = buf;
     for (int i = 0; i < 4; ++i) {
         const auto& bg = g_scene.backgrounds[i];
@@ -775,6 +918,7 @@ void mf_widescreen_init(std::uint32_t, std::uint32_t) {
     gba::g_ws_tilemap_run = {&tilemap_provider, &tilemap_run_provider};
     gba::g_ws_obj_attr_x_provider = &hud_obj_x_provider;
     gba::g_ws_obj_x_provider = &wide_obj_x_provider;
+    gba::g_ws_window_h_provider = &pb_window_provider;
     fail_closed();
 }
 
@@ -907,6 +1051,7 @@ void mf_widescreen_frame(const gbarecomp::ExtendedViewFrameInfo* frame) {
     // be discarded by that native WINOUT mask. Unsupported scenes reset this.
     gba::g_ws_obj_margin_window_passthrough = 1;
     cache_hud(*bus, frame->extra_left, frame->extra_right, left_ok, right_ok);
+    pb_update(*bus);
     trace_status(1, area, room, scene == ScenePhase::kPlay
                                     ? "native tile parity"
                                     : "room transition");

@@ -290,3 +290,119 @@ note = "SamusFacingForeground: fast save loading hands control back on the first
 addr = 0x08008C90
 mode = "thumb"
 note = "SamusLoadingSaveGfx: fast save loading ends the save-load glow at once"
+
+# Q.O.L/Extras and Cheats (mf_extras.cpp, mf_solo.cpp). Solo only and off
+# unless the option is set; enabled from mf_solo_rom_init.
+[[mod_function_hook]]
+addr = 0x08087708
+mode = "thumb"
+note = "NewFileIntroHandler: Skip new-game intro on a Start press"
+
+[[mod_function_hook]]
+addr = 0x0800DD24
+mode = "thumb"
+note = "InGameHandler: infinite health/missiles/power bombs top-up (Cheats)"
+
+[[mod_function_hook]]
+addr = 0x08009790
+mode = "thumb"
+note = "SamusSetHurtPose: infinite health refills 0 energy before the death check"
+
+[[mod_function_hook]]
+addr = 0x08068660
+mode = "thumb"
+note = "InGameTimerUpdate: accurate clock replaces the body (60 frames a second)"
+
+[[mod_function_hook]]
+addr = 0x0800C134
+mode = "thumb"
+note = "SamusCheckPlayLowHealthSound: skipped with No low-health alarm"
+
+[[mod_function_hook]]
+addr = 0x0806E4BC
+mode = "thumb"
+note = "ColorFadingProcess: faster doors/elevators run each transition step twice (return trap 0x08000020, not listed)"
+
+[[mod_function_hook]]
+addr = 0x0806E3C0
+mode = "thumb"
+note = "ColorFadingReveal: faster doors/elevators run each fade-in step twice"
+
+[[mod_function_hook]]
+addr = 0x08007974
+mode = "thumb"
+note = "SamusUsingElevator: faster elevators double the ride speed"
+
+[[mod_function_hook]]
+addr = 0x08079AFC
+mode = "thumb"
+note = "NavigationConversationProcessText: fast message text primes the letter timer"
+
+[[mod_function_hook]]
+addr = 0x0807A0FC
+mode = "thumb"
+note = "Navigation pop-up text: fast message text primes the letter timer"
+
+# Heart-monitor radar (mf_radar.cpp), used by Roaming SA-X and Infection.
+[[mod_function_hook]]
+addr = 0x080719F8
+mode = "thumb"
+note = "HudDrawOam: radar appended after the HUD sprites (return trap 0x08000040, not listed)"
+
+[[mod_function_hook]]
+addr = 0x08000ADC
+mode = "thumb"
+note = "ResetFreeOam: radar steps aside for a frame whose sprites need its tiles"
+
+
+# Infection (mf_infection.cpp). Solo only and off unless the option is set;
+# enabled from mf_solo_rom_init. Return traps 0x08000050/0x08000060 are not listed.
+[[mod_function_hook]]
+addr = 0x08061938
+mode = "thumb"
+note = "XParasiteInit: X out of a destroyed enemy become chasers"
+
+[[mod_function_hook]]
+addr = 0x0801561C
+mode = "thumb"
+note = "XParasite: chasers turn back instead of flying off, set off sooner, random colours, freeze when shot"
+
+[[mod_function_hook]]
+addr = 0x08061DB0
+mode = "thumb"
+note = "XParasiteFlyingMovement: chasers ignore enemies and fly at Samus"
+
+[[mod_function_hook]]
+addr = 0x080610D8
+mode = "thumb"
+note = "XParasiteMove: faster X on Severe/Lethal"
+
+[[mod_function_hook]]
+addr = 0x080123C4
+mode = "thumb"
+note = "SpriteUtilRefillSamus: absorbed chasers infect instead of refilling (SamusAbsorbX only)"
+
+[[mod_function_hook]]
+addr = 0x080820EC
+mode = "thumb"
+note = "ProjectileCallLoadGraphicsAndClearProjectiles: Charge Beam on before beam graphics load"
+
+[[mod_function_hook]]
+addr = 0x08083044
+mode = "thumb"
+note = "ProjectileGetSpriteWeakness: charged shots break Core-X shells"
+
+[[mod_function_hook]]
+addr = 0x08084CAC
+mode = "thumb"
+note = "SetSpriteFlashTimer_Beams_Bombs: a shot freezes a chasing X"
+
+[[mod_function_hook]]
+addr = 0x08084CC8
+mode = "thumb"
+note = "SetSpriteFlashTimer_ChargeBeam: a shot freezes a chasing X"
+
+[[mod_function_hook]]
+addr = 0x08084CE4
+mode = "thumb"
+note = "SetSpriteFlashTimer_Missiles: a shot freezes a chasing X"

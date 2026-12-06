@@ -4,6 +4,8 @@
 // raises, so the console halts forever. Everything here is a data patch that
 // the game reads at run time (jump table, message
 // strings, message pointers, the compressed OBJ sheet). No code bytes change.
+// Hacks of the USA game that keep the stock pause menu get it too: the
+// messages and the sheet are found through the game's own pointers.
 
 #include "mf_quit.h"
 
@@ -20,56 +22,71 @@ namespace {
 
 struct Range { std::uint32_t offset, size; const char* sha1; };
 
-// Every byte range the replacement depends on or overwrites, hashed from the
-// stock USA cartridge (SHA-1 ca33f4348c2c05dd330d37b97e2c5a69531dfe87).
+// The code and tables the prompt runs through, hashed from the stock USA
+// cartridge (SHA-1 ca33f4348c2c05dd330d37b97e2c5a69531dfe87). Hacks of the USA
+// game that keep the stock pause menu leave these alone even when they move
+// or restyle its data; MARS "Warp" changes them and is left alone.
 constexpr Range kStockSleep[] = {
     {0x0770B4, 0x1BC,  "714f0d8186ab719d385837ae082282261b255771"}, // PauseScreenCallCurrentHandler
     {0x07B9F0, 0x200,  "a8085f4836564a331909be4efa43f2d09e1931aa"}, // ProcessEasySleepText
     {0x07ED20, 0x184,  "c7cf5ce0bb68b3653bf4f78e9d252f15b8b679d8"}, // EasySleepMenuHandler + pools
-    {0x076B10, 0x4,    "06e56d60b9aca8e674df836066c80ad7bc3c3ab4"}, // literal -> OBJ sheet
-    {0x56F71C, 0x3530, "14a8093d39fe15172fd1a0aa011862a8d265d14a"}, // pause_screen/obj.gfx.lz
     {0x566492, 0x38,   "e5eee73a2fec7df9927b83b51cfe2bbd9455e95b"}, // SleepButton OAM frames
     {0x5665A2, 0x1C,   "92aede03f6d5195e59a60d345b1dfc86a19b746a"}, // SleepButtonSelected OAM
     {0x567048, 0x38,   "3555909ebb7f1f07fe50df90b62c65c6514ee4de"}, // SleepButton FrameData
     {0x5670B8, 0x28,   "1d33b8819b1297c7330d8acc21c48fc6dbb4e102"}, // Selected FrameData
     {0x79BF68, 0x8,    "18e63a5a1c61390cd30a96140c7777061624a705"}, // OAM table entries
     {0x79CDF4, 0x1C,   "68c321f30e078edbf89e7a12ab0cbb38defdc7b5"}, // message table array
-    {0x79C674, 0x8,    "7fd605d68b5211de453bfcc27336476ba9cc6f0f"}, // msg45/46 ptrs, Japanese
-    {0x79C79C, 0x8,    "2edf0b2b5fbed240b2826177b62f10e3f72f1bf9"}, //   Hiragana
-    {0x79C8C4, 0x8,    "f7543d892b4c0b0bc890902260c4ea4628c44f5a"}, //   English
-    {0x79C9EC, 0x8,    "d6fd644a414e8baec388b080fa885f7f2615bd6e"}, //   German
-    {0x79CB14, 0x8,    "aab791c004616bf9eb19106c18811af9a7ce6ccb"}, //   French
-    {0x79CC3C, 0x8,    "ad2814fa93a7f1d34da8aa747c06a953a29cc08a"}, //   Italian
-    {0x79CD64, 0x8,    "91cc3b9ae0d15703c0b2940f72db08da6fe7eb39"}, //   Spanish
-    {0x6B5A18, 0x60,   "dcb847176baa96c8b7701f0b4e7db6b019bc9d4b"}, // English msg45
-    {0x6B5A78, 0x72,   "55c4a34848c9f1b1524c222e8dddb3c08fe437a6"}, // English msg46
-    {0x576234, 0x4A0,  "6f9fd44a1f420a940789828470e4e486eef81b37"}, // glyph widths (read for centring)
     // The code that makes the prompt reachable: the map's L press and the
     // prompt's init/quit. A hack that repurposes L must not get a QUIT label.
     {0x07552C, 0x214,  "52d513cf0375c494186fc4c2d1b62bc8fc604289"}, // PauseScreenMapHandler
     {0x077500, 0x220,  "690b06e8503602201754b4d736235b1d2cd8037a"}, // PauseScreenEasySleepMenuInit
     {0x077720, 0x120,  "b4bfca638083e56301d01f79ad306912e981eba3"}, // PauseScreenEasySleepMenuQuit
 };
-// The glyph bitmaps (0x682FAC) are read by the game but deliberately not
-// gated: a restyled font that keeps the stock widths renders the new text too.
+// The data is followed rather than hashed: the message pointers, the OBJ
+// sheet literal and the glyph widths. The glyph bitmaps (0x682FAC) are read
+// by the game but not checked: a restyled font renders the new text too.
 
+constexpr std::uint32_t kRomBase = 0x08000000;
 constexpr std::uint32_t kCharWidths = 0x576234;   // sCharacterWidths[1184]
 constexpr std::uint32_t kCase3Entry = 0x07ED54;   // jump table slot, case 3
 constexpr std::uint32_t kCase3Stock = 0x0807EDFE; // toggles forced blank, -> case 4 = Stop
 constexpr std::uint32_t kReturnTrue = 0x0807ED72; // movs r7,#1 -> close the prompt
-constexpr std::uint32_t kMsg45 = 0x6B5A18, kMsg45Cap = 0x60;
-constexpr std::uint32_t kMsg46 = 0x6B5A78, kMsg46Cap = 0x72;
-constexpr std::uint32_t kMessagePointers[] = {
-    0x79C674, 0x79C79C, 0x79C8C4, 0x79C9EC, 0x79CB14, 0x79CC3C, 0x79CD64};
-constexpr std::uint32_t kObjSheet = 0x56F71C, kObjSheetCap = 0x3530;
+constexpr std::uint32_t kMessageTables = 0x79CDF4; // one table per language
+constexpr unsigned kLanguages = 7;                 // Japanese, Hiragana, English, ...
+constexpr unsigned kEnglish = 2;
+constexpr unsigned kSleepMessage = 45;             // 45 and 46 are the prompt
+constexpr std::uint32_t kObjSheetLiteral = 0x076B10; // -> pause_screen/obj.gfx.lz
 constexpr std::uint32_t kObjSheetSize = 0x8000;
-constexpr unsigned kButtonTile = 0x37B;
+constexpr unsigned kButtonTile = 0x37B;            // the 40x8 SLEEP button
+constexpr unsigned kButtonTiles = 5;
+constexpr const char* kStockButtonSha1 = "66b7b306bd00382045bada3db3ae77661a5d12d2";
 constexpr unsigned kLinePixels = 224;
 
 bool g_active = false;
 
+std::uint32_t get32(std::span<const std::uint8_t> rom, std::size_t at) {
+    return rom[at] | (rom[at + 1] << 8) | (rom[at + 2] << 16) |
+           (std::uint32_t(rom[at + 3]) << 24);
+}
+
 void put32(std::span<std::uint8_t> rom, std::uint32_t at, std::uint32_t v) {
     for (unsigned i = 0; i < 4; ++i) rom[at + i] = std::uint8_t(v >> (8 * i));
+}
+
+// The image offset a ROM pointer names, if `need` bytes fit there.
+bool rom_offset(std::span<const std::uint8_t> rom, std::uint32_t pointer,
+                std::size_t need, std::size_t* offset) {
+    if (pointer < kRomBase || pointer - kRomBase + need > rom.size()) return false;
+    *offset = pointer - kRomBase;
+    return true;
+}
+
+// Bytes from a message's start through its 0xFF00 terminator; 0 if none.
+std::size_t message_bytes(std::span<const std::uint8_t> rom, std::size_t at) {
+    if (at & 1) return 0;
+    for (std::size_t n = 0; n < 0x400 && at + n + 2 <= rom.size(); n += 2)
+        if (rom[at + n] == 0x00 && rom[at + n + 1] == 0xFF) return n + 2;
+    return 0;
 }
 
 std::uint16_t glyph(char c) {
@@ -84,7 +101,11 @@ std::uint16_t glyph(char c) {
 bool append_line(std::span<const std::uint8_t> rom, const char* text,
                  std::vector<std::uint16_t>& out) {
     unsigned width = 0;
-    for (const char* c = text; *c; ++c) width += rom[kCharWidths + glyph(*c)];
+    for (const char* c = text; *c; ++c) {
+        const unsigned w = rom[kCharWidths + glyph(*c)];
+        if (w == 0 || w > 16) return false; // not a width table
+        width += w;
+    }
     if (width > kLinePixels) return false;
     if (const unsigned indent = (kLinePixels - width) / 2)
         out.push_back(std::uint16_t(0x8000u | indent));
@@ -93,7 +114,7 @@ bool append_line(std::span<const std::uint8_t> rom, const char* text,
 }
 
 bool encode_message(std::span<const std::uint8_t> rom, const char* first,
-                    const char* second, std::uint32_t capacity,
+                    const char* second, std::size_t capacity,
                     std::vector<std::uint8_t>& bytes) {
     std::vector<std::uint16_t> words;
     if (!append_line(rom, first, words)) return false;
@@ -109,8 +130,9 @@ bool encode_message(std::span<const std::uint8_t> rom, const char* first,
     return true;
 }
 
+// `used` (optional) receives the length of the compressed stream.
 bool lz77_decompress(const std::uint8_t* in, std::size_t size,
-                     std::vector<std::uint8_t>& out) {
+                     std::vector<std::uint8_t>& out, std::size_t* used = nullptr) {
     if (size < 4 || in[0] != 0x10) return false;
     const std::size_t want = in[1] | (in[2] << 8) | (in[3] << 16);
     std::size_t at = 4;
@@ -134,6 +156,7 @@ bool lz77_decompress(const std::uint8_t* in, std::size_t size,
                 out.push_back(out[out.size() - distance]);
         }
     }
+    if (used) *used = at;
     return true;
 }
 
@@ -223,53 +246,90 @@ bool mf_quit_patch_active() { return g_active; }
 bool mf_apply_quit_patch(std::uint8_t* image, std::size_t size, bool coop) {
     const std::span<std::uint8_t> rom(image, image ? size : 0);
     g_active = false;
+    const auto refuse = [](const char* why, std::size_t at) {
+        std::fprintf(stderr, "mf_quit: %s (0x%06X); pause menu left unchanged\n",
+                     why, unsigned(at));
+        return false;
+    };
     for (const auto& range : kStockSleep) {
         if (std::size_t(range.offset) + range.size > rom.size() ||
-            gba::sha1(rom.data() + range.offset, range.size).hex() != range.sha1) {
-            std::fprintf(stderr, "mf_quit: stock Sleep option not present "
-                         "(range 0x%06X differs); pause menu left unchanged\n",
-                         unsigned(range.offset));
-            return false;
-        }
+            gba::sha1(rom.data() + range.offset, range.size).hex() != range.sha1)
+            return refuse("stock Sleep option not present: range differs", range.offset);
     }
+    if (rom.size() < kCharWidths + 0x4A0) return refuse("no glyph widths", kCharWidths);
+
+    // Each language's pointers to the two prompt messages.
+    std::size_t slots[kLanguages] = {};
+    for (unsigned language = 0; language < kLanguages; ++language) {
+        std::size_t table = 0, text = 0;
+        const std::size_t entry = kMessageTables + 4 * language;
+        if (!rom_offset(rom, get32(rom, entry), 4 * (kSleepMessage + 2), &table))
+            return refuse("message table outside the ROM", entry);
+        slots[language] = table + 4 * kSleepMessage;
+        for (unsigned i = 0; i < 2; ++i)
+            if (!rom_offset(rom, get32(rom, slots[language] + 4 * i), 2, &text) ||
+                !message_bytes(rom, text))
+                return refuse("Sleep message not found", slots[language] + 4 * i);
+    }
+    // The new text goes where the English messages are; every language then
+    // points at it.
+    std::size_t text_at[2] = {}, text_cap[2] = {};
+    for (unsigned i = 0; i < 2; ++i) {
+        rom_offset(rom, get32(rom, slots[kEnglish] + 4 * i), 2, &text_at[i]);
+        text_cap[i] = message_bytes(rom, text_at[i]);
+    }
+
     // Build every replacement first so a failure leaves the image untouched.
     std::vector<std::uint8_t> msg45, msg46, sheet;
     const bool text_ok = coop
         ? encode_message(rom, "Quit Game?", "The shared game is saved",
-                         kMsg45Cap, msg45) &&
+                         text_cap[0], msg45) &&
           encode_message(rom, "and the session ends", "for all players.",
-                         kMsg46Cap, msg46)
+                         text_cap[1], msg46)
         : encode_message(rom, "Quit Game?", "The game will close.",
-                         kMsg45Cap, msg45) &&
+                         text_cap[0], msg45) &&
           encode_message(rom, "Progress since your last", "save will be lost.",
-                         kMsg46Cap, msg46);
-    if (!text_ok || !lz77_decompress(rom.data() + kObjSheet, kObjSheetCap, sheet) ||
+                         text_cap[1], msg46);
+    if (!text_ok) return refuse("Quit text does not fit the Sleep messages", text_at[0]);
+
+    // The SLEEP button is relabelled only while it is the stock picture and
+    // the recompressed sheet fits where the old one was. Otherwise the button
+    // keeps its picture and the prompt still quits.
+    std::size_t sheet_at = 0, sheet_used = 0;
+    std::vector<std::uint8_t> packed;
+    const char* button = "relabelled";
+    if (!rom_offset(rom, get32(rom, kObjSheetLiteral), 4, &sheet_at) ||
+        !lz77_decompress(rom.data() + sheet_at, rom.size() - sheet_at, sheet, &sheet_used) ||
         sheet.size() != kObjSheetSize) {
-        std::fprintf(stderr, "mf_quit: could not build replacement assets\n");
-        return false;
-    }
-    paint_button(sheet);
-    const auto packed = lz77_compress(sheet);
-    std::vector<std::uint8_t> check;
-    if (packed.size() > kObjSheetCap ||
-        !lz77_decompress(packed.data(), packed.size(), check) || check != sheet) {
-        std::fprintf(stderr, "mf_quit: button sheet does not fit (%zu bytes)\n",
-                     packed.size());
-        return false;
+        button = "kept (pause sheet not found)";
+    } else if (gba::sha1(sheet.data() + kButtonTile * 32, kButtonTiles * 32).hex() !=
+               kStockButtonSha1) {
+        button = "kept (restyled by this ROM)";
+    } else {
+        paint_button(sheet);
+        packed = lz77_compress(sheet);
+        std::vector<std::uint8_t> check;
+        if (packed.size() > sheet_used ||
+            !lz77_decompress(packed.data(), packed.size(), check) || check != sheet) {
+            button = "kept (sheet does not fit)";
+            packed.clear();
+        }
     }
     if (rom[kCase3Entry] != std::uint8_t(kCase3Stock)) return false;
 
     put32(rom, kCase3Entry, kReturnTrue);
-    std::copy(msg45.begin(), msg45.end(), rom.begin() + kMsg45);
-    std::copy(msg46.begin(), msg46.end(), rom.begin() + kMsg46);
-    for (const auto pointer : kMessagePointers) {
-        put32(rom, pointer, 0x08000000 + kMsg45);
-        put32(rom, pointer + 4, 0x08000000 + kMsg46);
+    std::copy(msg45.begin(), msg45.end(), rom.begin() + text_at[0]);
+    std::copy(msg46.begin(), msg46.end(), rom.begin() + text_at[1]);
+    for (const std::size_t slot : slots) {
+        put32(rom, std::uint32_t(slot), kRomBase + std::uint32_t(text_at[0]));
+        put32(rom, std::uint32_t(slot + 4), kRomBase + std::uint32_t(text_at[1]));
     }
-    std::fill_n(rom.begin() + kObjSheet, kObjSheetCap, std::uint8_t{0});
-    std::copy(packed.begin(), packed.end(), rom.begin() + kObjSheet);
-    std::fprintf(stderr, "mf_quit: Sleep replaced with Quit%s (sheet %zu/%u bytes)\n",
-                 coop ? " (co-op)" : "", packed.size(), unsigned(kObjSheetCap));
+    if (!packed.empty()) {
+        std::fill_n(rom.begin() + sheet_at, sheet_used, std::uint8_t{0});
+        std::copy(packed.begin(), packed.end(), rom.begin() + sheet_at);
+    }
+    std::fprintf(stderr, "mf_quit: Sleep replaced with Quit%s; button %s\n",
+                 coop ? " (co-op)" : "", button);
     g_active = true;
     return true;
 }

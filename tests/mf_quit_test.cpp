@@ -3,6 +3,7 @@
 // Usage: mf_quit_tests <stock USA ROM> [MARS ROM]
 #include "mf_quit.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -66,6 +67,54 @@ void stock_patch(const std::vector<std::uint8_t>& stock, bool coop) {
     CHECK(!mf_apply_quit_patch(rom.data(), rom.size(), coop));
     CHECK(!mf_quit_patch_active());
     CHECK(rom == once);
+}
+
+void write32(std::vector<std::uint8_t>& rom, std::uint32_t at, std::uint32_t v) {
+    for (unsigned i = 0; i < 4; ++i) rom[at + i] = std::uint8_t(v >> (8 * i));
+}
+
+// A hack that moved the English messages and the OBJ sheet past 8 MiB: the
+// patch follows the pointers and writes there.
+void relocated(const std::vector<std::uint8_t>& stock) {
+    auto rom = stock;
+    rom.resize(0x1000000, 0xFF);
+    constexpr std::uint32_t kText = 0x900000, kSheet = 0xA00000;
+    std::copy_n(stock.begin() + 0x6B5A18, 0x60, rom.begin() + kText);
+    std::copy_n(stock.begin() + 0x6B5A78, 0x72, rom.begin() + kText + 0x60);
+    write32(rom, 0x79C8C4, 0x08000000 + kText);
+    write32(rom, 0x79C8C8, 0x08000000 + kText + 0x60);
+    std::copy_n(stock.begin() + 0x56F71C, 0x3530, rom.begin() + kSheet);
+    write32(rom, 0x076B10, 0x08000000 + kSheet);
+    const auto before = rom;
+    CHECK(mf_apply_quit_patch(rom.data(), rom.size(), false));
+    for (std::uint32_t pointer : {0x79C674u, 0x79C79Cu, 0x79C8C4u, 0x79C9ECu,
+                                  0x79CB14u, 0x79CC3Cu, 0x79CD64u}) {
+        CHECK(read32(rom, pointer) == 0x08000000 + kText);
+        CHECK(read32(rom, pointer + 4) == 0x08000000 + kText + 0x60);
+    }
+    CHECK(!std::equal(rom.begin() + kText, rom.begin() + kText + 0x60, before.begin() + kText));
+    CHECK(!std::equal(rom.begin() + kSheet, rom.begin() + kSheet + 0x3530, before.begin() + kSheet));
+    // The stock locations the hack no longer uses are not touched.
+    CHECK(std::equal(rom.begin() + 0x6B5A18, rom.begin() + 0x6B5AEA, before.begin() + 0x6B5A18));
+    CHECK(std::equal(rom.begin() + 0x56F71C, rom.begin() + 0x56F71C + 0x3530, before.begin() + 0x56F71C));
+}
+
+// A restyled button keeps its picture; the prompt is still patched.
+void restyled_button(const std::vector<std::uint8_t>& stock) {
+    auto rom = stock;
+    // Another tile sheet entirely: a 0x8000-byte all-zero LZ77 stream.
+    std::vector<std::uint8_t> blank{0x10, 0x00, 0x80, 0x00, 0x7F, 0x00};
+    for (unsigned i = 0; i < 7; ++i) blank.insert(blank.end(), {0xF0, 0x00});
+    while (blank.size() < 0x1000) {
+        blank.push_back(0xFF);
+        for (unsigned i = 0; i < 8; ++i) blank.insert(blank.end(), {0xF0, 0x00});
+    }
+    std::copy(blank.begin(), blank.end(), rom.begin() + 0x56F71C);
+    const auto before = rom;
+    CHECK(mf_apply_quit_patch(rom.data(), rom.size(), false));
+    CHECK(mf_quit_patch_active());
+    CHECK(std::equal(rom.begin() + 0x56F71C, rom.begin() + 0x56F71C + 0x3530, before.begin() + 0x56F71C));
+    CHECK(read32(rom, 0x07ED54) == 0x0807ED72);
 }
 
 void untouched(std::vector<std::uint8_t> rom) {
@@ -145,9 +194,16 @@ int main(int argc, char** argv) {
     CHECK(mf_apply_quit_patch(padded.data(), padded.size(), false));
 
     untouched(std::vector<std::uint8_t>(stock.begin(), stock.begin() + 0x400000));
-    auto relabelled = stock; // any change inside a gated range refuses
-    relabelled[0x6B5A20] ^= 1;
-    untouched(relabelled);
+    auto map_changed = stock; // a change to the prompt's code refuses
+    map_changed[0x07560C] ^= 1;
+    untouched(map_changed);
+
+    auto reworded = stock; // a hack's own Sleep text is replaced
+    reworded[0x6B5A20] ^= 1;
+    CHECK(mf_apply_quit_patch(reworded.data(), reworded.size(), false));
+
+    relocated(stock);
+    restyled_button(stock);
     if (argc > 2) untouched(load(argv[2])); // MARS: "Warp" stays
 
     prompt_detector(stock);

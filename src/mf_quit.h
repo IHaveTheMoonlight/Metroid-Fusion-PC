@@ -5,8 +5,10 @@
 #include <cstdint>
 
 // Patches the guest-visible ROM image. All-or-nothing: nothing is written
-// unless every range the replacement depends on or overwrites still matches the
-// stock USA cartridge (so MARS "Warp" and unknown hacks are left alone).
+// unless the prompt's code still matches the stock USA cartridge (so MARS
+// "Warp" and hacks that change the pause menu are left alone). The messages
+// and the button sheet are found through the game's pointers, so hacks that
+// move or restyle them are patched too; a restyled button keeps its picture.
 // Call only after every identity hash of the image has been computed.
 // Patches in place; the image is never resized or moved.
 bool mf_apply_quit_patch(std::uint8_t* rom, std::size_t size, bool coop);

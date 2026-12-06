@@ -34,11 +34,11 @@ The results below describe the native and hybrid builds before 1.3.0.
 | Save states | **Implemented** | Nine slots, F1–F9 load / Shift+F1–F9 save. Basic runs are clean; long-session state coverage is not exhaustive. |
 | Netplay, direct | **Pass** | Two Windows builds under Wine, 600 ticks, delay-sync/rollback; both report `netplay agreed tick=600` and identical 1,337,220-byte paired checkpoints. |
 | Netplay through relay | **Pass** | Two-, three- and four-player Linux engine instances through the site's `mf_online` relay module, 300 ticks each, identical paired files. Four Windows builds under Wine also completed a 120-tick four-seat match with identical 1,753,062-byte checkpoints. Mixed native/16:9 peers and four-seat 16:9 matches also produced identical checkpoints. |
-| Widescreen | **Pass** | Fixed 284×160 and adaptive views up to 304px for USA, one-byte Debug and verified MARS layouts. Native mode is byte-identical and guest state is unchanged; wide mode intentionally relocates validated HUD OAM. BG3's stock priority-3 back layer is authenticated. Ordinary OBJ margins bypass Fusion's native WINOUT only for sprites crossing a native edge. Room transitions rebuild margins every frame from live guest state, covering fade-out, door tunnel and fade-in without stale maps or black side bars. Water/fog BG0 hardware rings wrap immediately. Menus and unknown layouts pillarbox. Mixed native/adaptive relay checkpoints are identical. |
+| Widescreen | **Pass** | Fixed 284×160 and adaptive views up to 304px for USA, one-byte Debug and verified MARS layouts, and USA-based hacks whose render path matches stock (ROM-pointer literals masked). Native mode is byte-identical and guest state is unchanged; wide mode intentionally relocates validated HUD OAM. BG3's stock priority-3 back layer is authenticated. Ordinary OBJ margins bypass Fusion's native WINOUT only for sprites crossing a native edge. Room transitions rebuild margins every frame from live guest state, covering fade-out, door tunnel and fade-in without stale maps or black side bars. Water/fog BG0 hardware rings wrap immediately. Menus and unknown layouts pillarbox. Mixed native/adaptive relay checkpoints are identical. |
 | Online auth / lobby | **Implemented** | uwucammie device-code endpoints, `/api/mf/auth`, room create/join/ready/start/leave and UDP relay are deployed. The relay UDP range answered an external packet on the VPS. A full real-account sign-in still needs a player account. |
 | Full game | **Not tested** | No complete route through all sectors, bosses and the ending. |
 | Audio | **Implemented** | The mixer and sound code are native. The former door/pause pop was HLE BIOS calls coalescing the sound driver's DMA2 IRQs; IRQs are now delivered during long HLE SWIs. A scripted sweep of 19 room loads plus pause cycles shows no sound-DMA counter drift and no corrupted FIFO B frames (162 before). Host output is unfiltered again. Long-session music and every SFX are still not exhaustively tested. |
-| Pause menu Quit | **Pass** | On the stock USA image (and byte-compatible Debug/padded images) Sleep is replaced by Quit through a gated, all-or-nothing data patch applied after identity hashing. Solo Yes exits with the normal save flush; No/B/L/R are unchanged. Co-op Yes maps to Save and leave and was checked for both seats, through a lagged relay with 436 rollback frames, and on resume. MARS is byte-identical and keeps Warp. Players already frozen by the old Sleep in a saved co-op campaign stay frozen. |
+| Pause menu Quit | **Pass** | On the stock USA image (and byte-compatible Debug/padded images) Sleep is replaced by Quit through a gated, all-or-nothing data patch applied after identity hashing. Solo Yes exits with the normal save flush; No/B/L/R are unchanged. Co-op Yes maps to Save and leave and was checked for both seats, through a lagged relay with 436 rollback frames, and on resume. MARS is byte-identical and keeps Warp. Hacks of the USA ROM get it when the prompt's code is stock: the English Sleep messages, the per-language pointers and the OBJ sheet are followed through the game's pointers (Special Edition and the 32 MiB TX-267 both pass), and a restyled SLEEP button keeps its picture. Players already frozen by the old Sleep in a saved co-op campaign stay frozen. |
 
 ## Performance
 
@@ -62,7 +62,12 @@ The results below describe the native and hybrid builds before 1.3.0.
 ## Known limitations
 
 - The original USA ROM and randomizer seeds using the MARS 0.18.1 USA patch
-  layout support campaign co-op. Other recognized GBA ROMs use solo hybrid mode.
+  layout support campaign co-op, as do USA-based romhacks that keep the stock
+  save-slot table and header (retail progress sharing; Special Edition and
+  TX-267 loopback sessions stay in sync). Other recognized GBA ROMs use solo hybrid mode.
+- Hacks of the Japanese ROM (game code AMTJ) run in solo hybrid mode with
+  every Fusion option off except the Debug menu cheat (the options are written
+  against the USA code). The launcher still letters itself in their font.
 - Full-game compatibility is unknown. Later rooms, bosses, transitions and the
   ending are untested. The fog/HUD fixes are qualified with real ROM assets and
   synthetic live-memory/PPU fixtures; no complete gameplay save was available

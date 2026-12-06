@@ -18,6 +18,13 @@
 //   * UpdateAudio - the game's per-frame sequencer. Detection and muting run
 //                   at its entry, before the first notes of a new sound are
 //                   keyed, so the original never leaks for a frame.
+// Music / sound effect levels: a third observational hook, on the routine
+// that turns a track's VOL and volume scale into channel volumes (unk_491c),
+// scales the volume scale by the Music or Sound effects level just before the
+// game reads it. The game's own value is remembered, so its fades, the lowered
+// music during navigation dialogue and the overlay's muting keep working; a
+// level of 100 writes the game's value back and stops touching the track.
+//
 // The hooks are enabled from the solo audio mix callback, which netplay never
 // calls, so rollback sessions keep untouched guest audio state. Without the
 // hooks (or if UpdateAudio did not run) the mix callback does the same pass.
@@ -38,6 +45,7 @@
 #include "mf_music.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -85,6 +93,7 @@ constexpr uint32_t kSoundPlayEntriesPool = 0x08002734;     // SoundPlay() litera
 constexpr uint32_t kSoundEntryStride = 8;
 constexpr uint32_t kInitTrack = 0x080045A8;         // InitTrack(pTrack, pHeader)
 constexpr uint32_t kUpdateAudio = 0x080047A8;       // per-frame sequencer
+constexpr uint32_t kTrackVolumePan = 0x0800491C;    // unk_491c(pVariables)
 
 // struct TrackData
 constexpr uint32_t kTrackFlags = 0x00;
@@ -422,6 +431,13 @@ void set_player_scale(uint32_t track, uint8_t scale) {
 
 // --- Voices -------------------------------------------------------------------
 
+// Replacement music is mastered for full scale but sits under the game's own
+// mix, which leaves it sounding quiet next to the cartridge's sound effects;
+// it gets this much extra gain (about +3.5 dB). Peaks past kSoftKnee are
+// rounded off instead of clipping hard.
+constexpr float kReplacementMusicGain = 1.5f;
+constexpr float kSoftKnee = 24576.0f;
+
 struct Voice {
     int id = -1;
     std::string path;
@@ -451,6 +467,58 @@ struct StartEvent {
 };
 
 Player g_players[kPlayers];
+
+// --- Music / sound effect levels ---------------------------------------------
+std::atomic<int> g_level_music{100};
+std::atomic<int> g_level_sfx{100};
+std::atomic<int> g_level_generation{0};
+int g_level_applied = 0;
+// Whether each player is playing a song (else a sound effect).
+bool g_player_is_music[kPlayers] = {true, true, false, false, false, false, false, true};
+
+struct ScaleRecord {
+    uint8_t game;     // the value the game set
+    uint8_t written;  // what we replaced it with
+};
+std::unordered_map<uint32_t, ScaleRecord> g_scale_records;
+
+int level_for_player(int p) {
+    return g_player_is_music[p] ? g_level_music.load() : g_level_sfx.load();
+}
+
+uint8_t scaled(int value, int level) {
+    return static_cast<uint8_t>((value * level + 50) / 100);
+}
+
+// Player whose TrackVariables array holds `variables`, or -1.
+int player_of_variables(uint32_t variables) {
+    for (int p = 0; p < kPlayers; ++p) {
+        const uint32_t track = track_data(p);
+        if (!in_iwram(track)) continue;
+        const uint32_t base = bus_read_u32(track + kTrackVariables);
+        const uint32_t n = std::min<uint32_t>(bus_read_u8(track + kTrackAmount), 16);
+        if (variables >= base && variables < base + n * kTrackVariablesStride &&
+            (variables - base) % kTrackVariablesStride == 0)
+            return p;
+    }
+    return -1;
+}
+
+// Asks the game to recompute every track's channel volumes (after a level
+// change), which runs the volume hook below.
+void request_volume_recompute() {
+    for (int p = 0; p < kPlayers; ++p) {
+        const uint32_t track = track_data(p);
+        if (!in_iwram(track)) continue;
+        const uint32_t variables = bus_read_u32(track + kTrackVariables);
+        if (!in_iwram(variables)) continue;
+        const int n = std::min<int>(bus_read_u8(track + kTrackAmount), 16);
+        for (int i = 0; i < n; ++i) {
+            const uint32_t v = variables + static_cast<uint32_t>(i) * kTrackVariablesStride;
+            bus_write_u8(v + kVarFlags, static_cast<uint8_t>(bus_read_u8(v + kVarFlags) | 4u));
+        }
+    }
+}
 std::vector<Voice> g_tails;          // one-shots finishing / loops releasing
 std::vector<StartEvent> g_starts;    // InitTrack calls since the last pass
 bool g_update_since_mix = false;
@@ -594,9 +662,13 @@ bool mix_voice(Voice& v, int16_t* samples, std::size_t frames) {
         const std::size_t j = (i + 1 < pcm.size()) ? i + 1 : (v.loop ? 0 : i);
         const double frac = v.cursor - static_cast<double>(i);
         const double s = pcm[i] + (pcm[j] - pcm[i]) * frac;
-        const int32_t mixed = static_cast<int32_t>(samples[n]) +
-                              static_cast<int32_t>(s * v.gain * v.level);
-        samples[n] = static_cast<int16_t>(std::clamp(mixed, -32768, 32767));
+        float mixed = static_cast<float>(samples[n]) + static_cast<float>(s) * v.gain * v.level;
+        const float over = std::fabs(mixed) - kSoftKnee;
+        if (over > 0.0f) {
+            const float room = 32767.0f - kSoftKnee;
+            mixed = std::copysign(kSoftKnee + over / (1.0f + over / room), mixed);
+        }
+        samples[n] = static_cast<int16_t>(std::clamp(mixed, -32768.0f, 32767.0f));
         v.cursor += v.step;
     }
     return true;
@@ -619,6 +691,11 @@ bool consume_start(uint32_t track, uint32_t header) {
 // When `mutate_guest` is false (netplay), no guest memory is ever written;
 // replaced tracks are muted strictly on the host shadow audio path.
 void update_from_guest(bool mutate_guest) {
+    const int generation = g_level_generation.load();
+    if (generation != g_level_applied) {
+        g_level_applied = generation;
+        request_volume_recompute();
+    }
     const bool lowered =
         (bus_read_u8(kMusicInfo + kMusicInfoVolumeDown) & 0x80) != 0;
     bool any_muted = false;
@@ -637,6 +714,7 @@ void update_from_guest(bool mutate_guest) {
             (lowered && is_music_player(p)) ? kScaleLowered : kScaleNormal;
 
         const int id = playing ? resolve_sound(p, header) : -1;
+        if (playing) g_player_is_music[p] = id >= 0 ? id < 100 : p < 2;
         const char* path = id >= 0 ? mf_music_track_path(id) : nullptr;
         const bool replaced = path && path[0];
         Voice& v = player.voice;
@@ -673,7 +751,8 @@ void update_from_guest(bool mutate_guest) {
             level = static_cast<float>(bus_read_u16(track + kTrackVolume)) / 65535.0f;
         if (lowered && is_music_player(p))
             level *= static_cast<float>(kScaleLowered) / kScaleNormal;
-        v.level = level;
+        v.level = level * static_cast<float>(level_for_player(p)) / 100.0f;
+        if (g_player_is_music[p]) v.level *= kReplacementMusicGain;
 
         // A replacement jingle that already finished: bring the room music
         // back now instead of after the original jingle's length (solo only;
@@ -693,6 +772,36 @@ void update_from_guest(bool mutate_guest) {
         if (++it->age > 2) it = g_starts.erase(it);
         else ++it;
     }
+}
+
+// unk_491c entry: scale the track's volume scale by the player's level.
+int track_volume_hook(uint32_t, int, ArmCpuState* cpu) {
+    if (!cpu) return 0;
+    const uint32_t v = cpu->R[0];
+    if (!in_iwram(v)) return 0;
+    const int p = player_of_variables(v);
+    if (p < 0) return 0;
+    const int level = level_for_player(p);
+    const uint8_t now = bus_read_u8(v + kVarScale);
+    auto it = g_scale_records.find(v);
+    uint8_t game = now;
+    if (it != g_scale_records.end() && it->second.written == now) {
+        game = it->second.game;
+    } else if (it == g_scale_records.end() && level < 100) {
+        // No record (a state was just loaded): a value that is exactly a
+        // scaled normal or lowered scale is taken to be one.
+        if (now != kScaleNormal && now == scaled(kScaleNormal, level)) game = kScaleNormal;
+        else if (now != kScaleLowered && now == scaled(kScaleLowered, level)) game = kScaleLowered;
+    }
+    if (level >= 100) {
+        if (game != now) bus_write_u8(v + kVarScale, game);
+        if (it != g_scale_records.end()) g_scale_records.erase(it);
+        return 0;
+    }
+    const uint8_t target = scaled(game, level);
+    if (target != now) bus_write_u8(v + kVarScale, target);
+    g_scale_records[v] = {game, target};
+    return 0;  // the guest computes the channel volumes from the scaled value
 }
 
 int init_track_hook(uint32_t, int, ArmCpuState* cpu) {
@@ -784,8 +893,11 @@ void enable_hooks() {
                                            &init_track_hook);
     gba_mod_register_function_entry_plugin("mf-music-update-audio", kUpdateAudio,
                                            1, &update_audio_hook);
+    gba_mod_register_function_entry_plugin("mf-music-track-volume", kTrackVolumePan,
+                                           1, &track_volume_hook);
     gba_mod_set_function_hook_enabled("mf-music-init-track", 1);
     gba_mod_set_function_hook_enabled("mf-music-update-audio", 1);
+    gba_mod_set_function_hook_enabled("mf-music-track-volume", 1);
 }
 
 void enable_netplay_hooks() {
@@ -829,6 +941,14 @@ void mix_active_voices(int16_t* samples, std::size_t frames) {
         else
             it = g_tails.erase(it);
     }
+
+    // Test hook: MF_AUDIO_CAPTURE=<file> appends the mixed output (mono S16,
+    // 65536 Hz) so level changes can be measured.
+    static std::FILE* capture = [] {
+        const char* path = std::getenv("MF_AUDIO_CAPTURE");
+        return path && path[0] ? std::fopen(path, "wb") : nullptr;
+    }();
+    if (capture) std::fwrite(samples, sizeof(int16_t), frames, capture);
 }
 
 }  // namespace
@@ -918,4 +1038,12 @@ extern "C" void mf_music_reset_overlay(void) {
     g_player_var_ranges_built = false;
     g_loop_cache.clear();
     g_return_end_cache.clear();
+    g_scale_records.clear();
+    g_level_applied = g_level_generation.load() - 1;  // recompute on the next pass
+}
+
+extern "C" void mf_music_set_mix_volumes(int music, int sfx) {
+    g_level_music = std::clamp(music, 0, 100);
+    g_level_sfx = std::clamp(sfx, 0, 100);
+    ++g_level_generation;
 }
