@@ -26,6 +26,14 @@ int mf_sound_category_count(void);
 const MfSoundCategory* mf_sound_category(int index);
 const MfSoundEntry* mf_sound_entry(int id);
 
+// The retail (USA) ROM's sound table: each id's song header pointer, and the
+// shared empty-slot header (null_track). Generated into mf_sound_retail.cpp
+// by tools/audio/gen_retail_sound_table.py. The catalog names describe these
+// sounds; a ROM whose table points elsewhere has replaced the sound.
+#define MF_SOUND_TABLE_OFFSET 0xA8D3Cu
+unsigned int mf_sound_retail_header(int id);
+unsigned int mf_sound_retail_null_header(void);
+
 #ifdef __cplusplus
 }
 #endif

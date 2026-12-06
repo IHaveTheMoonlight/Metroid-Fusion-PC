@@ -39,7 +39,8 @@ set_property(TARGET gbarecomp_runtime PROPERTY COMPILE_DEFINITIONS ${RUNTIME_DEF
 
 add_executable(MetroidFusionRecomp src/main.cpp src/mf_solo.cpp src/mf_widescreen.cpp
     src/mf_quit.cpp src/mf_skin.cpp src/mf_music_playback.cpp src/mf_sax.cpp
-    src/mf_fast_load.cpp src/mf_beta_hud.cpp
+    src/mf_fast_load.cpp src/mf_beta_hud.cpp src/mf_tracker.cpp src/mf_audio_levels.cpp
+    src/mf_extras.cpp src/mf_radar.cpp src/mf_infection.cpp
     "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
 if(WIN32)
     target_sources(MetroidFusionRecomp PRIVATE src/app.rc)
@@ -64,7 +65,7 @@ if(GBARECOMP_NETPLAY)
 endif()
 
 include("${RECOMP_UI_ROOT}/recomp_ui.cmake")
-add_library(game_launcher_ui STATIC src/game_launcher_boot.cpp src/mf_options.cpp src/mf_netplay.cpp src/mf_update.cpp src/mf_skin_pack.cpp src/mf_text_no_freeze.cpp src/mf_music.cpp src/mf_sound_catalog.cpp src/mf_sprites.cpp src/mf_audio_decode.cpp src/stb_vorbis.c)
+add_library(game_launcher_ui STATIC src/game_launcher_boot.cpp src/mf_options.cpp src/mf_netplay.cpp src/mf_update.cpp src/mf_skin_pack.cpp src/mf_text_no_freeze.cpp src/mf_music.cpp src/mf_sound_catalog.cpp src/mf_sound_retail.cpp src/mf_sprites.cpp src/mf_audio_decode.cpp src/stb_vorbis.c)
 target_compile_definitions(game_launcher_ui PRIVATE MF_CUSTOM_NETPLAY=1 RECOMP_UI_HAS_NETPLAY_HOST=1)
 if(WIN32)
     # WinHTTP is part of Windows; no libcurl DLL to ship.
@@ -171,11 +172,14 @@ if(GBARECOMP_NETPLAY)
     add_executable(mf_coop_features_test tests/mf_coop_features_test.cpp src/mf_skin.cpp
         src/mf_beta_hud.cpp src/mf_coop.cpp src/mf_quit.cpp src/mf_music_playback.cpp
         src/mf_widescreen.cpp src/mf_solo.cpp src/mf_sax.cpp src/mf_fast_load.cpp
+        src/mf_tracker.cpp src/mf_audio_levels.cpp src/mf_extras.cpp src/mf_radar.cpp
+        src/mf_infection.cpp
         "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
     target_include_directories(mf_coop_features_test PRIVATE src
         "${GBARECOMP_ROOT}/src/runtime" "${GBARECOMP_ROOT}/src/armv4t"
         "${RECOMP_UI_ROOT}/src")
-    target_link_gbarecomp_runtime_stack(mf_coop_features_test game_launcher_ui)
-    target_link_libraries(mf_coop_features_test PRIVATE gbarecomp_netplay)
+    # gbarecomp_netplay calls back into the runtime UI (in-game menu), so it
+    # goes inside the runtime stack's link group with the launcher UI.
+    target_link_gbarecomp_runtime_stack(mf_coop_features_test game_launcher_ui gbarecomp_netplay)
     add_test(NAME mf_coop_features_test COMMAND mf_coop_features_test)
 endif()

@@ -73,26 +73,23 @@ index e624e49..4a0b27f 100644
  
  Emerald and Mario Kart desktop builds enable `GBARECOMP_NETPLAY` by default;
 diff --git a/external/arm-recomp-core b/external/arm-recomp-core
-index c626f4e..4ac2248 160000
 --- a/external/arm-recomp-core
 +++ b/external/arm-recomp-core
 @@ -1 +1 @@
 -Subproject commit c626f4e53fcdca0c72d2a7d34d41663d87c7e175
-+Subproject commit 4ac2248e8de7a935761b0f6726cea2babba484e1-dirty
++Subproject commit c626f4e53fcdca0c72d2a7d34d41663d87c7e175-dirty
 diff --git a/external/rbengine b/external/rbengine
-index 2a03e73..c5a55f8 160000
 --- a/external/rbengine
 +++ b/external/rbengine
 @@ -1 +1 @@
 -Subproject commit 2a03e73693acee0fb78076ea058642c931bef12e
-+Subproject commit c5a55f8cb8cf1b725b8800512d61528654a9ede1
++Subproject commit 2a03e73693acee0fb78076ea058642c931bef12e-dirty
 diff --git a/external/recomp-net b/external/recomp-net
-index d3524c6..cc9816b 160000
 --- a/external/recomp-net
 +++ b/external/recomp-net
 @@ -1 +1 @@
 -Subproject commit d3524c6fef49dcfd511d2de7df4ba5a6e7900732
-+Subproject commit cc9816b61ebe75c6f4829c03a9cbe16185934f4f-dirty
++Subproject commit d3524c6fef49dcfd511d2de7df4ba5a6e7900732-dirty
 diff --git a/src/armv4t/runtime_arm.cpp b/src/armv4t/runtime_arm.cpp
 index a69176d..0625f3a 100644
 --- a/src/armv4t/runtime_arm.cpp
@@ -292,10 +289,10 @@ index a69176d..0625f3a 100644
  }
  } // namespace gbarecomp
 diff --git a/src/armv4t/runtime_arm.h b/src/armv4t/runtime_arm.h
-index 215c339..e207cf4 100644
+index 215c339..a3e521f 100644
 --- a/src/armv4t/runtime_arm.h
 +++ b/src/armv4t/runtime_arm.h
-@@ -76,6 +76,10 @@ extern RuntimeRamDispatchHook g_runtime_ram_dispatch_hook;
+@@ -76,6 +76,13 @@ extern RuntimeRamDispatchHook g_runtime_ram_dispatch_hook;
  // mutable region without passing through runtime_dispatch first.
  typedef int (*RuntimeForceInterpHook)(uint32_t pc, int thumb);
  extern RuntimeForceInterpHook g_runtime_force_interp_hook;
@@ -303,10 +300,13 @@ index 215c339..e207cf4 100644
 +// When non-zero, the hook above runs only at this (even) PC, so a hook that
 +// watches one address does not cost an indirect call on every instruction.
 +extern uint32_t g_runtime_before_solo_instruction_pc;
++// Non-zero while the player has Cheats (assist tools) switched on in a solo
++// session. Refreshed every frame by the runner; game-specific cheats read it.
++extern int g_runtime_cheats_enabled;
  extern int g_runtime_force_interp_step_active;
  
  // Only exact PCs opted in by the recompiler config call this helper. The
-@@ -431,7 +435,7 @@ void runtime_write_user_reg(uint32_t reg, uint32_t value);
+@@ -431,7 +438,7 @@ void runtime_write_user_reg(uint32_t reg, uint32_t value);
  // PC in list + S bit.
  
  void runtime_exception_return(uint32_t new_pc);
@@ -5768,10 +5768,14 @@ index 2b48ab3..32073f1 100644
      bool raised_timer_res_ = false;
      // HP-002: Windows high-resolution waitable timer (HANDLE, void* here to
 diff --git a/src/runtime/host_window.cpp b/src/runtime/host_window.cpp
-index 22ca157..1d2bd5f 100644
+index 22ca157..eeacf58 100644
 --- a/src/runtime/host_window.cpp
 +++ b/src/runtime/host_window.cpp
-@@ -14,9 +14,11 @@
+@@ -11,12 +11,15 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <filesystem>
  #include <fstream>
  #include <memory>
  #include <string>
@@ -5783,7 +5787,7 @@ index 22ca157..1d2bd5f 100644
  #include "host_overlay.h"
  #include "presentation_layout.h"
  #include "touch_input.h"
-@@ -339,18 +341,215 @@ HostWindow* g_haptic_window = nullptr;
+@@ -339,18 +342,237 @@ HostWindow* g_haptic_window = nullptr;
  // Settings-menu requests from game policies (any thread; consumed by pump).
  std::atomic<bool> g_settings_menu_requested{false};
  
@@ -5992,14 +5996,45 @@ index 22ca157..1d2bd5f 100644
 +    int  pad_menu[kPadBindSlots] = {};   // buttons that toggle the settings menu
 +    bool pad_swap_ab = false;            // Nintendo-position A/B
 +    std::string pad_config_path;         // gamepad.ini beside the exe
++    std::string config_dir;              // where keybinds.ini / config.ini live
++    // Save-state pictures shown in the runtime menu (state_picture).
++    struct Picture {
++        std::string path;
++        SDL_Texture* texture = nullptr;
++        int w = 0, h = 0;
++        long long stamp = 0;
++    };
++    std::vector<Picture> pictures;
 +    // Left-stick menu navigation: one held direction per axis edge.
 +    int  menu_stick_x = 0;
++    // Held d-pad / stick direction auto-repeats in the open menu.
++    int  menu_repeat_input = -1;          // RecompRuntimeUiInput, -1 = none
++    Uint32 menu_repeat_next = 0;          // SDL_GetTicks() of the next repeat
++    // GBA buttons held when the menu closed stay released until let go, so
++    // the B/A/Start that closed the menu never reaches the game.
++    uint16_t menu_held_mask = 0;
++    bool menu_was_open = false;
++    // Automated menu checks (GBARECOMP_TEST_UI_SCRIPT, hidden windows only):
++    // "frame:command;..." run against the runtime menu, see test_ui_step.
++    std::vector<std::pair<int, std::string>> test_ui_script;
++    size_t test_ui_next = 0;
++    int test_ui_frame = 0;
++    std::string test_ui_shot;             // BMP path to save after the next draw
 +    Sint16 stick_deadzone = 12000;       // config.ini [Launcher] deadzone %
 +    int  menu_stick_y = 0;
      SDL_Sensor*         device_gyro = nullptr;
      bool                device_gyro_motion_logged = false;
      // One host finger. Exactly one owner: the virtual pad (buttons), the pad
-@@ -422,6 +621,7 @@ struct Backend {
+@@ -394,6 +616,8 @@ struct Backend {
+     int last_drawable_h = 0;
+     PresentationLayout last_layout{};
+     void (*host_overlay)(HostOverlay*) = nullptr;
++    void (*aux_window_event)(const void*) = nullptr;
++    void (*aux_window_tick)() = nullptr;
+     bool anchor_top = false;         // portrait: image at the top edge
+     bool insets_from_env = false;    // GBARECOMP_SAFE_INSETS overrides platform
+     // Mobile lifecycle / haptics.
+@@ -422,6 +646,7 @@ struct Backend {
      // GBARECOMP_SCREEN; default Raw = exact passthrough (no copy, no
      // grading), so default behavior is byte-identical to upstream.
      std::unique_ptr<runtime::ColorLut> color_lut;
@@ -6007,7 +6042,7 @@ index 22ca157..1d2bd5f 100644
      std::vector<uint8_t> graded_fb;  // scratch RGB888 (base_w*base_h*3)
  #if defined(GBARECOMP_RUNTIME_UI)
      RecompRuntimeUi* runtime_ui = nullptr;
-@@ -461,11 +661,14 @@ struct Backend {
+@@ -461,11 +686,14 @@ struct Backend {
      int          fullscreen = 0;        // 0 windowed, 1 borderless, 2 exclusive
      int          volume = 100;          // 0..100 gain on pushed samples
      std::vector<int16_t> volume_buf;    // scratch for gain != 100
@@ -6023,7 +6058,7 @@ index 22ca157..1d2bd5f 100644
      // MC-WS-002: opt-in per-present timing/scanout ring (see above).
      PresentCadence cadence;
  };
-@@ -478,28 +681,38 @@ void destroy_sharp_texture(Backend* b) {
+@@ -478,28 +706,38 @@ void destroy_sharp_texture(Backend* b) {
      b->sharp_texture_h = 0;
  }
  
@@ -6073,7 +6108,7 @@ index 22ca157..1d2bd5f 100644
          destroy_sharp_texture(b);
          return false;
      }
-@@ -509,13 +722,13 @@ bool ensure_sharp_texture(Backend* b, int factor) {
+@@ -509,13 +747,13 @@ bool ensure_sharp_texture(Backend* b, int factor) {
          b->renderer, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET,
          width, height);
      if (!b->sharp_texture) {
@@ -6094,7 +6129,7 @@ index 22ca157..1d2bd5f 100644
          return false;
      }
      b->sharp_texture_w = width;
-@@ -528,7 +741,12 @@ bool ensure_sharp_texture(Backend* b, int factor) {
+@@ -528,7 +766,12 @@ bool ensure_sharp_texture(Backend* b, int factor) {
      return true;
  }
  
@@ -6108,7 +6143,7 @@ index 22ca157..1d2bd5f 100644
      if (!b || !b->controller) return;
  #if SDL_VERSION_ATLEAST(2, 0, 14)
      if (b->controller_gyro)
-@@ -541,16 +759,17 @@ void close_game_controller(Backend* b) {
+@@ -541,16 +784,17 @@ void close_game_controller(Backend* b) {
      b->controller_gyro = false;
  }
  
@@ -6134,7 +6169,7 @@ index 22ca157..1d2bd5f 100644
  #if SDL_VERSION_ATLEAST(2, 0, 14)
      if (SDL_GameControllerHasSensor(controller, SDL_SENSOR_GYRO) &&
          SDL_GameControllerSetSensorEnabled(
-@@ -558,21 +777,87 @@ bool open_game_controller(Backend* b, int device_index) {
+@@ -558,23 +802,89 @@ bool open_game_controller(Backend* b, int device_index) {
          b->controller_gyro = true;
      }
  #endif
@@ -6194,9 +6229,9 @@ index 22ca157..1d2bd5f 100644
 +        SDL_GameControllerClose(*it);
 +        b->extra_pads.erase(it);
 +        return;
-+    }
-+}
-+
+     }
+ }
+ 
 +// One gamepad.ini binding code (assist_pad encoding) on one pad. Sticks use a
 +// deadzone sized for a worn analog stick; triggers fire at a light pull.
 +bool pad_code_down(SDL_GameController* pad, int code, Sint16 stick_deadzone) {
@@ -6206,7 +6241,7 @@ index 22ca157..1d2bd5f 100644
 +        return button < SDL_CONTROLLER_BUTTON_MAX &&
 +               SDL_GameControllerGetButton(
 +                   pad, static_cast<SDL_GameControllerButton>(button));
-     }
++    }
 +    const int encoded = code - 100;
 +    const int axis = encoded / 2;
 +    const bool positive = (encoded & 1) != 0;
@@ -6225,10 +6260,12 @@ index 22ca157..1d2bd5f 100644
 +        fn(b->controller);
 +    for (SDL_GameController* pad : b->extra_pads)
 +        if (SDL_GameControllerGetAttached(pad)) fn(pad);
- }
- 
++}
++
  void open_device_gyro(Backend* b) {
-@@ -1154,8 +1439,157 @@ const struct { const char* name; int bit; } kBindKeys[] = {
+     if (!b || b->device_gyro) return;
+ #if SDL_VERSION_ATLEAST(2, 0, 9)
+@@ -1154,8 +1464,157 @@ const struct { const char* name; int bit; } kBindKeys[] = {
      { "a", 0 }, { "b", 1 }, { "select", 2 }, { "start", 3 },
      { "right", 4 }, { "left", 5 }, { "up", 6 }, { "down", 7 },
      { "r", 8 }, { "l", 9 },
@@ -6252,7 +6289,8 @@ index 22ca157..1d2bd5f 100644
 +    const SDL_GameControllerButton east = SDL_CONTROLLER_BUTTON_B;
 +    out[0][0] = pad_button_code(swap_ab ? east : south);   // A
 +    out[1][0] = pad_button_code(swap_ab ? south : east);   // B
-+    out[2][0] = pad_button_code(SDL_CONTROLLER_BUTTON_BACK);
++    // GBA Select has no pad button by default: the pad's Select/Back opens
++    // the in-game menu (default_pad_menu). Bind it in gamepad.ini if wanted.
 +    out[3][0] = pad_button_code(SDL_CONTROLLER_BUTTON_START);
 +    out[4][0] = pad_button_code(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
 +    out[4][1] = assist_pad_axis(SDL_CONTROLLER_AXIS_LEFTX, true);
@@ -6272,10 +6310,9 @@ index 22ca157..1d2bd5f 100644
 +
 +void default_pad_menu(int out[Backend::kPadBindSlots]) {
 +    for (int slot = 0; slot < Backend::kPadBindSlots; ++slot) out[slot] = 0;
-+    // Guide is often swallowed by Steam / the Xbox Game Bar, so a stick click
-+    // keeps the menu reachable from the pad alone.
-+    out[0] = pad_button_code(SDL_CONTROLLER_BUTTON_GUIDE);
-+    out[1] = pad_button_code(SDL_CONTROLLER_BUTTON_RIGHTSTICK);
++    // The pad's Select/Back button (Guide is often swallowed by Steam or the
++    // Xbox Game Bar). Rebindable on the launcher's controller page.
++    out[0] = pad_button_code(SDL_CONTROLLER_BUTTON_BACK);
 +}
 +
 +// One token -> binding code, 0 if unknown. Accepts SDL names plus aliases.
@@ -6386,7 +6423,7 @@ index 22ca157..1d2bd5f 100644
  // config.ini [KeyMap] key names, in HostHotkey order, with the same defaults
  // recomp-ui's hotkey panel displays for the GBA catalog.
  const char* const kHotkeyNames[HK_COUNT] = {
-@@ -1265,6 +1699,34 @@ void ini_scan_section(const char* path, const char* section, Fn fn) {
+@@ -1265,6 +1724,173 @@ void ini_scan_section(const char* path, const char* section, Fn fn) {
      std::fclose(f);
  }
  
@@ -6418,10 +6455,149 @@ index 22ca157..1d2bd5f 100644
 +    }
 +}
 +
++// Sets `key = value` in [section] of an INI file, keeping every other line
++// (comments, other sections, other keys) as it is.
++void ini_write_kv(const std::string& path, const char* section, const char* key,
++                  const std::string& value) {
++    std::vector<std::string> lines;
++    {
++        std::ifstream in(path);
++        std::string l;
++        while (std::getline(in, l)) {
++            if (!l.empty() && l.back() == '\r') l.pop_back();
++            lines.push_back(l);
++        }
++    }
++    const std::string row = std::string(key) + " = " + value;
++    const std::string head = std::string("[") + section + "]";
++    std::vector<std::string> out;
++    bool in_section = false, written = false;
++    for (const std::string& l : lines) {
++        const std::size_t first = l.find_first_not_of(" \t");
++        const std::string t = first == std::string::npos ? std::string() : l.substr(first);
++        if (!t.empty() && t[0] == '[') {
++            if (in_section && !written) {
++                // Insert before any blank lines that end the section.
++                std::size_t at = out.size();
++                while (at > 0 && out[at - 1].find_first_not_of(" \t") == std::string::npos) --at;
++                out.insert(out.begin() + static_cast<std::ptrdiff_t>(at), row);
++                written = true;
++            }
++            in_section = SDL_strncasecmp(t.c_str(), head.c_str(), head.size()) == 0;
++        } else if (in_section && !written && !t.empty() && t[0] != '#' && t[0] != ';') {
++            const std::size_t eq = t.find('=');
++            if (eq != std::string::npos) {
++                std::string k = t.substr(0, eq);
++                while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
++                if (SDL_strcasecmp(k.c_str(), key) == 0) {
++                    out.push_back(row);
++                    written = true;
++                    continue;
++                }
++            }
++        }
++        out.push_back(l);
++    }
++    if (!written) {
++        if (!in_section) {
++            if (!out.empty() && !out.back().empty()) out.push_back("");
++            out.push_back(head);
++        }
++        out.push_back(row);
++    }
++    std::ofstream f(path, std::ios::trunc);
++    for (const std::string& l : out) f << l << "\n";
++}
++
++// "D-Pad Up", "L Stick Left", "RT"... for one gamepad.ini binding code.
++std::string pad_code_label(int code) {
++    if (code >= 1 && code < 100) {
++        static const char* const kButtons[] = {
++            "A", "B", "X", "Y", "Back", "Guide", "Start", "L3", "R3", "LB", "RB",
++            "D-Pad Up", "D-Pad Down", "D-Pad Left", "D-Pad Right", "Share",
++            "Paddle 1", "Paddle 2", "Paddle 3", "Paddle 4", "Touchpad",
++        };
++        const int button = code - 1;
++        if (button < static_cast<int>(sizeof(kButtons) / sizeof(kButtons[0])))
++            return kButtons[button];
++        return "Button " + std::to_string(button);
++    }
++    if (code >= 100) {
++        const int axis = (code - 100) / 2;
++        const bool positive = ((code - 100) & 1) != 0;
++        switch (axis) {
++            case SDL_CONTROLLER_AXIS_LEFTX:  return positive ? "L Stick Right" : "L Stick Left";
++            case SDL_CONTROLLER_AXIS_LEFTY:  return positive ? "L Stick Down" : "L Stick Up";
++            case SDL_CONTROLLER_AXIS_RIGHTX: return positive ? "R Stick Right" : "R Stick Left";
++            case SDL_CONTROLLER_AXIS_RIGHTY: return positive ? "R Stick Down" : "R Stick Up";
++            case SDL_CONTROLLER_AXIS_TRIGGERLEFT:  return "LT";
++            case SDL_CONTROLLER_AXIS_TRIGGERRIGHT: return "RT";
++            default: break;
++        }
++    }
++    return std::string();
++}
++
++std::string pad_codes_label(const int codes[Backend::kPadBindSlots]) {
++    std::string out;
++    for (int slot = 0; slot < Backend::kPadBindSlots; ++slot) {
++        const std::string one = pad_code_label(codes[slot]);
++        if (one.empty()) continue;
++        if (!out.empty()) out += " / ";
++        out += one;
++    }
++    return out;
++}
++
++std::string hotkey_label(const HotkeyBind& hb) {
++    if (hb.key == SDLK_UNKNOWN) return std::string();
++    std::string out;
++    if (hb.mods & KMOD_CTRL) out += "Ctrl+";
++    if (hb.mods & KMOD_ALT) out += "Alt+";
++    if (hb.mods & KMOD_SHIFT) out += "Shift+";
++    return out + SDL_GetKeyName(hb.key);
++}
++
++// The controller rows of the in-game Controls section, in the launcher's
++// order. "menu" is the menu button; the rest are kBindKeys names.
++const char* const kPadRowNames[] = {
++    "up", "down", "left", "right", "a", "turbo_a", "b", "turbo_b",
++    "l", "r", "start", "select", "menu",
++};
++
++int bind_bit(const char* name) {
++    for (const auto& bk : kBindKeys)
++        if (SDL_strcasecmp(name, bk.name) == 0) return bk.bit;
++    return -1;
++}
++
++// gamepad.ini names the buttons before the A/B layout is applied, so with
++// Nintendo positions a binding meant for A is stored under "b".
++const char* pad_file_key(const Backend* b, const char* name) {
++    if (!b->pad_swap_ab) return name;
++    if (SDL_strcasecmp(name, "a") == 0) return "b";
++    if (SDL_strcasecmp(name, "b") == 0) return "a";
++    if (SDL_strcasecmp(name, "turbo_a") == 0) return "turbo_b";
++    if (SDL_strcasecmp(name, "turbo_b") == 0) return "turbo_a";
++    return name;
++}
++
++int hotkey_index(const char* name) {
++    for (int h = 0; h < HK_COUNT; ++h)
++        if (SDL_strcasecmp(name, kHotkeyNames[h]) == 0) return h;
++    return -1;
++}
++
++void free_pictures(Backend* b) {
++    for (auto& p : b->pictures)
++        if (p.texture) SDL_DestroyTexture(p.texture);
++    b->pictures.clear();
++}
++
  // Resolve the screen model: the per-game [video].screen from game.toml
  // (`toml_screen`) is the default; GBARECOMP_SCREEN overrides it at launch.
  // Unset/unrecognized → Raw (passthrough). Tokens: raw|unlit|frontlit|
-@@ -1353,6 +1815,22 @@ void draw_host_chrome(Backend* b, HostOverlay& ov, bool menu_open) {
+@@ -1353,6 +1979,22 @@ void draw_host_chrome(Backend* b, HostOverlay& ov, bool menu_open) {
      draw_touch_pad(b, ov);
      draw_pad_toggle(b, ov);
      draw_engine_long_press(b, ov);
@@ -6444,7 +6620,7 @@ index 22ca157..1d2bd5f 100644
  }
  
  void render_host_layers(Backend* b) {
-@@ -1362,7 +1840,7 @@ void render_host_layers(Backend* b) {
+@@ -1362,7 +2004,7 @@ void render_host_layers(Backend* b) {
      const bool menu_open = false;
  #endif
      const bool chrome = !menu_open &&
@@ -6453,7 +6629,7 @@ index 22ca157..1d2bd5f 100644
           pad_toggle_available(b) || touch_input_enabled(b));
      if (!chrome && !menu_open) return;
  
-@@ -1498,6 +1976,40 @@ PresentationLayout current_presentation_layout(Backend* b, int* out_w, int* out_
+@@ -1498,6 +2140,40 @@ PresentationLayout current_presentation_layout(Backend* b, int* out_w, int* out_
      return layout;
  }
  
@@ -6494,7 +6670,7 @@ index 22ca157..1d2bd5f 100644
  void publish_touch_presentation(Backend* b) {
      TouchPresentation p;
      p.drawable_width = b->last_drawable_w;
-@@ -1537,8 +2049,57 @@ void open_runtime_menu_from_touch(Backend* b) {
+@@ -1537,8 +2213,266 @@ void open_runtime_menu_from_touch(Backend* b) {
  
  #if defined(GBARECOMP_RUNTIME_UI)
  
@@ -6529,14 +6705,223 @@ index 22ca157..1d2bd5f 100644
 +        if (x_axis) return d > 0 ? RECOMP_RUNTIME_UI_INPUT_RIGHT : RECOMP_RUNTIME_UI_INPUT_LEFT;
 +        return d > 0 ? RECOMP_RUNTIME_UI_INPUT_DOWN : RECOMP_RUNTIME_UI_INPUT_UP;
 +    };
-+    if (held != 0) recomp_runtime_ui_handle_input(ui, input_for(held), 0, 0);
-+    if (dir != 0) recomp_runtime_ui_handle_input(ui, input_for(dir), 1, 0);
++#if defined(RECOMP_RUNTIME_UI_HAS_TABS)
++    recomp_runtime_ui_set_input_device(ui, 1);
++#endif
++    if (held != 0) {
++        recomp_runtime_ui_handle_input(ui, input_for(held), 0, 0);
++        if (b->menu_repeat_input == static_cast<int>(input_for(held)))
++            b->menu_repeat_input = -1;
++    }
++    if (dir != 0) {
++        recomp_runtime_ui_handle_input(ui, input_for(dir), 1, 0);
++        b->menu_repeat_input = static_cast<int>(input_for(dir));
++        b->menu_repeat_next = SDL_GetTicks() + 380;
++    }
 +    held = dir;
 +    return true;
 +}
 +
++// GBARECOMP_TEST_UI_SCRIPT="frame:cmd;frame:cmd" (with GBARECOMP_TEST_HIDDEN):
++// size=WxH, open, close, up, down, left, right, accept, back, prev, next,
++// start, pad, kb, shot=<path.bmp>. Frames count host pumps.
++void test_ui_load(Backend* b) {
++    const char* hidden = std::getenv("GBARECOMP_TEST_HIDDEN");
++    const char* script = std::getenv("GBARECOMP_TEST_UI_SCRIPT");
++    if (!hidden || !*hidden || *hidden == '0' || !script) return;
++    std::string all(script);
++    size_t pos = 0;
++    while (pos < all.size()) {
++        size_t end = all.find(';', pos);
++        if (end == std::string::npos) end = all.size();
++        const std::string item = all.substr(pos, end - pos);
++        const size_t colon = item.find(':');
++        if (colon != std::string::npos)
++            b->test_ui_script.emplace_back(std::atoi(item.c_str()), item.substr(colon + 1));
++        pos = end + 1;
++    }
++}
++
++void test_ui_step(Backend* b) {
++    if (!b->test_ui_shot.empty()) return;   // wait until the shot is taken
++    ++b->test_ui_frame;
++    while (b->test_ui_next < b->test_ui_script.size() &&
++           b->test_ui_script[b->test_ui_next].first <= b->test_ui_frame) {
++        const std::string& c = b->test_ui_script[b->test_ui_next++].second;
++        RecompRuntimeUi* ui = b->runtime_ui;
++        int w = 0, h = 0;
++        if (std::sscanf(c.c_str(), "size=%dx%d", &w, &h) == 2) {
++            SDL_SetWindowSize(b->window, w, h);
++            continue;
++        }
++        if (c.rfind("shot=", 0) == 0) { b->test_ui_shot = c.substr(5); return; }
++        // key=<scancode name>, btn=<SDL button>, axis=<SDL axis><+|->: real
++        // events through the normal event path.
++        if (c.rfind("key=", 0) == 0) {
++            SDL_Event ev{};
++            ev.type = SDL_KEYDOWN;
++            ev.key.keysym.scancode = SDL_GetScancodeFromName(c.c_str() + 4);
++            ev.key.keysym.sym = SDL_GetKeyFromScancode(ev.key.keysym.scancode);
++            ev.key.state = SDL_PRESSED;
++            SDL_PushEvent(&ev);
++            ev.type = SDL_KEYUP;
++            ev.key.state = SDL_RELEASED;
++            SDL_PushEvent(&ev);
++            continue;
++        }
++        if (c.rfind("btn=", 0) == 0) {
++            SDL_Event ev{};
++            ev.type = SDL_CONTROLLERBUTTONDOWN;
++            ev.cbutton.button = static_cast<Uint8>(
++                SDL_GameControllerGetButtonFromString(c.c_str() + 4));
++            ev.cbutton.state = SDL_PRESSED;
++            SDL_PushEvent(&ev);
++            ev.type = SDL_CONTROLLERBUTTONUP;
++            ev.cbutton.state = SDL_RELEASED;
++            SDL_PushEvent(&ev);
++            continue;
++        }
++        if (c.rfind("axis=", 0) == 0 && c.size() > 6) {
++            const std::string name = c.substr(5, c.size() - 6);
++            SDL_Event ev{};
++            ev.type = SDL_CONTROLLERAXISMOTION;
++            ev.caxis.axis = static_cast<Uint8>(SDL_GameControllerGetAxisFromString(name.c_str()));
++            ev.caxis.value = c.back() == '-' ? -32000 : 32000;
++            SDL_PushEvent(&ev);
++            ev.caxis.value = 0;
++            SDL_PushEvent(&ev);
++            continue;
++        }
++        if (!ui) continue;
++        if (c == "open") { recomp_runtime_ui_open(ui); continue; }
++        if (c == "close") { recomp_runtime_ui_close(ui); continue; }
++#if defined(RECOMP_RUNTIME_UI_HAS_TABS)
++        if (c == "pad" || c == "kb") { recomp_runtime_ui_set_input_device(ui, c == "pad"); continue; }
++#endif
++        static const struct { const char* name; RecompRuntimeUiInput input; } kCmds[] = {
++            {"up", RECOMP_RUNTIME_UI_INPUT_UP}, {"down", RECOMP_RUNTIME_UI_INPUT_DOWN},
++            {"left", RECOMP_RUNTIME_UI_INPUT_LEFT}, {"right", RECOMP_RUNTIME_UI_INPUT_RIGHT},
++            {"accept", RECOMP_RUNTIME_UI_INPUT_ACCEPT}, {"back", RECOMP_RUNTIME_UI_INPUT_BACK},
++            {"start", RECOMP_RUNTIME_UI_INPUT_TOGGLE},
++#if defined(RECOMP_RUNTIME_UI_HAS_TABS)
++            {"prev", RECOMP_RUNTIME_UI_INPUT_PREV_SECTION},
++            {"next", RECOMP_RUNTIME_UI_INPUT_NEXT_SECTION},
++#endif
++        };
++        for (const auto& k : kCmds)
++            if (c == k.name) recomp_runtime_ui_handle_input(ui, k.input, 1, 0);
++    }
++}
++
++void test_ui_shot(Backend* b) {
++    if (b->test_ui_shot.empty()) return;
++    int w = 0, h = 0;
++    if (SDL_GetRendererOutputSize(b->renderer, &w, &h) == 0 && w > 0 && h > 0) {
++        SDL_Surface* s = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
++        if (s && SDL_RenderReadPixels(b->renderer, nullptr, SDL_PIXELFORMAT_ARGB8888,
++                                      s->pixels, s->pitch) == 0) {
++            SDL_SaveBMP(s, b->test_ui_shot.c_str());
++            std::fprintf(stderr, "test-ui: saved %s (%dx%d)\n", b->test_ui_shot.c_str(), w, h);
++        }
++        if (s) SDL_FreeSurface(s);
++    }
++    b->test_ui_shot.clear();
++}
++
++// A held d-pad / stick direction repeats in the open menu (keyboard arrows
++// already repeat through SDL's key repeat): 380 ms, then every 75 ms.
++void runtime_ui_repeat(Backend* b) {
++    if (!b->runtime_ui || !recomp_runtime_ui_is_open(b->runtime_ui)) {
++        b->menu_repeat_input = -1;
++        return;
++    }
++    if (b->menu_repeat_input < 0) return;
++    const Uint32 now = SDL_GetTicks();
++    if (static_cast<Sint32>(now - b->menu_repeat_next) < 0) return;
++    b->menu_repeat_next = now + 75;
++    recomp_runtime_ui_handle_input(
++        b->runtime_ui, static_cast<RecompRuntimeUiInput>(b->menu_repeat_input), 1, 1);
++}
++
++#if defined(RECOMP_RUNTIME_UI_HAS_BINDINGS)
++// The menu is waiting for a new binding: the next key, button or axis is it.
++// Esc cancels, Backspace / Delete clear; for a keyboard binding the
++// controller's cancel button cancels too.
++bool runtime_ui_capture_event(Backend* b, RecompRuntimeUi* ui, const SDL_Event& e) {
++    const RecompRuntimeUiItem* item = recomp_runtime_ui_capture_item(ui);
++    const int kind = item->minimum;   // 0 key, 1 controller, 2 key + modifiers
++    b->menu_repeat_input = -1;
++    switch (e.type) {
++    case SDL_KEYDOWN: {
++        if (e.key.repeat) return true;
++        recomp_runtime_ui_set_input_device(ui, 0);
++        const SDL_Scancode sc = e.key.keysym.scancode;
++        if (sc == SDL_SCANCODE_ESCAPE) {
++            recomp_runtime_ui_finish_capture(ui, nullptr);
++        } else if (sc == SDL_SCANCODE_BACKSPACE || sc == SDL_SCANCODE_DELETE) {
++            recomp_runtime_ui_finish_capture(ui, "");
++        } else if (kind == 2) {
++            const SDL_Keycode k = e.key.keysym.sym;
++            if (k == SDLK_LCTRL || k == SDLK_RCTRL || k == SDLK_LALT || k == SDLK_RALT ||
++                k == SDLK_LSHIFT || k == SDLK_RSHIFT || k == SDLK_LGUI || k == SDLK_RGUI)
++                return true;   // wait for the key the modifiers go with
++            HotkeyBind hb;
++            hb.key = k;
++            hb.mods = e.key.keysym.mod & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT);
++            const std::string v = hotkey_label(hb);
++            recomp_runtime_ui_finish_capture(ui, v.c_str());
++        } else if (kind == 0) {
++            const char* name = SDL_GetScancodeName(sc);
++            if (name && *name) recomp_runtime_ui_finish_capture(ui, name);
++        }
++        return true;
++    }
++    case SDL_KEYUP:
++    case SDL_TEXTINPUT:
++    case SDL_CONTROLLERBUTTONUP:
++        return true;
++    case SDL_CONTROLLERBUTTONDOWN: {
++        recomp_runtime_ui_set_input_device(ui, 1);
++        const auto button = static_cast<SDL_GameControllerButton>(e.cbutton.button);
++        if (kind != 1) {
++            const int cancel = b->pad_swap_ab ? SDL_CONTROLLER_BUTTON_A : SDL_CONTROLLER_BUTTON_B;
++            if (button == cancel) recomp_runtime_ui_finish_capture(ui, nullptr);
++            return true;
++        }
++        const char* name = SDL_GameControllerGetStringForButton(button);
++        if (name) recomp_runtime_ui_finish_capture(ui, name);
++        return true;
++    }
++    case SDL_CONTROLLERAXISMOTION: {
++        if (kind != 1) return true;
++        const auto axis = static_cast<SDL_GameControllerAxis>(e.caxis.axis);
++        const bool trigger = axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ||
++                             axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT;
++        const int v = e.caxis.value;
++        if (trigger ? v < 16000 : (v > -24000 && v < 24000)) return true;
++        const char* name = SDL_GameControllerGetStringForAxis(axis);
++        if (!name) return true;
++        recomp_runtime_ui_set_input_device(ui, 1);
++        std::string t = name;
++        if (!trigger) t += v < 0 ? "-" : "+";
++        // The stick is still pushed: count it as held, so letting go does
++        // not also move the menu.
++        if (axis == SDL_CONTROLLER_AXIS_LEFTX) b->menu_stick_x = v < 0 ? -1 : 1;
++        if (axis == SDL_CONTROLLER_AXIS_LEFTY) b->menu_stick_y = v < 0 ? -1 : 1;
++        recomp_runtime_ui_finish_capture(ui, t.c_str());
++        return true;
++    }
++    default:
++        return false;
++    }
++}
++#endif
++
 +bool runtime_ui_event(Backend* b, RecompRuntimeUi* ui, const SDL_Event& e) {
      if (!ui) return false;
++#if defined(RECOMP_RUNTIME_UI_HAS_BINDINGS)
++    if (b && recomp_runtime_ui_capture_item(ui)) return runtime_ui_capture_event(b, ui, e);
++#endif
 +    if (b && runtime_ui_stick_event(b, ui, e)) return true;
 +    // Pad menu toggle (gamepad.ini menu =; Guide and right-stick click by
 +    // default). Swallowed while closed too, so the click never reaches the
@@ -6553,31 +6938,97 @@ index 22ca157..1d2bd5f 100644
      if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE &&
          !recomp_runtime_ui_is_open(ui)) {
          recomp_runtime_ui_open(ui);
-@@ -1583,12 +2144,6 @@ bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
+@@ -1569,7 +2503,9 @@ bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
+     bool mapped = true;
+     const int pressed = e.type == SDL_KEYDOWN || e.type == SDL_CONTROLLERBUTTONDOWN;
+     const int repeat = e.type == SDL_KEYDOWN ? e.key.repeat : 0;
+-    if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
++    const bool pad_event = e.type == SDL_CONTROLLERBUTTONDOWN ||
++                           e.type == SDL_CONTROLLERBUTTONUP;
++    if (!pad_event) {
+         switch (e.key.keysym.scancode) {
+             case SDL_SCANCODE_ESCAPE:
+             case SDL_SCANCODE_AC_BACK: input = RECOMP_RUNTIME_UI_INPUT_BACK; break;
+@@ -1578,29 +2514,67 @@ bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
+             case SDL_SCANCODE_LEFT: input = RECOMP_RUNTIME_UI_INPUT_LEFT; break;
+             case SDL_SCANCODE_RIGHT: input = RECOMP_RUNTIME_UI_INPUT_RIGHT; break;
+             case SDL_SCANCODE_RETURN:
++            case SDL_SCANCODE_KP_ENTER:
+             case SDL_SCANCODE_SPACE: input = RECOMP_RUNTIME_UI_INPUT_ACCEPT; break;
++#if defined(RECOMP_RUNTIME_UI_HAS_TABS)
++            case SDL_SCANCODE_TAB:
++                input = (e.key.keysym.mod & KMOD_SHIFT)
++                            ? RECOMP_RUNTIME_UI_INPUT_PREV_SECTION
++                            : RECOMP_RUNTIME_UI_INPUT_NEXT_SECTION;
++                break;
++            case SDL_SCANCODE_Q:
++            case SDL_SCANCODE_PAGEUP: input = RECOMP_RUNTIME_UI_INPUT_PREV_SECTION; break;
++            case SDL_SCANCODE_E:
++            case SDL_SCANCODE_PAGEDOWN: input = RECOMP_RUNTIME_UI_INPUT_NEXT_SECTION; break;
++#endif
+             default: mapped = false; break;
          }
      } else {
-         switch (e.cbutton.button) {
+-        switch (e.cbutton.button) {
 -            case SDL_CONTROLLER_BUTTON_GUIDE:
 -                if (pressed) {
 -                    if (recomp_runtime_ui_is_open(ui)) recomp_runtime_ui_close(ui);
 -                    else recomp_runtime_ui_open(ui);
 -                }
 -                return true;
++        // Confirm / cancel follow the A/B layout: with Nintendo positions
++        // (Controller A/B = Swapped) confirm is the east face button.
++        const bool swap = b && b->pad_swap_ab;
++        const int confirm = swap ? SDL_CONTROLLER_BUTTON_B : SDL_CONTROLLER_BUTTON_A;
++        const int cancel = swap ? SDL_CONTROLLER_BUTTON_A : SDL_CONTROLLER_BUTTON_B;
++        const int button = e.cbutton.button;
++        if (button == confirm) input = RECOMP_RUNTIME_UI_INPUT_ACCEPT;
++        else if (button == cancel) input = RECOMP_RUNTIME_UI_INPUT_BACK;
++        else switch (button) {
              case SDL_CONTROLLER_BUTTON_DPAD_UP: input = RECOMP_RUNTIME_UI_INPUT_UP; break;
              case SDL_CONTROLLER_BUTTON_DPAD_DOWN: input = RECOMP_RUNTIME_UI_INPUT_DOWN; break;
              case SDL_CONTROLLER_BUTTON_DPAD_LEFT: input = RECOMP_RUNTIME_UI_INPUT_LEFT; break;
-@@ -1600,7 +2155,9 @@ bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
+             case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: input = RECOMP_RUNTIME_UI_INPUT_RIGHT; break;
+-            case SDL_CONTROLLER_BUTTON_A: input = RECOMP_RUNTIME_UI_INPUT_ACCEPT; break;
+-            case SDL_CONTROLLER_BUTTON_B: input = RECOMP_RUNTIME_UI_INPUT_BACK; break;
++            // Start resumes, like the Resume button it is drawn on.
++            case SDL_CONTROLLER_BUTTON_START: input = RECOMP_RUNTIME_UI_INPUT_TOGGLE; break;
++#if defined(RECOMP_RUNTIME_UI_HAS_TABS)
++            case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
++                input = RECOMP_RUNTIME_UI_INPUT_PREV_SECTION; break;
++            case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
++                input = RECOMP_RUNTIME_UI_INPUT_NEXT_SECTION; break;
++#endif
+             default: mapped = false; break;
+         }
      }
-     if (mapped && recomp_runtime_ui_is_open(ui))
+-    if (mapped && recomp_runtime_ui_is_open(ui))
++    if (mapped && recomp_runtime_ui_is_open(ui)) {
++#if defined(RECOMP_RUNTIME_UI_HAS_TABS)
++        recomp_runtime_ui_set_input_device(ui, pad_event ? 1 : 0);
++#endif
          recomp_runtime_ui_handle_input(ui, input, pressed, repeat);
 -    return recomp_runtime_ui_is_open(ui) || mapped;
++        // Held d-pad directions repeat (runtime_ui_repeat).
++        if (b && pad_event && (input == RECOMP_RUNTIME_UI_INPUT_UP ||
++                               input == RECOMP_RUNTIME_UI_INPUT_DOWN ||
++                               input == RECOMP_RUNTIME_UI_INPUT_LEFT ||
++                               input == RECOMP_RUNTIME_UI_INPUT_RIGHT)) {
++            if (pressed) {
++                b->menu_repeat_input = static_cast<int>(input);
++                b->menu_repeat_next = SDL_GetTicks() + 380;
++            } else if (b->menu_repeat_input == static_cast<int>(input)) {
++                b->menu_repeat_input = -1;
++            }
++        }
++    }
 +    // While the menu is closed, let mapped keys through to the normal game
 +    // hotkey handler (notably Alt+Enter for fullscreen).
 +    return recomp_runtime_ui_is_open(ui);
  }
  #endif
  
-@@ -1661,6 +2218,8 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+@@ -1661,6 +2635,8 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
      auto* b = new Backend{};
      b->base_w = base_w;
      b->base_h = base_h;
@@ -6586,7 +7037,7 @@ index 22ca157..1d2bd5f 100644
      b->expanded_view = base_w != 240 || base_h != 160;
      b->resize_driven_view = resize_driven_view;
      b->freely_resizable_window = freely_resizable_window;
-@@ -1696,13 +2255,37 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+@@ -1696,13 +2672,37 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
      SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");
  #endif
      std::memcpy(b->bind_sc, kDefaultBinds, sizeof(kDefaultBinds));
@@ -6625,7 +7076,7 @@ index 22ca157..1d2bd5f 100644
          ((b->expanded_view || b->resize_driven_view ||
            b->freely_resizable_window)
               ? static_cast<Uint32>(SDL_WINDOW_RESIZABLE) : Uint32{0});
-@@ -1796,6 +2379,11 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+@@ -1796,6 +2796,11 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
      {
          SDL_RendererInfo info{};
          if (SDL_GetRendererInfo(b->renderer, &info) == 0) {
@@ -6637,7 +7088,7 @@ index 22ca157..1d2bd5f 100644
              std::fprintf(stderr,
                           "host_window: renderer=%s flags=0x%08x vsync=%s%s "
                           "scaler=%s\n",
-@@ -1860,23 +2448,16 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+@@ -1860,23 +2865,16 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
      open_first_game_controller(b);
      open_device_gyro(b);
  
@@ -6668,7 +7119,7 @@ index 22ca157..1d2bd5f 100644
      want.callback = b->audio_direct ? nullptr : gba_audio_callback;
      want.userdata = b->audio_direct ? nullptr : b;
      SDL_AudioSpec got{};
-@@ -1921,15 +2502,24 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+@@ -1921,15 +2919,24 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
              cfg.channels    = 1;
              cfg.source_rate = 65536.0;                 // engine's standardized GBA mixer rate
              cfg.host_rate   = static_cast<double>(got.freq);
@@ -6699,7 +7150,7 @@ index 22ca157..1d2bd5f 100644
      if (!b->color_lut->is_passthrough())
          b->graded_fb.resize(static_cast<std::size_t>(base_w) * base_h * 3);
  
-@@ -1947,16 +2537,16 @@ uint64_t overlay_game_thread_compile_ns();
+@@ -1947,16 +2954,16 @@ uint64_t overlay_game_thread_compile_ns();
  void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
      if (!open_ || !impl_ || !samples || count == 0) return;
      auto* b = static_cast<Backend*>(impl_);
@@ -6722,7 +7173,7 @@ index 22ca157..1d2bd5f 100644
          samples = b->volume_buf.data();
      }
  
-@@ -2067,7 +2657,11 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
+@@ -2067,7 +3074,11 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
          static unsigned long long s_pushes = 0, s_samples = 0;
          s_pushes++; s_samples += count;
          if ((s_pushes % 120ULL) == 0ULL) {
@@ -6735,7 +7186,7 @@ index 22ca157..1d2bd5f 100644
              double secs = static_cast<double>(s_samples) / 65536.0;
              double stretch_ms = st.stretch_frames * 1000.0
                                / static_cast<double>(b->bridge.cfg.host_rate);
-@@ -2085,7 +2679,7 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
+@@ -2085,7 +3096,7 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
                  s_pushes, secs, (unsigned long long)st.underrun_events,
                  secs > 0 ? st.underrun_events / secs : 0.0,
                  stretch_ms, (unsigned long long)st.stretch_events,
@@ -6744,15 +7195,16 @@ index 22ca157..1d2bd5f 100644
                  st.last_correction * 100.0, gt_ms, gt_dms);
              std::fflush(stderr);
          }
-@@ -2114,6 +2708,7 @@ void HostWindow::close() {
+@@ -2114,6 +3125,8 @@ void HostWindow::close() {
      runtime_imgui_shutdown(b);
  #endif
      destroy_sharp_texture(b);
++    free_pictures(b);
 +    if (b->hires_texture) SDL_DestroyTexture(b->hires_texture);
      if (b->texture)   SDL_DestroyTexture(b->texture);
      if (b->renderer)  SDL_DestroyRenderer(b->renderer);
      if (b->window)    SDL_DestroyWindow(b->window);
-@@ -2146,9 +2741,21 @@ bool HostWindow::set_surface_size(int base_w, int base_h) {
+@@ -2146,9 +3159,21 @@ bool HostWindow::set_surface_size(int base_w, int base_h) {
      SDL_DestroyTexture(b->texture);
      destroy_sharp_texture(b);
      b->texture = replacement;
@@ -6774,7 +7226,7 @@ index 22ca157..1d2bd5f 100644
      if (b->color_lut && !b->color_lut->is_passthrough())
          b->graded_fb.resize(static_cast<std::size_t>(base_w) * base_h * 3u);
      return true;
-@@ -2184,19 +2791,239 @@ bool HostWindow::drawable_size(int* width, int* height) const {
+@@ -2184,19 +3209,239 @@ bool HostWindow::drawable_size(int* width, int* height) const {
             *width > 0 && *height > 0;
  }
  
@@ -7018,7 +7470,7 @@ index 22ca157..1d2bd5f 100644
  #if defined(__ANDROID__)
      if (!b->insets_from_env && g_android_insets_known.load()) {
          b->safe_insets = {g_android_insets[0].load(), g_android_insets[1].load(),
-@@ -2261,46 +3088,136 @@ void HostWindow::present(const uint8_t* rgb888) {
+@@ -2261,47 +3506,140 @@ void HostWindow::present(const uint8_t* rgb888) {
          std::fflush(stderr);
      }
      if (touch_input_enabled(b)) publish_touch_presentation(b);
@@ -7166,9 +7618,13 @@ index 22ca157..1d2bd5f 100644
  #endif
 +    if (!clear_background && !copied) SDL_RenderClear(b->renderer);
      render_host_layers(b);
++#if defined(GBARECOMP_RUNTIME_UI)
++    test_ui_shot(b);
++#endif
      // MC-WS-002: time the present itself (vsync blocks here — or doesn't)
      // and stamp the DWM refresh counter into the cadence ring.
-@@ -2312,20 +3229,21 @@ void HostWindow::present(const uint8_t* rgb888) {
+     if (b->cadence.active()) {
+@@ -2312,20 +3650,21 @@ void HostWindow::present(const uint8_t* rgb888) {
          SDL_RenderPresent(b->renderer);
      }
  
@@ -7198,7 +7654,21 @@ index 22ca157..1d2bd5f 100644
          }
      }
  }
-@@ -2351,6 +3269,18 @@ void HostWindow::load_input_config(const char* dir,
+@@ -2339,18 +3678,35 @@ void HostWindow::load_input_config(const char* dir,
+     b->assist_fast_forward_multiplier = std::clamp(
+         fast_forward_multiplier_default, 2, 10);
+     const std::string base = std::string(dir) + "/";
++    b->config_dir = base;
+ 
+     // keybinds.ini [player1] (recomp-ui generic format, scancode names).
+     ini_scan_section((base + "keybinds.ini").c_str(), "player1",
+                      [b](const char* key, const char* val) {
+         for (const auto& bk : kBindKeys) {
+             if (SDL_strcasecmp(key, bk.name) != 0) continue;
++            if (bk.bit >= 10) return;  // autofire is controller-only
+             SDL_Scancode sc = scancode_from_name(val);
+             b->bind_sc[bk.bit] = sc;   // "None"/unknown => unbound (UNKNOWN)
+             return;
          }
      });
  
@@ -7213,11 +7683,14 @@ index 22ca157..1d2bd5f 100644
 +                             SDL_strcasecmp(val, "nintendo") == 0;
 +    });
 +    load_pad_binds(b);
++#if defined(GBARECOMP_RUNTIME_UI)
++    test_ui_load(b);
++#endif
 +
      // config.ini [KeyMap] (keycode names with Ctrl+/Alt+/Shift+ prefixes).
      ini_scan_section((base + "config.ini").c_str(), "KeyMap",
                       [b](const char* key, const char* val) {
-@@ -2369,6 +3299,11 @@ void HostWindow::load_input_config(const char* dir,
+@@ -2369,6 +3725,11 @@ void HostWindow::load_input_config(const char* dir,
                       [b](const char* key, const char* val) {
          if (SDL_strcasecmp(key, "assist_tools") == 0)
              b->assist_tools = std::atoi(val) != 0;
@@ -7229,7 +7702,7 @@ index 22ca157..1d2bd5f 100644
          else if (SDL_strcasecmp(key, "assist_fast_forward_multiplier") == 0)
              b->assist_fast_forward_multiplier = std::clamp(
                  std::atoi(val), 2, 10);
-@@ -2403,8 +3338,11 @@ void HostWindow::set_fullscreen(int mode) {
+@@ -2403,8 +3764,11 @@ void HostWindow::set_fullscreen(int mode) {
      SDL_SetWindowFullscreen(b->window, SDL_WINDOW_FULLSCREEN_DESKTOP);
      return;
  #endif
@@ -7242,7 +7715,7 @@ index 22ca157..1d2bd5f 100644
      if (b->fullscreen == mode) return;
      // 0 windowed, 1 borderless desktop, 2 exclusive fullscreen.
      Uint32 flag = mode == 2 ? SDL_WINDOW_FULLSCREEN
-@@ -2481,19 +3419,38 @@ bool HostWindow::linear_filter() const {
+@@ -2481,19 +3845,38 @@ bool HostWindow::linear_filter() const {
  void HostWindow::set_audio_enabled(bool enabled) {
      if (!open_ || !impl_) return;
      auto* b = static_cast<Backend*>(impl_);
@@ -7283,7 +7756,39 @@ index 22ca157..1d2bd5f 100644
      SDL_SetWindowResizable(
          b->window,
          enabled || b->expanded_view || b->freely_resizable_window
-@@ -2634,7 +3591,7 @@ bool HostWindow::wait_for_foreground() {
+@@ -2606,6 +3989,31 @@ void HostWindow::set_host_overlay(void (*overlay)(HostOverlay*)) {
+     static_cast<Backend*>(impl_)->host_overlay = overlay;
+ }
+ 
++void HostWindow::set_aux_windows(void (*event)(const void*), void (*tick)()) {
++    if (!open_ || !impl_) return;
++    auto* b = static_cast<Backend*>(impl_);
++    b->aux_window_event = event;
++    b->aux_window_tick = tick;
++}
++
++namespace {
++// The window an SDL event is addressed to, or 0 for global events.
++Uint32 sdl_event_window(const SDL_Event& e) {
++    switch (e.type) {
++        case SDL_WINDOWEVENT: return e.window.windowID;
++        case SDL_KEYDOWN: case SDL_KEYUP: return e.key.windowID;
++        case SDL_TEXTEDITING: return e.edit.windowID;
++        case SDL_TEXTINPUT: return e.text.windowID;
++        case SDL_MOUSEMOTION: return e.motion.windowID;
++        case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: return e.button.windowID;
++        case SDL_MOUSEWHEEL: return e.wheel.windowID;
++        case SDL_DROPFILE: case SDL_DROPTEXT: case SDL_DROPBEGIN:
++        case SDL_DROPCOMPLETE: return e.drop.windowID;
++        default: return 0;
++    }
++}
++}  // namespace
++
+ float HostWindow::px_per_mm() const {
+     if (!open_ || !impl_) return 96.0f / 25.4f;
+     return static_cast<const Backend*>(impl_)->px_per_mm;
+@@ -2634,7 +4042,7 @@ bool HostWindow::wait_for_foreground() {
          }
      }
      b->backgrounded = false;
@@ -7292,7 +7797,7 @@ index 22ca157..1d2bd5f 100644
          if (b->audio_direct) {
              // Rebuild the cushion rather than replaying a stale queue.
              SDL_ClearQueuedAudio(b->audio_dev);
-@@ -2679,6 +3636,59 @@ void host_request_settings_menu() {
+@@ -2679,6 +4087,239 @@ void host_request_settings_menu() {
      g_settings_menu_requested.store(true);
  }
  
@@ -7332,6 +7837,186 @@ index 22ca157..1d2bd5f 100644
 +    return impl_ && static_cast<const Backend*>(impl_)->pad_swap_ab;
 +}
 +
++bool HostWindow::binding_text(const char* key, char* buf, std::size_t size) const {
++    if (!impl_ || !key || !buf || !size) return false;
++    const auto* b = static_cast<const Backend*>(impl_);
++    std::string out;
++    if (std::strncmp(key, "bind.kb.", 8) == 0) {
++        const int bit = bind_bit(key + 8);
++        if (bit < 0 || bit >= 10) return false;
++        if (b->bind_sc[bit] != SDL_SCANCODE_UNKNOWN) out = SDL_GetScancodeName(b->bind_sc[bit]);
++    } else if (std::strncmp(key, "bind.pad.", 9) == 0) {
++        if (SDL_strcasecmp(key + 9, "menu") == 0) {
++            out = pad_codes_label(b->pad_menu);
++        } else {
++            const int bit = bind_bit(key + 9);
++            if (bit < 0) return false;
++            out = pad_codes_label(b->pad_bind[bit]);
++        }
++    } else if (std::strncmp(key, "bind.hk.", 8) == 0) {
++        const int h = hotkey_index(key + 8);
++        if (h < 0) return false;
++        out = hotkey_label(b->hotkeys[h]);
++    } else if (std::strncmp(key, "bind.cheatkey.", 14) == 0) {
++        const int i = std::strcmp(key + 14, "fast") == 0 ? 1 : 0;
++        if (b->assist_key[i] != SDL_SCANCODE_UNKNOWN) out = SDL_GetScancodeName(b->assist_key[i]);
++    } else if (std::strncmp(key, "bind.cheatpad.", 14) == 0) {
++        const int i = std::strcmp(key + 14, "fast") == 0 ? 1 : 0;
++        out = pad_code_label(b->assist_pad[i]);
++    } else {
++        return false;
++    }
++    std::snprintf(buf, size, "%s", out.c_str());
++    return true;
++}
++
++bool HostWindow::set_binding(const char* key, const char* value) {
++    if (!impl_ || !key || !value) return false;
++    auto* b = static_cast<Backend*>(impl_);
++    if (b->config_dir.empty()) return false;
++    const bool clear = !*value;
++    const std::string config = b->config_dir + "config.ini";
++    if (std::strncmp(key, "bind.kb.", 8) == 0) {
++        const int bit = bind_bit(key + 8);
++        if (bit < 0 || bit >= 10) return false;
++        const SDL_Scancode sc = clear ? SDL_SCANCODE_UNKNOWN : scancode_from_name(value);
++        if (!clear && sc == SDL_SCANCODE_UNKNOWN) return false;
++        b->bind_sc[bit] = sc;
++        ini_write_kv(b->config_dir + "keybinds.ini", "player1", key + 8,
++                     clear ? "None" : SDL_GetScancodeName(sc));
++    } else if (std::strncmp(key, "bind.pad.", 9) == 0) {
++        const char* name = key + 9;
++        if (SDL_strcasecmp(name, "menu") != 0 && bind_bit(name) < 0) return false;
++        if (!clear && !pad_code_from_name(value)) return false;
++        ini_write_kv(b->pad_config_path, "gamepad", pad_file_key(b, name),
++                     clear ? "none" : value);
++        load_pad_binds(b);
++    } else if (std::strncmp(key, "bind.hk.", 8) == 0) {
++        const int h = hotkey_index(key + 8);
++        if (h < 0) return false;
++        const HotkeyBind hb = parse_hotkey(value);
++        if (!clear && hb.key == SDLK_UNKNOWN) return false;
++        if (hb.key >= SDLK_F1 && hb.key <= SDLK_F9) {
++#if defined(GBARECOMP_RUNTIME_UI)
++            // F1-F9 load save states (Shift saves), before any hotkey.
++            if (b->runtime_ui)
++                recomp_runtime_ui_set_status(b->runtime_ui, "F1-F9 are the save state keys");
++#endif
++            return false;
++        }
++        b->hotkeys[h] = hb;
++        ini_write_kv(config, "KeyMap", kHotkeyNames[h], clear ? "" : value);
++    } else if (std::strncmp(key, "bind.cheatkey.", 14) == 0) {
++        const int i = std::strcmp(key + 14, "fast") == 0 ? 1 : 0;
++        const SDL_Scancode sc = clear ? SDL_SCANCODE_UNKNOWN : scancode_from_name(value);
++        if (!clear && sc == SDL_SCANCODE_UNKNOWN) return false;
++        b->assist_key[i] = sc;
++        ini_write_kv(config, "Launcher", i ? "assist_fast_key" : "assist_rewind_key",
++                     std::to_string(static_cast<int>(sc)));
++    } else if (std::strncmp(key, "bind.cheatpad.", 14) == 0) {
++        const int i = std::strcmp(key + 14, "fast") == 0 ? 1 : 0;
++        const int code = clear ? 0 : pad_code_from_name(value);
++        if (!clear && !code) return false;
++        b->assist_pad[i] = code;
++        ini_write_kv(config, "Launcher", i ? "assist_fast_pad" : "assist_rewind_pad",
++                     std::to_string(code));
++    } else {
++        return false;
++    }
++    return true;
++}
++
++bool HostWindow::controls_action(const char* key) {
++    if (!impl_ || !key) return false;
++    auto* b = static_cast<Backend*>(impl_);
++    if (b->config_dir.empty()) return false;
++    const std::string config = b->config_dir + "config.ini";
++    if (std::strcmp(key, "controls.reset_pad") == 0) {
++        // An empty value means "the built-in binding" to both sides.
++        for (const char* name : kPadRowNames)
++            ini_write_kv(b->pad_config_path, "gamepad", name, "");
++        load_pad_binds(b);
++    } else if (std::strcmp(key, "controls.reset_keys") == 0) {
++        for (const auto& bk : kBindKeys) {
++            if (bk.bit >= 10) continue;
++            b->bind_sc[bk.bit] = kDefaultBinds[bk.bit];
++            ini_write_kv(b->config_dir + "keybinds.ini", "player1", bk.name,
++                         SDL_GetScancodeName(kDefaultBinds[bk.bit]));
++        }
++    } else if (std::strcmp(key, "controls.reset_hotkeys") == 0) {
++        for (int h = 0; h < HK_COUNT; ++h) {
++            b->hotkeys[h] = parse_hotkey(kHotkeyDefaults[h]);
++            ini_write_kv(config, "KeyMap", kHotkeyNames[h], kHotkeyDefaults[h]);
++        }
++    } else if (std::strcmp(key, "controls.reset_cheats") == 0) {
++        b->assist_key[0] = SDL_SCANCODE_1;
++        b->assist_key[1] = SDL_SCANCODE_2;
++        b->assist_pad[0] = assist_pad_axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT, true);
++        b->assist_pad[1] = assist_pad_axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, true);
++        ini_write_kv(config, "Launcher", "assist_rewind_key", std::to_string(SDL_SCANCODE_1));
++        ini_write_kv(config, "Launcher", "assist_fast_key", std::to_string(SDL_SCANCODE_2));
++        ini_write_kv(config, "Launcher", "assist_rewind_pad", std::to_string(b->assist_pad[0]));
++        ini_write_kv(config, "Launcher", "assist_fast_pad", std::to_string(b->assist_pad[1]));
++    } else {
++        return false;
++    }
++    return true;
++}
++
++int HostWindow::deadzone_percent() const {
++    if (!impl_) return 35;
++    const auto* b = static_cast<const Backend*>(impl_);
++    return (b->stick_deadzone * 100 + 16383) / 32767;
++}
++
++void HostWindow::set_deadzone_percent(int pct) {
++    if (!impl_) return;
++    auto* b = static_cast<Backend*>(impl_);
++    pct = std::clamp(pct, 5, 90);
++    b->stick_deadzone = static_cast<Sint16>(pct * 32767 / 100);
++    if (!b->config_dir.empty())
++        ini_write_kv(b->config_dir + "config.ini", "Launcher", "deadzone", std::to_string(pct));
++}
++
++bool HostWindow::state_picture(const char* path, void** texture, int* width, int* height) {
++    if (!impl_ || !path || !texture) return false;
++    auto* b = static_cast<Backend*>(impl_);
++    std::error_code ec;
++    const auto when = std::filesystem::last_write_time(std::filesystem::path(path), ec);
++    auto it = std::find_if(b->pictures.begin(), b->pictures.end(),
++                           [&](const Backend::Picture& p) { return p.path == path; });
++    if (ec) {                                   // no picture (any more)
++        if (it != b->pictures.end()) {
++            if (it->texture) SDL_DestroyTexture(it->texture);
++            b->pictures.erase(it);
++        }
++        return false;
++    }
++    const long long stamp = static_cast<long long>(when.time_since_epoch().count());
++    if (it == b->pictures.end() || it->stamp != stamp) {
++        if (it == b->pictures.end()) {
++            b->pictures.push_back({});
++            it = b->pictures.end() - 1;
++            it->path = path;
++        }
++        if (it->texture) SDL_DestroyTexture(it->texture);
++        it->texture = nullptr;
++        it->stamp = stamp;
++        if (SDL_Surface* sf = SDL_LoadBMP(path)) {
++            it->texture = SDL_CreateTextureFromSurface(b->renderer, sf);
++            it->w = sf->w;
++            it->h = sf->h;
++            SDL_FreeSurface(sf);
++            if (it->texture) SDL_SetTextureScaleMode(it->texture, SDL_ScaleModeNearest);
++        }
++    }
++    if (!it->texture) return false;
++    *texture = it->texture;
++    if (width) *width = it->w;
++    if (height) *height = it->h;
++    return true;
++}
++
 +void HostWindow::set_screen_kind(int kind) {
 +    if (!impl_) return;
 +    auto* b = static_cast<Backend*>(impl_);
@@ -7352,7 +8037,7 @@ index 22ca157..1d2bd5f 100644
  void HostWindow::set_fps_readout(bool on) {
      if (!open_ || !impl_) return;
      auto* b = static_cast<Backend*>(impl_);
-@@ -2686,7 +3696,8 @@ void HostWindow::set_fps_readout(bool on) {
+@@ -2686,7 +4327,8 @@ void HostWindow::set_fps_readout(bool on) {
      b->fps_readout = on;
      b->fps_window_start = 0;
      b->fps_presents = 0;
@@ -7362,17 +8047,27 @@ index 22ca157..1d2bd5f 100644
  }
  
  bool HostWindow::fps_readout() const {
-@@ -2706,6 +3717,9 @@ HostWindow::Events HostWindow::pump() {
+@@ -2705,7 +4347,19 @@ HostWindow::Events HostWindow::pump() {
+     auto* b = static_cast<Backend*>(impl_);
  
      SDL_Event e;
++    const Uint32 game_window_id = SDL_GetWindowID(b->window);
      while (SDL_PollEvent(&e)) {
-+        if (e.type == SDL_RENDER_DEVICE_RESET || e.type == SDL_RENDER_TARGETS_RESET)
++        if (b->aux_window_event) {
++            const Uint32 target = sdl_event_window(e);
++            if (target != 0 && target != game_window_id) {
++                b->aux_window_event(&e);
++                continue;
++            }
++        }
++        if (e.type == SDL_RENDER_DEVICE_RESET || e.type == SDL_RENDER_TARGETS_RESET) {
 +            b->blended_texture = nullptr;
 +            b->stored_texture = nullptr;
++        }
  #if defined(GBARECOMP_RUNTIME_UI)
          const bool finger_event =
              e.type == SDL_FINGERDOWN || e.type == SDL_FINGERMOTION ||
-@@ -2737,7 +3751,7 @@ HostWindow::Events HostWindow::pump() {
+@@ -2737,7 +4391,7 @@ HostWindow::Events HostWindow::pump() {
              ImGui::SetCurrentContext(b->runtime_imgui_context);
              ImGui_ImplSDL2_ProcessEvent(&e);
          }
@@ -7381,7 +8076,7 @@ index 22ca157..1d2bd5f 100644
  #endif
          if (e.type == SDL_QUIT) {
              ev.quit = true;
-@@ -2751,13 +3765,9 @@ HostWindow::Events HostWindow::pump() {
+@@ -2751,13 +4405,9 @@ HostWindow::Events HostWindow::pump() {
              ev.terminating = true;
              ev.quit = true;
          } else if (e.type == SDL_CONTROLLERDEVICEADDED) {
@@ -7397,7 +8092,18 @@ index 22ca157..1d2bd5f 100644
          } else if (e.type == SDL_WINDOWEVENT &&
                     e.window.event == SDL_WINDOWEVENT_CLOSE) {
              ev.quit = true;
-@@ -2947,30 +3957,36 @@ HostWindow::Events HostWindow::pump() {
+@@ -2936,6 +4586,10 @@ HostWindow::Events HostWindow::pump() {
+         open_runtime_menu_from_touch(b);
+ #endif
+     }
++#if defined(GBARECOMP_RUNTIME_UI)
++    runtime_ui_repeat(b);
++    if (!b->test_ui_script.empty()) test_ui_step(b);
++#endif
+ 
+     // Build the GBA KEYINPUT value from current keyboard state via the
+     // rebindable table (keybinds.ini; defaults in kDefaultBinds).
+@@ -2947,38 +4601,57 @@ HostWindow::Events HostWindow::pump() {
              keys &= static_cast<uint16_t>(~(1u << bit));
      }
  
@@ -7435,7 +8141,7 @@ index 22ca157..1d2bd5f 100644
 +                    break;
 +                }
 +            }
-         }
++        }
 +        // Host-side A/B autofire bindings (bits 10/11 in gamepad.ini).
 +        for (int t = 0; t < 2; ++t) {
 +            for (int slot = 0; slot < Backend::kPadBindSlots; ++slot) {
@@ -7445,7 +8151,7 @@ index 22ca157..1d2bd5f 100644
 +                    break;
 +                }
 +            }
-+        }
+         }
 +    });
 +    // Two frames pressed, two released at 60 Hz = 15 presses/second.
 +    if (b->autofire_phase & 2u) {
@@ -7456,7 +8162,30 @@ index 22ca157..1d2bd5f 100644
      if (b->touch_controls) {
          const uint16_t touch_buttons = active_touch_buttons(b);
          keys &= static_cast<uint16_t>(~touch_buttons);
-@@ -3052,10 +4068,13 @@ HostWindow::Events HostWindow::pump() {
+     }
+     ev.keyinput = keys;
+ #if defined(GBARECOMP_RUNTIME_UI)
+-    if (b->runtime_ui && recomp_runtime_ui_is_open(b->runtime_ui))
+-        ev.keyinput = 0x03FFu;
++    {
++        // The game sees nothing while the menu is open, and a button still
++        // held when it closes (the B, A or Start that closed it) stays
++        // released until it is let go.
++        const bool open = b->runtime_ui && recomp_runtime_ui_is_open(b->runtime_ui);
++        const uint16_t held = static_cast<uint16_t>(~keys & 0x03FFu);
++        if (open || b->menu_was_open) {
++            b->menu_held_mask = held;
++            ev.keyinput = 0x03FFu;
++        } else if (b->menu_held_mask) {
++            b->menu_held_mask &= held;
++            ev.keyinput = static_cast<uint16_t>(keys | b->menu_held_mask);
++        }
++        b->menu_was_open = open;
++    }
+ #endif
+ 
+     int mouse_x = 0;
+@@ -3052,12 +4725,16 @@ HostWindow::Events HostWindow::pump() {
          (rewind_sc > SDL_SCANCODE_UNKNOWN && rewind_sc < SDL_NUM_SCANCODES &&
           ks[rewind_sc]) || assist_pad_down(b->controller, b->assist_pad[0]);
      const Uint32 rewind_now = SDL_GetTicks();
@@ -7470,8 +8199,11 @@ index 22ca157..1d2bd5f 100644
 +    if (ev.rewind) b->assist_rewind_repeat_at = rewind_now + 33;
      if (!rewind_down) b->assist_rewind_repeat_at = 0;
      b->assist_rewind_was_down = rewind_down;
++    if (b->aux_window_tick) b->aux_window_tick();
      return ev;
-@@ -3094,6 +4113,11 @@ bool HostWindow::drawable_size(int* /*width*/, int* /*height*/) const {
+ }
+ 
+@@ -3094,6 +4771,11 @@ bool HostWindow::drawable_size(int* /*width*/, int* /*height*/) const {
  }
  
  void HostWindow::present(const uint8_t* /*rgb888*/) {}
@@ -7483,7 +8215,14 @@ index 22ca157..1d2bd5f 100644
  
  void HostWindow::load_input_config(const char* /*dir*/,
                                     bool /*assist_tools_default*/,
-@@ -3126,6 +4150,12 @@ bool HostWindow::wait_for_foreground() { return false; }
+@@ -3120,12 +4802,25 @@ void HostWindow::set_touch_pad_visible(bool /*visible*/) {}
+ void HostWindow::set_view_margins(std::uint32_t, std::uint32_t, std::uint32_t,
+                                   std::uint32_t) {}
+ void HostWindow::set_host_overlay(void (*)(HostOverlay*)) {}
++void HostWindow::set_aux_windows(void (*)(const void*), void (*)()) {}
+ float HostWindow::px_per_mm() const { return 96.0f / 25.4f; }
+ void HostWindow::set_presentation_anchor_top(bool) {}
+ bool HostWindow::wait_for_foreground() { return false; }
  void HostWindow::haptic_pulse(int, float) {}
  void host_haptic_pulse(int, float) {}
  void host_request_settings_menu() {}
@@ -7491,16 +8230,31 @@ index 22ca157..1d2bd5f 100644
 +int host_display_refresh_hz() { return 0; }
 +void HostWindow::set_pad_swap_ab(bool /*swapped*/) {}
 +bool HostWindow::pad_swap_ab() const { return false; }
++bool HostWindow::binding_text(const char*, char*, std::size_t) const { return false; }
++bool HostWindow::set_binding(const char*, const char*) { return false; }
++bool HostWindow::controls_action(const char*) { return false; }
++int  HostWindow::deadzone_percent() const { return 35; }
++void HostWindow::set_deadzone_percent(int) {}
++bool HostWindow::state_picture(const char*, void**, int*, int*) { return false; }
 +void HostWindow::set_screen_kind(int /*kind*/) {}
 +int  HostWindow::screen_kind() const { return 0; }
  void HostWindow::set_fps_readout(bool /*on*/) {}
  bool HostWindow::fps_readout() const { return false; }
  bool HostWindow::assist_tools_enabled() const { return true; }
 diff --git a/src/runtime/host_window.h b/src/runtime/host_window.h
-index 261d693..92b26e4 100644
+index 261d693..7991b11 100644
 --- a/src/runtime/host_window.h
 +++ b/src/runtime/host_window.h
-@@ -132,6 +132,15 @@ public:
+@@ -114,6 +114,8 @@ public:
+                           std::uint32_t top, std::uint32_t bottom);
+     // Game-owned host overlay, drawn each present (null = none).
+     void set_host_overlay(void (*overlay)(HostOverlay*));
++    // Game-owned extra windows (RunOptions::aux_window_event/tick).
++    void set_aux_windows(void (*event)(const void* sdl_event), void (*tick)());
+     // Physical density of the window's display (drawable px per mm).
+     float px_per_mm() const;
+     // Portrait presentations may anchor the image to the top edge so host
+@@ -132,6 +134,33 @@ public:
      void haptic_pulse(int duration_ms, float strength);
  
      void set_fps_readout(bool on);      // presents-per-second in the title bar
@@ -7509,6 +8263,24 @@ index 261d693..92b26e4 100644
 +    // position). Persists to gamepad.ini [gamepad] layout.
 +    void set_pad_swap_ab(bool swapped);
 +    bool pad_swap_ab() const;
++    // The in-game menu's Controls section. Binding keys:
++    //   bind.kb.<a|b|select|start|right|left|up|down|r|l>  keyboard (keybinds.ini)
++    //   bind.pad.<the same|turbo_a|turbo_b|menu>            controller (gamepad.ini)
++    //   bind.hk.<Fullscreen|Pause|...>                      hotkeys (config.ini [KeyMap])
++    //   bind.cheatkey.<rewind|fast>, bind.cheatpad.<rewind|fast>
++    //                                                       cheat shortcuts ([Launcher])
++    // binding_text names what is bound ("" = nothing). set_binding takes a
++    // key or button name (SDL's names, "" to clear), applies it at once and
++    // saves it where the launcher keeps it.
++    bool binding_text(const char* key, char* buf, std::size_t size) const;
++    bool set_binding(const char* key, const char* value);
++    // controls.reset_pad / reset_keys / reset_hotkeys / reset_cheats.
++    bool controls_action(const char* key);
++    int  deadzone_percent() const;
++    void set_deadzone_percent(int pct);
++    // A save state's picture (the BMP written beside it) as a texture for the
++    // runtime menu. Cached until the file changes; false if there is none.
++    bool state_picture(const char* path, void** texture, int* width, int* height);
 +    // LCD screen model, live: 0 Raw, 1 Unlit, 2 Frontlit, 3 Backlit,
 +    // 4 Classic (the launcher's Screen model order).
 +    void set_screen_kind(int kind);
@@ -7516,7 +8288,7 @@ index 261d693..92b26e4 100644
      bool fps_readout() const;
      bool assist_tools_enabled() const;
      int  fast_forward_multiplier() const;
-@@ -140,6 +149,21 @@ public:
+@@ -140,6 +169,21 @@ public:
      // and present.
      void present(const uint8_t* rgb888);
  
@@ -7538,7 +8310,7 @@ index 261d693..92b26e4 100644
      // Push `count` int16_t mono samples (32.768 kHz) into the audio
      // output queue. Backend converts to the host device's format.
      // No-op if audio init failed or this build has no SDL2.
-@@ -170,10 +194,12 @@ public:
+@@ -170,10 +214,12 @@ public:
          // held (default Tab). Uncaps the frame limiter for as long as it's
          // down.
          bool     fast_forward = false;
@@ -7554,7 +8326,7 @@ index 261d693..92b26e4 100644
          // Edge-triggered system hotkeys (config.ini [KeyMap] bindings; see
          // load_input_config). The caller owns the semantics: fullscreen and
          // window scale route back into this window, pause gates stepping in
-@@ -202,9 +228,13 @@ public:
+@@ -202,9 +248,13 @@ public:
      Events pump();
  
  private:
@@ -7568,7 +8340,7 @@ index 261d693..92b26e4 100644
  };
  
  // Engine-wide haptic hook for game input policies (touch_input.h users).
-@@ -216,4 +246,8 @@ void host_haptic_pulse(int duration_ms, float strength);
+@@ -216,4 +266,8 @@ void host_haptic_pulse(int duration_ms, float strength);
  // menu from a context of its choosing, e.g. Back on the free overworld.
  void host_request_settings_menu();
  
@@ -7678,7 +8450,7 @@ index 1e44876..9e19d76 100644
      launch.pump_lobby=[] {
          if (auto* callbacks=recomp_netplay_host_callbacks(); callbacks && callbacks->pump)
 diff --git a/src/runtime/launcher_seam.h b/src/runtime/launcher_seam.h
-index 925164b..18551f0 100644
+index 925164b..ae28fc2 100644
 --- a/src/runtime/launcher_seam.h
 +++ b/src/runtime/launcher_seam.h
 @@ -37,8 +37,10 @@
@@ -7811,7 +8583,7 @@ index 925164b..18551f0 100644
                 opts.resize_driven_view &&
                 opts.max_resize_view_width > 240) {
          // Resize-driven games start faithful and reveal more world as the
-@@ -628,6 +667,30 @@ inline void seam_append_setting_args(std::vector<std::string>& args,
+@@ -628,6 +667,64 @@ inline void seam_append_setting_args(std::vector<std::string>& args,
  
  }  // namespace gbarecomp_seam
  
@@ -7837,12 +8609,46 @@ index 925164b..18551f0 100644
 +    launcher_game_option_count_slot() = count < 0 ? 0 : count;
 +}
 +
++// Extra Audio-page volume levels (RecompLauncherCGameVolume).
++inline const RecompLauncherCGameVolume*& launcher_game_volumes_slot() {
++    static const RecompLauncherCGameVolume* volumes = nullptr;
++    return volumes;
++}
++
++inline int& launcher_game_volume_count_slot() {
++    static int count = 0;
++    return count;
++}
++
++inline void set_launcher_game_volumes(const RecompLauncherCGameVolume* volumes,
++                                      int count) {
++    launcher_game_volumes_slot() = volumes;
++    launcher_game_volume_count_slot() = count < 0 ? 0 : count;
++}
++
++// Extra Cheats-page toggles (RecompLauncherCGameOption).
++inline const RecompLauncherCGameOption*& launcher_game_cheats_slot() {
++    static const RecompLauncherCGameOption* cheats = nullptr;
++    return cheats;
++}
++
++inline int& launcher_game_cheat_count_slot() {
++    static int count = 0;
++    return count;
++}
++
++inline void set_launcher_game_cheats(const RecompLauncherCGameOption* cheats,
++                                     int count) {
++    launcher_game_cheats_slot() = cheats;
++    launcher_game_cheat_count_slot() = count < 0 ? 0 : count;
++}
++
 +}  // namespace gbarecomp_seam
 +
  // Run the pre-boot launcher. Returns 1 if the user quit (caller returns 0
  // from main without booting), 0 to continue into run_game() — with `args`
  // extended by the launcher-committed settings when the launcher ran.
-@@ -648,6 +711,7 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
+@@ -648,6 +745,7 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
              if (i > 0 && s == "--no-launcher") { skip_once = true; continue; }
              if (i > 0 && (s == "--tcp" || s == "--steps" || s == "--frames" ||
                            s == "--no-window" || s == "--dump-bmp" ||
@@ -7850,7 +8656,7 @@ index 925164b..18551f0 100644
                            s == "--dump-png" || s == "--load-state" ||
                            s == "--rom" || s == "--help" || s == "-h"))
                  headless = true;
-@@ -689,7 +753,15 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
+@@ -689,7 +787,15 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
  #endif
  
      SeamConfig cfg;
@@ -7866,7 +8672,7 @@ index 925164b..18551f0 100644
      if (cfg.sharp_filter < 0)
          cfg.sharp_filter = opts.launcher_default_sharp_filter ? 1 : 0;
      if (cfg.affine_filter < 0)
-@@ -702,13 +774,6 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
+@@ -702,13 +808,6 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
              opts.assist_fast_forward_multiplier_default, 2, 10);
      SeamSolar solar;
      if (opts.has_solar_sensor) seam_solar_load(config_path, &solar);
@@ -7880,7 +8686,7 @@ index 925164b..18551f0 100644
      // ---- seed the launcher: last pick (rom.cfg/bios.cfg) -> game.toml -------
      // so a first run (no sidecar yet) still prefills from the paths the game
      // already declares, instead of opening blank and forcing a re-browse.
-@@ -732,6 +797,19 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
+@@ -732,6 +831,19 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
          };
      seed_rom = normalize_cached_path(seed_rom, rom_cfg);
      seed_bios = normalize_cached_path(seed_bios, bios_cfg);
@@ -7900,7 +8706,7 @@ index 925164b..18551f0 100644
      if ((seed_rom.empty() || seed_bios.empty()) &&
          opts.launcher_game_config && opts.launcher_game_config[0]) {
          // Packaged builds put game.toml beside the executable. Development
-@@ -769,12 +847,15 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
+@@ -769,12 +881,15 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
      ls.output_method = 2;                 // launcher UI renders via OpenGL
      ls.window_scale  = cfg.scale;
      ls.fullscreen    = cfg.fullscreen;
@@ -7917,7 +8723,7 @@ index 925164b..18551f0 100644
  #endif
      ls.enable_audio  = 1;
      ls.audio_freq    = 32768;             // GBA mixer base rate (display only)
-@@ -784,6 +865,9 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
+@@ -784,6 +899,9 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
      bool solar_in_launcher = false;
      if (opts.has_solar_sensor) solar_in_launcher = push_solar_settings(ls, solar);
      ls.screen_kind   = cfg.screen_kind;
@@ -7927,7 +8733,7 @@ index 925164b..18551f0 100644
      ls.aspect_index  = cfg.aspect_index;
      ls.assist_tools = cfg.assist_tools;
      ls.assist_fast_forward_multiplier =
-@@ -815,6 +899,10 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
+@@ -815,6 +933,10 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
      RecompLauncherCGameInfo gi;
      std::memset(&gi, 0, sizeof(gi));
      launcher_profile_apply("gba", &gi);   // GBA identity + capability defaults
@@ -7938,7 +8744,7 @@ index 925164b..18551f0 100644
      gi.name = opts.builtin_game_name ? opts.builtin_game_name : "GBA cartridge";
      gi.region = opts.launcher_region;
      // SHA-1 is gbarecomp's real ROM identity gate — hand the launcher the
-@@ -829,11 +917,24 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
+@@ -829,11 +951,24 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
          gi.known_sha1_hex = sha1_one;
          gi.num_known_sha1 = 1;
      }
@@ -7963,7 +8769,7 @@ index 925164b..18551f0 100644
      gi.config_path = config_path.c_str();
      gi.keybinds_path = keybinds_path.c_str();
      static const char* const kAssistBindings[] = {
-@@ -850,13 +951,15 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
+@@ -850,13 +985,15 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
      gi.assist_tools_note =
          "Rewind returns to a recent point kept in memory. Fast-forward runs "
          "without the normal frame limiter. Keyboard and controller controls "
@@ -7980,12 +8786,16 @@ index 925164b..18551f0 100644
      gi.boxart_path = opts.launcher_boxart;   // NULL => default assets/img/boxart.tga
      gi.bios_verify = &gbarecomp_seam::verify_retail_gba_bios;
      gi.rom_patch_supported =
-@@ -864,6 +967,19 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
+@@ -864,6 +1001,23 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
      gi.rom_patch_note = opts.launcher_rom_patch_note;
      gi.rom_patch_cache_dir = rom_patch_cache_dir.c_str();
      gi.rom_patch_required_sha1 = opts.launcher_required_patch_sha1;
 +    gi.game_options = gbarecomp_seam::launcher_game_options_slot();
 +    gi.num_game_options = gbarecomp_seam::launcher_game_option_count_slot();
++    gi.game_volumes = gbarecomp_seam::launcher_game_volumes_slot();
++    gi.num_game_volumes = gbarecomp_seam::launcher_game_volume_count_slot();
++    gi.game_cheats = gbarecomp_seam::launcher_game_cheats_slot();
++    gi.num_game_cheats = gbarecomp_seam::launcher_game_cheat_count_slot();
 +    gi.title_image = opts.launcher_title_image;
 +    if (opts.launcher_theme && opts.launcher_theme[0])
 +        gi.theme = opts.launcher_theme;
@@ -8000,7 +8810,7 @@ index 925164b..18551f0 100644
      gbarecomp_seam::set_has_gyro_controls(gi, opts.launcher_expose_gyro);
      gbarecomp_seam::set_presentation_filter_caps(
          gi, opts.launcher_expose_sharp_filter,
-@@ -893,6 +1009,14 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
+@@ -893,6 +1047,14 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
      if (!save_display.empty()) gi.sram_path = save_display.c_str();
  
      std::string title = std::string(gi.name) + " \xE2\x80\x94 Launcher";
@@ -8015,7 +8825,7 @@ index 925164b..18551f0 100644
  #if defined(RECOMP_UI_HAS_NETPLAY_HOST)
      try { gbarecomp_seam::configure_netplay(gi,opts,dir); }
      catch (const std::exception& e) { std::fprintf(stderr,"netplay: %s\n",e.what()); return 1; }
-@@ -906,7 +1030,11 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
+@@ -906,7 +1068,11 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
      if (rc != 0) return 0;    // unavailable: fall back to the asset picker
  #if defined(RECOMP_UI_HAS_NETPLAY_HOST)
  #if defined(RECOMP_LAUNCHER_HAS_NETPLAY_VIEW)
@@ -8028,7 +8838,7 @@ index 925164b..18551f0 100644
      cfg.netplay_view=ls.netplay_view_index;
  #endif
      try { gbarecomp_seam::accept_netplay(ls.netplay_launch,opts); }
-@@ -914,19 +1042,33 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
+@@ -914,19 +1080,33 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
  #endif
  
      // ---- persist + translate the committed settings -------------------------
@@ -8070,9 +8880,18 @@ index 925164b..18551f0 100644
      cfg.skip_launcher = ls.skip_launcher ? 1 : 0;
      cfg.widescreen    = ls.widescreen ? 1 : 0;
 diff --git a/src/runtime/mod_function_hooks.cpp b/src/runtime/mod_function_hooks.cpp
-index 97c69d0..2340946 100644
+index 97c69d0..2f23735 100644
 --- a/src/runtime/mod_function_hooks.cpp
 +++ b/src/runtime/mod_function_hooks.cpp
+@@ -7,7 +7,7 @@
+ 
+ namespace {
+ 
+-constexpr int kMaxFunctionHooks = 32;
++constexpr int kMaxFunctionHooks = 64;
+ 
+ struct FunctionHook {
+     const char* id = nullptr;
 @@ -22,8 +22,27 @@ int g_count = 0;
  std::atomic<int> g_active{0};
  std::atomic<uint64_t> g_hits{0};
@@ -10032,7 +10851,7 @@ index ab94268..95d8a1d 100644
      bool tried_timer_ = false;
  };
 diff --git a/src/runtime/multiplayer_runner.cpp b/src/runtime/multiplayer_runner.cpp
-index 7bc6a4a..fa754fe 100644
+index 7bc6a4a..93e71ef 100644
 --- a/src/runtime/multiplayer_runner.cpp
 +++ b/src/runtime/multiplayer_runner.cpp
 @@ -6,12 +6,179 @@
@@ -10435,7 +11254,7 @@ index 7bc6a4a..fa754fe 100644
 +
 +        RecompRuntimeUiItem fps_item{};
 +        fps_item.key = kMpUiKeyFps;
-+        fps_item.section = "Display";
++        fps_item.section = "Graphics";
 +        fps_item.label = "Show FPS";
 +        fps_item.description = "Show real game FPS and total display FPS.";
 +        fps_item.type = RECOMP_RUNTIME_UI_BOOL;
@@ -12664,7 +13483,7 @@ index a8cdc83..dc4ce1a 100644
  
          if (delivering) {
 diff --git a/src/runtime/runtime.cpp b/src/runtime/runtime.cpp
-index b560791..1bf70f3 100644
+index b560791..858201a 100644
 --- a/src/runtime/runtime.cpp
 +++ b/src/runtime/runtime.cpp
 @@ -155,6 +155,8 @@ struct Args {
@@ -12695,7 +13514,13 @@ index b560791..1bf70f3 100644
      // [bios] hle = true|false — service SWIs via High-Level Emulation instead
      // of the recompiled real BIOS (LLE). Default false = LLE (the oracle);
      // unimplemented SWIs fall back to LLE even when true. --bios-hle /
-@@ -236,6 +243,27 @@ struct Args {
+@@ -231,11 +238,33 @@ struct Args {
+ // vocabulary, and the F1..F9 bindings are exactly the hidden knowledge the
+ // menu exists to replace.
+ #define GBARECOMP_UI_KEY_STATE_SLOT "system.state_slot"
++#define GBARECOMP_UI_KEY_DEADZONE   "input.deadzone"
+ #define GBARECOMP_UI_KEY_FPS        "display.fps_readout"
+ #define GBARECOMP_UI_KEY_ASSIST_ENABLED "assist.enabled"
  #define GBARECOMP_UI_KEY_FAST_FORWARD   "assist.fast_forward"
  #define GBARECOMP_UI_KEY_FAST_FORWARD_SPEED "assist.fast_forward_speed"
  #define GBARECOMP_UI_KEY_REWIND          "assist.rewind"
@@ -12723,7 +13548,7 @@ index b560791..1bf70f3 100644
  
  struct RuntimeUiContext {
      HostWindow* window = nullptr;
-@@ -243,6 +271,7 @@ struct RuntimeUiContext {
+@@ -243,6 +272,7 @@ struct RuntimeUiContext {
      float* gyro_sensitivity = nullptr;
      int view_mode = RECOMP_RUNTIME_UI_VIEW_NATIVE;
      bool view_mode_dirty = false;
@@ -12731,9 +13556,41 @@ index b560791..1bf70f3 100644
      // Menu-driven state slots, drained by the main loop alongside the
      // equivalent hotkeys so both paths share one implementation.
      int state_slot = 1;
-@@ -269,6 +298,28 @@ int runtime_ui_get(void* opaque, const RecompRuntimeUiItem* item, int* out) {
+@@ -254,10 +284,28 @@ struct RuntimeUiContext {
+     bool assist_tools_enabled = true;
+     bool fast_forward_latched = false;
+     int fast_forward_multiplier = 4;
++    // Save States section: slot N's state file (its picture is that path
++    // plus ".bmp"). Set once the main loop knows where states live.
++    std::function<std::string(int)> slot_path;
+     // Game-supplied handlers for keys the engine does not own.
+     const RunOptions* opts = nullptr;
+ };
+ 
++// "state.slot.3" -> 3, else 0.
++int ui_slot_number(const char* key) {
++    if (!key || std::strncmp(key, "state.slot.", 11) != 0) return 0;
++    return std::atoi(key + 11);
++}
++
++// The menu's Map all actions start a chain of captures at their group's
++// first binding.
++const char* ui_map_all_start(const char* key) {
++    if (!key) return nullptr;
++    if (std::strcmp(key, "controls.map_pad") == 0) return "bind.pad.up";
++    if (std::strcmp(key, "controls.map_keys") == 0) return "bind.kb.up";
++    return nullptr;
++}
++
+ int runtime_ui_get(void* opaque, const RecompRuntimeUiItem* item, int* out) {
+     auto* c = static_cast<RuntimeUiContext*>(opaque);
+     if (!c || !c->window || !item || !out) return 0;
+@@ -268,7 +316,31 @@ int runtime_ui_get(void* opaque, const RecompRuntimeUiItem* item, int* out) {
+     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_AUDIO) == 0) *out = c->window->audio_enabled();
      else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_VOLUME) == 0) *out = c->window->volume();
      else if (std::strcmp(item->key, GBARECOMP_UI_KEY_STATE_SLOT) == 0) *out = c->state_slot;
++    else if (std::strcmp(item->key, GBARECOMP_UI_KEY_DEADZONE) == 0) *out = c->window->deadzone_percent();
++    else if (ui_slot_number(item->key)) *out = 0;
      else if (std::strcmp(item->key, GBARECOMP_UI_KEY_FPS) == 0) *out = c->window->fps_readout();
 +    else if (std::strcmp(item->key, GBARECOMP_UI_KEY_SCREEN_MODEL) == 0)
 +        *out = c->window->screen_kind();
@@ -12760,7 +13617,7 @@ index b560791..1bf70f3 100644
      else if (std::strcmp(item->key, GBARECOMP_UI_KEY_ASSIST_ENABLED) == 0)
          *out = c->assist_tools_enabled;
      else if (std::strcmp(item->key, GBARECOMP_UI_KEY_FAST_FORWARD) == 0)
-@@ -289,22 +340,47 @@ int runtime_ui_get(void* opaque, const RecompRuntimeUiItem* item, int* out) {
+@@ -289,22 +361,60 @@ int runtime_ui_get(void* opaque, const RecompRuntimeUiItem* item, int* out) {
  int runtime_ui_set(void* opaque, const RecompRuntimeUiItem* item, int value) {
      auto* c = static_cast<RuntimeUiContext*>(opaque);
      if (!c || !c->window || !item) return 0;
@@ -12797,6 +13654,19 @@ index b560791..1bf70f3 100644
 +    } else if (std::strcmp(item->key, GBARECOMP_UI_KEY_STATE_SLOT) == 0)
          c->state_slot = std::clamp(value, 1, c->state_slot_count);
 -    else if (std::strcmp(item->key, GBARECOMP_UI_KEY_FPS) == 0)
++    else if (std::strcmp(item->key, GBARECOMP_UI_KEY_DEADZONE) == 0)
++        c->window->set_deadzone_percent(value);
++    else if (const int slot = ui_slot_number(item->key)) {
++        // 1 = save here (the menu stays open and shows the new picture),
++        // 2 = load (back to the game). Both run on the main loop.
++        if (value == 1) {
++            c->pending_save_slot = slot;
++        } else if (value == 2) {
++            c->pending_load_slot = slot;
++            recomp_runtime_ui_close(c->ui);
++        }
++        return 1;
++    }
 +    else if (std::strcmp(item->key, GBARECOMP_UI_KEY_FPS) == 0) {
          c->window->set_fps_readout(value != 0);
 +        persist("fps_readout", std::to_string(c->window->fps_readout()));
@@ -12816,7 +13686,87 @@ index b560791..1bf70f3 100644
      else if (std::strcmp(item->key, GBARECOMP_UI_KEY_ASSIST_ENABLED) == 0) {
          c->assist_tools_enabled = value != 0;
          if (!c->assist_tools_enabled) c->fast_forward_latched = false;
-@@ -441,6 +517,82 @@ bool parse_int(std::string_view text, int* out) {
+@@ -349,6 +459,14 @@ int runtime_ui_action(void* opaque, const RecompRuntimeUiItem* item) {
+         recomp_runtime_ui_close(c->ui);
+         return 1;
+     }
++#if defined(RECOMP_RUNTIME_UI_HAS_BINDINGS)
++    if (const char* first = ui_map_all_start(item->key)) {
++        recomp_runtime_ui_begin_capture(c->ui, first, 1);
++        return 1;
++    }
++#endif
++    if (std::strncmp(item->key, "controls.", 9) == 0 && c->window)
++        return c->window->controls_action(item->key) ? 1 : 0;
+     if (c->opts && c->opts->ui_action) return c->opts->ui_action(item->key);
+     return 0;
+ }
+@@ -358,15 +476,53 @@ int runtime_ui_get_text(void* opaque, const RecompRuntimeUiItem* item,
+                         char* buf, std::size_t buf_size) {
+     auto* c = static_cast<RuntimeUiContext*>(opaque);
+     if (!c || !item || !buf || buf_size == 0) return 0;
++    if (std::strncmp(item->key, "bind.", 5) == 0)
++        return c->window && c->window->binding_text(item->key, buf, buf_size) ? 1 : 0;
++    if (const int slot = ui_slot_number(item->key)) {
++        // "Dec 05  2:32 PM" for a used slot, "" for an empty one.
++        buf[0] = 0;
++        if (!c->slot_path) return 1;
++        std::error_code ec;
++        const auto when = std::filesystem::last_write_time(c->slot_path(slot), ec);
++        if (ec) return 1;
++        const auto sys = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
++            when - std::filesystem::file_time_type::clock::now() +
++            std::chrono::system_clock::now());
++        const std::time_t t = std::chrono::system_clock::to_time_t(sys);
++        std::tm local{};
++#if defined(_WIN32)
++        localtime_s(&local, &t);
++#else
++        localtime_r(&t, &local);
++#endif
++        static const char* const kMonths[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
++                                              "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
++        const int hour = local.tm_hour % 12 == 0 ? 12 : local.tm_hour % 12;
++        std::snprintf(buf, buf_size, "%s %02d  %d:%02d %s", kMonths[local.tm_mon % 12],
++                      local.tm_mday, hour, local.tm_min, local.tm_hour < 12 ? "AM" : "PM");
++        return 1;
++    }
+     if (c->opts && c->opts->ui_get_text)
+         return c->opts->ui_get_text(item->key, buf, buf_size);
+     return 0;
+ }
+ 
++// The picture saved with a state slot.
++int runtime_ui_get_image(void* opaque, const RecompRuntimeUiItem* item, void** texture,
++                         int* width, int* height) {
++    auto* c = static_cast<RuntimeUiContext*>(opaque);
++    const int slot = item ? ui_slot_number(item->key) : 0;
++    if (!c || !c->window || !slot || !c->slot_path) return 0;
++    const std::string picture = c->slot_path(slot) + ".bmp";
++    return c->window->state_picture(picture.c_str(), texture, width, height) ? 1 : 0;
++}
++
+ int runtime_ui_set_text(void* opaque, const RecompRuntimeUiItem* item,
+                         const char* value) {
+     auto* c = static_cast<RuntimeUiContext*>(opaque);
+     if (!c || !item || !value) return 0;
++    if (std::strncmp(item->key, "bind.", 5) == 0)
++        return c->window && c->window->set_binding(item->key, value) ? 1 : 0;
+     if (c->opts && c->opts->ui_set_text)
+         return c->opts->ui_set_text(item->key, value);
+     return 0;
+@@ -381,9 +537,7 @@ int runtime_ui_enabled(void* opaque, const RecompRuntimeUiItem* item) {
+     if (c->assist_tools_exposed &&
+         std::strcmp(item->key, GBARECOMP_UI_KEY_ASSIST_ENABLED) != 0 &&
+         (std::strncmp(item->key, "assist.", 7) == 0 ||
+-         std::strcmp(item->key, GBARECOMP_UI_KEY_STATE_SLOT) == 0 ||
+-         std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_SAVE_STATE) == 0 ||
+-         std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_LOAD_STATE) == 0))
++         false))
+         return c->assist_tools_enabled;
+     if (c->opts && c->opts->ui_enabled) return c->opts->ui_enabled(item->key);
+     return 1;
+@@ -441,6 +595,82 @@ bool parse_int(std::string_view text, int* out) {
      return true;
  }
  
@@ -12899,7 +13849,7 @@ index b560791..1bf70f3 100644
  bool parse_float(std::string_view text, float* out) {
      std::string s(text);
      char* end = nullptr;
-@@ -756,6 +908,12 @@ bool apply_toml_file(const std::filesystem::path& path, Args* args,
+@@ -756,6 +986,12 @@ bool apply_toml_file(const std::filesystem::path& path, Args* args,
              args->resize_view = (val == "true" || val == "1");
          } else if (section == "video" && key == "sharp_filter") {
              args->sharp_filter = (val == "true" || val == "1");
@@ -12912,7 +13862,7 @@ index b560791..1bf70f3 100644
          } else if (section == "video" && key == "affine_filter") {
              args->affine_filter = (val == "true" || val == "1");
          } else if (section == "video" && key == "widescreen") {
-@@ -790,7 +948,8 @@ constexpr std::string_view kCliValueFlags[] = {
+@@ -790,7 +1026,8 @@ constexpr std::string_view kCliValueFlags[] = {
      "--dump-png",    "--load-state",    "--view-width",    "--widescreen",
      "--save",        "--save-path",     "--gyro-sensitivity",
      "--sharp-filter", "--linear-filter", "--affine-filter", "--screen",
@@ -12922,7 +13872,7 @@ index b560791..1bf70f3 100644
  };
  
  bool cli_flag_takes_value(std::string_view flag) {
-@@ -926,6 +1085,36 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
+@@ -926,6 +1163,36 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
              args->frames_set = true;
              continue;
          }
@@ -12959,7 +13909,7 @@ index b560791..1bf70f3 100644
          if (s == "--scale") {
              const char* v = need_value("--scale");
              if (!v) return false;
-@@ -935,6 +1124,42 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
+@@ -935,6 +1202,42 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
              }
              continue;
          }
@@ -13002,16 +13952,17 @@ index b560791..1bf70f3 100644
          if (s == "--tcp") {
              const char* v = need_value("--tcp");
              if (!v) return false;
-@@ -1264,6 +1489,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -1264,6 +1567,9 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
          ~RamDispatchHookReset() {
              g_runtime_ram_dispatch_hook = nullptr;
              g_runtime_force_interp_hook = nullptr;
 +            g_runtime_before_solo_instruction = nullptr;
 +            g_runtime_before_solo_instruction_pc = 0;
++            g_runtime_cheats_enabled = 0;
          }
      } ram_dispatch_hook_reset;
  
-@@ -1273,9 +1500,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -1273,9 +1579,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
      gba::g_rom_read16_override = nullptr;
      gba::g_rom_read32_override = nullptr;
      gba::g_ws_tilemap_provider = nullptr;
@@ -13023,7 +13974,7 @@ index b560791..1bf70f3 100644
      gba::g_ws_obj_margin_provider = nullptr;
      gba::g_ws_bg_x_provider = nullptr;
      gba::g_ws_bg_x_provider_layers = 0xFu;
-@@ -1291,6 +1520,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -1291,6 +1599,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
      g_runtime_thumb_alu_imm_override = nullptr;
      g_runtime_bus_read_override = nullptr;
      Args args;
@@ -13031,7 +13982,7 @@ index b560791..1bf70f3 100644
  
      // Seed built-in defaults from the caller (the per-game runner).
      // CLI / TOML can still override these.
-@@ -1412,8 +1642,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -1412,8 +1721,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
          spec.dialog_title   = "Select the game ROM (.gba)";
          spec.cache_filename = "rom.cfg";
          spec.expected_size  = 0;  // GBA ROMs vary in size; SHA-1 covers it
@@ -13044,7 +13995,7 @@ index b560791..1bf70f3 100644
          auto r = resolve_asset(args.rom, spec, argv[0]);
          if (!r.ok) {
              std::fprintf(stderr,
-@@ -1459,7 +1691,9 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -1459,7 +1770,9 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
          return 1;
      }
      std::string rom_sha1 = lower_ascii(gba::sha1(rom.data(), rom.size()).hex());
@@ -13055,7 +14006,7 @@ index b560791..1bf70f3 100644
          std::fprintf(stderr,
                       "[gbarecomp:runtime] ROM SHA-1 mismatch: got %s expected %s\n",
                       rom_sha1.c_str(), args.rom_sha1.c_str());
-@@ -1473,19 +1707,70 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -1473,19 +1786,70 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
          return 1;
      }
  
@@ -13132,7 +14083,7 @@ index b560791..1bf70f3 100644
              boot.affine_filter=args.affine_filter;
              if (args.frames_set) {
                  if (args.frames<=0) throw std::invalid_argument("invalid netplay frame limit");
-@@ -1497,7 +1782,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -1497,7 +1861,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
              boot.local_save=args.save_path;
              if (boot.local_save.empty()) { boot.local_save=args.rom; boot.local_save.replace_extension(".sav"); }
              boot.config_directory=std::filesystem::absolute(argv[0]).parent_path();
@@ -13145,7 +14096,7 @@ index b560791..1bf70f3 100644
          } catch (const std::exception& e) {
              std::fprintf(stderr,"[gbarecomp:netplay] %s\n",e.what());
              return 1;
-@@ -1581,16 +1870,22 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -1581,16 +1949,22 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
      // dispatching generated code (device/IRQ/BIOS/clock path unchanged). This is
      // the interp side of the recomp-vs-interp first-divergence oracle; the recomp
      // side is the same binary with the flag unset. See COSIM_ORACLE.md §1.
@@ -13172,7 +14123,7 @@ index b560791..1bf70f3 100644
          std::fprintf(stderr,
                       "force_interp=REJECTED strict static mode requires the "
                       "generated native backend\n");
-@@ -1767,6 +2062,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -1767,6 +2141,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
          bus.set_solar_enabled(opts.has_solar_sensor ||
                                (se && se[0] && se[0] != '0'));
      }
@@ -13180,7 +14131,7 @@ index b560791..1bf70f3 100644
      bus.set_rom(rom.data(), rom.size());
      if (!args.quiet && bus.matrix().active()) {
          std::printf(
-@@ -2016,7 +2312,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -2016,7 +2391,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
      // GBARECOMP_SELFHEAL_RECOMPILE; no-op + a clear banner when off). The cache
      // is keyed by the cart SHA-1 so a different ROM gets a fresh DLL set; the
      // BIOS snapshot is the immutable code image for BIOS-region heals.
@@ -13190,7 +14141,7 @@ index b560791..1bf70f3 100644
  
      // Widescreen Step B tilemap-provenance probe (debug-only; no-op unless
      // GBARECOMP_WS_PROBE_DRAWMETATILE is set). Installs the function-entry hook
-@@ -2128,9 +2425,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -2128,9 +2504,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
      auto step_once = [&]() -> bool {
          last_step_cycles = 0;
          // Game-thread-only: fold any worker-finished native overlays into the
@@ -13204,7 +14155,7 @@ index b560791..1bf70f3 100644
          if (bus.io().halted()) {
              ++halt_steps;
              uint32_t idle_budget = gba::GbaPpu::kCyclesPerFrame;
-@@ -2180,6 +2478,12 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -2180,6 +2557,12 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
      };
  
      // ── Save-state hooks ───────────────────────────────────────────
@@ -13217,7 +14168,7 @@ index b560791..1bf70f3 100644
      // Only ever invoked at a clean dispatch boundary: TCP commands run
      // between step calls, and the host-window hotkey is sampled at the
      // top of a loop iteration (never mid-runtime_dispatch). See
-@@ -2219,6 +2523,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -2219,6 +2602,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
          g_runtime_cycles = 0;
          runtime_fp_reset();
          ++g_runtime_state_epoch;
@@ -13225,7 +14176,7 @@ index b560791..1bf70f3 100644
          return true;
      };
      auto do_savestate_save_bytes = [&](std::vector<uint8_t>& bytes,
-@@ -2235,6 +2540,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -2235,6 +2619,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
          g_runtime_cycles = 0;
          runtime_fp_reset();
          ++g_runtime_state_epoch;
@@ -13233,7 +14184,7 @@ index b560791..1bf70f3 100644
          return true;
      };
  
-@@ -2321,6 +2627,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -2321,6 +2706,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
      if (opts.extended_view_frame) {
          runtime_set_frame_start_hook(publish_extended_view_frame);
          publish_extended_view_frame();
@@ -13241,7 +14192,7 @@ index b560791..1bf70f3 100644
      }
      struct ClearFrameStartHook {
          ~ClearFrameStartHook() { runtime_set_frame_start_hook(nullptr); }
-@@ -2867,6 +3174,14 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -2867,8 +3253,17 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                                  opts.touch_gesture_claims,
                                  opts.touch_pad_default, args.touch_emulation);
              win.set_touch_config_dir(exe_dir.c_str());
@@ -13255,8 +14206,11 @@ index b560791..1bf70f3 100644
 +#endif
          }
          win.set_host_overlay(opts.host_overlay);
++        win.set_aux_windows(opts.aux_window_event, opts.aux_window_tick);
          win.set_view_margins(ppu.view_extra_left(), ppu.view_extra_right(),
-@@ -2908,9 +3223,12 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+                              ppu.view_extra_top(), ppu.view_extra_bottom());
+         touch_window = &win;
+@@ -2908,9 +3303,12 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                           "(reads, touch_*, game commands, queued savestates; no step)\n",
                           observe_port);
          }
@@ -13270,7 +14224,7 @@ index b560791..1bf70f3 100644
  #if defined(GBARECOMP_RUNTIME_UI)
          runtime_ui_context.window = &win;
          runtime_ui_context.gyro_sensitivity = &args.gyro_sensitivity;
-@@ -2940,7 +3258,12 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -2940,12 +3338,24 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
          RecompRuntimeUiStandardConfig runtime_ui_config{};
          runtime_ui_config.menu.title = runtime_title;
          runtime_ui_config.menu.subtitle = "Game Boy Advance runtime settings";
@@ -13284,8 +14238,116 @@ index b560791..1bf70f3 100644
  #if defined(RECOMP_RUNTIME_UI_HAS_PRESENTATION_FLAGS)
          if (opts.ui_touch_friendly) {
              runtime_ui_config.menu.presentation_flags |=
-@@ -3063,17 +3386,73 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
-                 rewind_item.section     = "Assist Tools";
+                 RECOMP_RUNTIME_UI_PRESENTATION_TOUCH_FRIENDLY;
+         }
++#endif
++#if defined(RECOMP_RUNTIME_UI_HAS_TABS)
++        // Section tabs over one list: shoulder buttons / Tab switch sections.
++        if (!opts.ui_touch_friendly) {
++            runtime_ui_config.menu.presentation_flags |=
++                RECOMP_RUNTIME_UI_PRESENTATION_TABBED;
++        }
+ #endif
+         runtime_ui_config.menu.callbacks.context = &runtime_ui_context;
+         runtime_ui_config.menu.callbacks.get_value = runtime_ui_get;
+@@ -2955,17 +3365,28 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+ #if defined(RECOMP_RUNTIME_UI_HAS_TEXT)
+         runtime_ui_config.menu.callbacks.get_text = runtime_ui_get_text;
+         runtime_ui_config.menu.callbacks.set_text = runtime_ui_set_text;
++#if defined(RECOMP_RUNTIME_UI_HAS_BINDINGS)
++        runtime_ui_config.menu.callbacks.get_image = runtime_ui_get_image;
++#endif
+ #endif
+         runtime_ui_config.features =
+             RECOMP_RUNTIME_UI_STANDARD_LINEAR_FILTER |
+             RECOMP_RUNTIME_UI_STANDARD_AUDIO |
+             RECOMP_RUNTIME_UI_STANDARD_VOLUME |
+             RECOMP_RUNTIME_UI_STANDARD_RESUME;
++#if defined(RECOMP_RUNTIME_UI_HAS_TABS)
++        // The tabbed menu draws its own Resume button.
++        if (runtime_ui_config.menu.presentation_flags &
++            RECOMP_RUNTIME_UI_PRESENTATION_TABBED)
++            runtime_ui_config.features &= ~RECOMP_RUNTIME_UI_STANDARD_RESUME;
++#endif
++#if !defined(RECOMP_RUNTIME_UI_HAS_BINDINGS)
+         if (!opts.expose_assist_tools) {
+             runtime_ui_config.features |=
+                 RECOMP_RUNTIME_UI_STANDARD_SAVE_STATE |
+                 RECOMP_RUNTIME_UI_STANDARD_LOAD_STATE;
+         }
++#endif
+         // INTEGER_SCALE is deliberately absent: HostWindow::adjust_scale only
+         // ever produces integer scales (clamped 1..8), so there is no
+         // fractional mode for a toggle to switch off. Offering one would
+@@ -2995,49 +3416,21 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+         // wrote last would silently drop the others.
+         if (opts.launcher_expose_gyro) runtime_ui_extras.push_back(gyro_item);
+ #endif
+-        RecompRuntimeUiItem slot_item{};
+-        slot_item.key         = GBARECOMP_UI_KEY_STATE_SLOT;
+-        slot_item.section     = opts.expose_assist_tools
+-                                    ? "Assist Tools" : "System";
+-        slot_item.label       = "State slot";
+-        slot_item.description = "Slot used by Save state and Load state "
+-                                "(slots 1-9 also have function-key shortcuts).";
+-        slot_item.type        = RECOMP_RUNTIME_UI_INT;
+-        slot_item.minimum     = 1;
+-        slot_item.maximum     = runtime_ui_context.state_slot_count;
+-        slot_item.step        = 1;
+         if (opts.expose_assist_tools) {
+             RecompRuntimeUiItem enabled_item{};
+             enabled_item.key         = GBARECOMP_UI_KEY_ASSIST_ENABLED;
+-            enabled_item.section     = "Assist Tools";
+-            enabled_item.label       = "Assist Tools";
++            enabled_item.section     = "Cheats";
++            enabled_item.label       = "Cheats";
+             enabled_item.description =
+-                "Enable save states, fast-forward, and rewind.";
++                "Enable fast-forward, rewind, and the game's own cheats.";
+             enabled_item.type        = RECOMP_RUNTIME_UI_BOOL;
+             runtime_ui_extras.push_back(enabled_item);
+         }
+-        runtime_ui_extras.push_back(slot_item);
+ 
+         if (opts.expose_assist_tools) {
+-            RecompRuntimeUiItem save_item{};
+-            save_item.key         = RECOMP_RUNTIME_UI_KEY_SAVE_STATE;
+-            save_item.section     = "Assist Tools";
+-            save_item.label       = "Save state";
+-            save_item.description = "Save the current position to this slot.";
+-            save_item.type        = RECOMP_RUNTIME_UI_ACTION;
+-            runtime_ui_extras.push_back(save_item);
+-
+-            RecompRuntimeUiItem load_item{};
+-            load_item.key         = RECOMP_RUNTIME_UI_KEY_LOAD_STATE;
+-            load_item.section     = "Assist Tools";
+-            load_item.label       = "Load state";
+-            load_item.description = "Restore the selected state slot.";
+-            load_item.type        = RECOMP_RUNTIME_UI_ACTION;
+-            runtime_ui_extras.push_back(load_item);
+-
+             RecompRuntimeUiItem fast_forward_item{};
+             fast_forward_item.key         = GBARECOMP_UI_KEY_FAST_FORWARD;
+-            fast_forward_item.section     = "Assist Tools";
++            fast_forward_item.section     = "Cheats";
+             fast_forward_item.label       = "Fast-forward";
+             fast_forward_item.description =
+                 "Run without the normal frame limiter until switched off.";
+@@ -3047,7 +3440,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+             RecompRuntimeUiItem fast_forward_speed_item{};
+             fast_forward_speed_item.key =
+                 GBARECOMP_UI_KEY_FAST_FORWARD_SPEED;
+-            fast_forward_speed_item.section = "Assist Tools";
++            fast_forward_speed_item.section = "Cheats";
+             fast_forward_speed_item.label = "Fast-forward speed";
+             fast_forward_speed_item.description =
+                 "Target emulation multiplier while Fast-forward is active.";
+@@ -3060,34 +3453,210 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+             if (opts.rewind_history_seconds > 0) {
+                 RecompRuntimeUiItem rewind_item{};
+                 rewind_item.key         = GBARECOMP_UI_KEY_REWIND;
+-                rewind_item.section     = "Assist Tools";
++                rewind_item.section     = "Cheats";
                  rewind_item.label       = "Rewind 1 second";
                  rewind_item.description =
 -                    "Return to an earlier point kept in temporary memory.";
@@ -13353,14 +14415,149 @@ index b560791..1bf70f3 100644
 +
          RecompRuntimeUiItem fps_item{};
          fps_item.key         = GBARECOMP_UI_KEY_FPS;
-         fps_item.section     = "Display";
+-        fps_item.section     = "Display";
++        fps_item.section     = "Graphics";
          fps_item.label       = "Show FPS";
 -        fps_item.description = "Presents-per-second in the window title bar.";
 +        fps_item.description = "Show real game FPS and total display FPS, including interpolated frames.";
          fps_item.type        = RECOMP_RUNTIME_UI_BOOL;
          runtime_ui_extras.push_back(fps_item);
  
-@@ -3100,7 +3479,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
++#if defined(RECOMP_RUNTIME_UI_HAS_BINDINGS)
++        // Controls: everything the launcher's controller page and hotkey list
++        // offer, rebindable here and saved to the same files.
++        {
++            auto add = [&](const char* key, const char* label, const char* desc,
++                           RecompRuntimeUiItemType type, int minimum = 0,
++                           int maximum = 0, int step = 0) {
++                RecompRuntimeUiItem it{};
++                it.key = key;
++                it.section = "Controls";
++                it.label = label;
++                it.description = desc;
++                it.type = type;
++                it.minimum = minimum;
++                it.maximum = maximum;
++                it.step = step;
++                runtime_ui_extras.push_back(it);
++            };
++            const auto H = RECOMP_RUNTIME_UI_HEADER;
++            const auto B = RECOMP_RUNTIME_UI_BINDING;
++            const auto A = RECOMP_RUNTIME_UI_ACTION;
++            add(GBARECOMP_UI_KEY_DEADZONE, "Stick deadzone",
++                "How far a stick must move before it counts. Raise it if Samus "
++                "drifts with the stick at rest.", RECOMP_RUNTIME_UI_INT, 0, 100, 5);
++            static const char* const kPadDesc =
++                "Choose this, then press the controller button for it. Up, "
++                "Down, Left and Right can also be a stick direction.";
++            add("ctl.h.pad", "Controller", nullptr, H);
++            add("bind.pad.up", "Up", kPadDesc, B, 1);
++            add("bind.pad.down", "Down", kPadDesc, B, 1);
++            add("bind.pad.left", "Left", kPadDesc, B, 1);
++            add("bind.pad.right", "Right", kPadDesc, B, 1);
++            add("bind.pad.a", "A", kPadDesc, B, 1);
++            add("bind.pad.turbo_a", "A (Autofire)",
++                "Held, this presses A about 15 times a second.", B, 1);
++            add("bind.pad.b", "B", kPadDesc, B, 1);
++            add("bind.pad.turbo_b", "B (Autofire)",
++                "Held, this presses B about 15 times a second.", B, 1);
++            add("bind.pad.l", "L", kPadDesc, B, 1);
++            add("bind.pad.r", "R", kPadDesc, B, 1);
++            add("bind.pad.start", "Start", kPadDesc, B, 1);
++            add("bind.pad.select", "Select",
++                "The game's Select. Metroid Fusion only uses it for the "
++                "A+B+Select+Start soft reset.", B, 1);
++            add("bind.pad.menu", "Menu", "The controller button that opens this menu.", B, 1);
++            add("controls.map_pad", "Map all buttons",
++                "Asks for each controller button in turn, from Up to Menu.", A);
++            add("controls.reset_pad", "Reset controller buttons",
++                "Puts every controller button back to its default.", A);
++            static const char* const kKeyDesc = "Choose this, then press the key for it.";
++            add("ctl.h.kb", "Keyboard", nullptr, H);
++            add("bind.kb.up", "Up", kKeyDesc, B, 0);
++            add("bind.kb.down", "Down", kKeyDesc, B, 0);
++            add("bind.kb.left", "Left", kKeyDesc, B, 0);
++            add("bind.kb.right", "Right", kKeyDesc, B, 0);
++            add("bind.kb.a", "A", kKeyDesc, B, 0);
++            add("bind.kb.b", "B", kKeyDesc, B, 0);
++            add("bind.kb.l", "L", kKeyDesc, B, 0);
++            add("bind.kb.r", "R", kKeyDesc, B, 0);
++            add("bind.kb.start", "Start", kKeyDesc, B, 0);
++            add("bind.kb.select", "Select", kKeyDesc, B, 0);
++            add("controls.map_keys", "Map all keys",
++                "Asks for each key in turn, from Up to Select.", A);
++            add("controls.reset_keys", "Reset keys", "Puts every key back to its default.", A);
++            if (opts.expose_assist_tools) {
++                add("ctl.h.cheats", "Cheat shortcuts", nullptr, H);
++                add("bind.cheatkey.rewind", "Rewind (key)",
++                    "Hold to rewind while Cheats are on.", B, 0);
++                add("bind.cheatkey.fast", "Fast-forward (key)",
++                    "Hold to fast-forward while Cheats are on.", B, 0);
++                add("bind.cheatpad.rewind", "Rewind (controller)",
++                    "Hold to rewind while Cheats are on.", B, 1);
++                add("bind.cheatpad.fast", "Fast-forward (controller)",
++                    "Hold to fast-forward while Cheats are on.", B, 1);
++                add("controls.reset_cheats", "Reset cheat shortcuts",
++                    "Back to 1 and 2 on the keyboard and the triggers on a controller.", A);
++            }
++            add("ctl.h.hotkeys", "Hotkeys", nullptr, H);
++            add("bind.hk.Fullscreen", "Fullscreen",
++                "Switches between window and fullscreen.", B, 2);
++            add("bind.hk.Pause", "Pause", "Pauses and resumes the game.", B, 2);
++            add("bind.hk.Turbo", "Turbo", "Runs the game fast while held.", B, 2);
++            add("bind.hk.WindowBigger", "Window bigger",
++                "Makes the game window one step bigger.", B, 2);
++            add("bind.hk.WindowSmaller", "Window smaller",
++                "Makes the game window one step smaller.", B, 2);
++            add("bind.hk.VolumeUp", "Volume up", "Raises the volume.", B, 2);
++            add("bind.hk.VolumeDown", "Volume down", "Lowers the volume.", B, 2);
++            add("bind.hk.DisplayPerf", "FPS readout",
++                "Shows or hides the frame-rate readout.", B, 2);
++            add("controls.reset_hotkeys", "Reset hotkeys",
++                "Puts every hotkey back to its default.", A);
++        }
++#endif
++
+         if (opts.ui_extra_items && opts.ui_extra_item_count) {
+             const auto* game_items =
+                 static_cast<const RecompRuntimeUiItem*>(opts.ui_extra_items);
+             runtime_ui_extras.insert(runtime_ui_extras.end(), game_items,
+                                      game_items + opts.ui_extra_item_count);
+         }
++#if defined(RECOMP_RUNTIME_UI_HAS_BINDINGS)
++        // Save States, last so it is the rightmost tab: one row per slot,
++        // each with Save and Load, and the picture taken when it was saved.
++        {
++            static char keys[10][24], labels[10][16];
++            for (int slot = 1; slot <= runtime_ui_context.state_slot_count; ++slot) {
++                std::snprintf(keys[slot - 1], sizeof(keys[0]), "state.slot.%d", slot);
++                std::snprintf(labels[slot - 1], sizeof(labels[0]), "Slot %d", slot);
++                RecompRuntimeUiItem it{};
++                it.key = keys[slot - 1];
++                it.section = "Save States";
++                it.label = labels[slot - 1];
++                it.description = slot <= 9
++                    ? "Left and Right choose Save or Load. Shift+F-key saves "
++                      "here and the F-key loads it while playing."
++                    : "Left and Right choose Save or Load.";
++                it.type = RECOMP_RUNTIME_UI_SLOT;
++                runtime_ui_extras.push_back(it);
++            }
++        }
++#endif
+         runtime_ui_config.extra_items      = runtime_ui_extras.data();
+         runtime_ui_config.extra_item_count = runtime_ui_extras.size();
+ 
+         runtime_ui_context.ui =
+             recomp_runtime_ui_create_standard(&runtime_ui_config);
++#if defined(RECOMP_RUNTIME_UI_HAS_TABS)
++        // Themes that letter the menu with the game's own font read it here.
++        recomp_runtime_ui_set_rom(runtime_ui_context.ui, rom.data(), rom.size());
++#endif
+         win.set_runtime_ui(runtime_ui_context.ui);
+ #endif
+         sync_resize_driven_view();
+@@ -3100,10 +3669,14 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
      // may additionally expose slot 10 without changing the established
      // function-key shortcut scheme.
      auto slot_path = [&](int slot) -> std::string {
@@ -13370,7 +14567,13 @@ index b560791..1bf70f3 100644
          p.replace_extension(".state" + std::to_string(slot));
          return p.string();
      };
-@@ -3131,6 +3511,14 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
++#if defined(GBARECOMP_RUNTIME_UI)
++    runtime_ui_context.slot_path = slot_path;
++#endif
+     // Mobile suspend: a state written whenever the OS backgrounds the app,
+     // plus a marker that exists only while the app is suspended. If the OS
+     // kills the process in the background the marker survives, and the next
+@@ -3131,6 +3704,14 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
          std::vector<uint8_t> state;
      };
      std::deque<RewindPoint> rewind_history;
@@ -13385,7 +14588,7 @@ index b560791..1bf70f3 100644
      const uint64_t rewind_interval = std::max<uint64_t>(
          1, opts.rewind_capture_interval_frames);
      const std::size_t rewind_capacity = opts.rewind_history_seconds == 0
-@@ -3155,6 +3543,12 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3155,6 +3736,12 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
          if (!rewind_capacity || !assist_tools_enabled()) return;
          const uint64_t frame = ppu.frame_count();
          if (frame < next_rewind_capture_frame) return;
@@ -13398,7 +14601,7 @@ index b560791..1bf70f3 100644
          RewindPoint point;
          point.frame = frame;
          std::string e;
-@@ -3284,6 +3678,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3284,6 +3871,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
          Save,
          Load,
          Rewind,
@@ -13407,7 +14610,7 @@ index b560791..1bf70f3 100644
      };
      struct AssistScriptEvent {
          uint64_t pump = 0;
-@@ -3295,6 +3691,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3295,6 +3884,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
      std::size_t assist_script_index = 0;
      uint64_t assist_script_pump = 0;
      bool assist_script_fast = false;
@@ -13415,7 +14618,7 @@ index b560791..1bf70f3 100644
      if (const char* env = std::getenv("GBARECOMP_ASSIST_SCRIPT");
          env && env[0]) {
          const std::string script(env);
-@@ -3324,6 +3721,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3324,6 +3914,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                  event.action = AssistScriptAction::FastOff;
              } else if (action == "rewind") {
                  event.action = AssistScriptAction::Rewind;
@@ -13426,7 +14629,7 @@ index b560791..1bf70f3 100644
              } else if (action.rfind("save", 0) == 0 ||
                         action.rfind("load", 0) == 0) {
                  const bool save = action.rfind("save", 0) == 0;
-@@ -3357,8 +3758,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3357,8 +3951,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
  
      auto pump_host_input = [&]() {
          if (!args.window) return;
@@ -13439,7 +14642,7 @@ index b560791..1bf70f3 100644
          if (observer) {
              // Observe-mode TCP savestate requests run here, at a present
              // boundary on the guest thread.
-@@ -3402,6 +3806,12 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3402,6 +3999,12 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                  case AssistScriptAction::Rewind:
                      ev.rewind = true;
                      break;
@@ -13452,7 +14655,7 @@ index b560791..1bf70f3 100644
              }
              std::printf("assist_script_event pump=%llu action=%s\n",
                          static_cast<unsigned long long>(event.pump),
-@@ -3409,6 +3819,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3409,6 +4012,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
              std::fflush(stdout);
          }
          ev.fast_forward = ev.fast_forward || assist_script_fast;
@@ -13463,7 +14666,44 @@ index b560791..1bf70f3 100644
          if (!input_replay_requested) bus.io().set_keyinput(ev.keyinput);
          if (bus.gyro().active()) {
              // Mouse-drag is angular velocity, not absolute angle: moving while
-@@ -3581,20 +3995,37 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3509,6 +4116,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+ #endif
+         fast_forward_active = assist_tools_enabled() &&
+                               (ev.fast_forward || fast_forward_latched);
++        g_runtime_cheats_enabled = assist_tools_enabled() ? 1 : 0;
+         // System hotkeys (config.ini [KeyMap], rebindable in the launcher).
+         if (ev.toggle_fullscreen) {
+             // Toggle between windowed and the configured mode. A session
+@@ -3541,10 +4149,6 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+             runtime_ui_context.pending_load_slot = 0;
+         }
+ #endif
+-        if (opts.expose_assist_tools && !assist_tools_enabled()) {
+-            ev.save_slot = 0;
+-            ev.load_slot = 0;
+-        }
+         if (ev.save_slot) {
+             std::string path = slot_path(ev.save_slot);
+             std::string e;
+@@ -3552,6 +4156,17 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+                 std::printf("savestate_saved slot=%d path=\"%s\"\n",
+                             ev.save_slot, path.c_str());
+                 std::fflush(stdout);
++                // The picture the Save States menu shows for this slot.
++                if (!live_fb.empty())
++                    write_bmp(path + ".bmp", live_fb.data(), ppu.render_width(),
++                              ppu.render_height());
++#if defined(GBARECOMP_RUNTIME_UI)
++                if (runtime_ui_context.ui && recomp_runtime_ui_is_open(runtime_ui_context.ui)) {
++                    char msg[48];
++                    std::snprintf(msg, sizeof(msg), "Saved to slot %d", ev.save_slot);
++                    recomp_runtime_ui_set_status(runtime_ui_context.ui, msg);
++                }
++#endif
+             } else {
+                 std::fprintf(stderr,
+                              "[gbarecomp:runtime] savestate save (slot %d) "
+@@ -3581,20 +4196,37 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                               "failed: %s\n", ev.load_slot, e.c_str());
              }
          }
@@ -13510,7 +14750,7 @@ index b560791..1bf70f3 100644
                  }
              }
              if (target_index == rewind_history.size()) {
-@@ -3605,8 +4036,16 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3605,8 +4237,16 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                  std::string e;
                  if (do_savestate_load_bytes(
                          rewind_history[target_index].state, e)) {
@@ -13529,7 +14769,7 @@ index b560791..1bf70f3 100644
                      last_presented_frame = ppu.frame_count() - 1;
                      next_rewind_capture_frame =
                          ppu.frame_count() + rewind_interval;
-@@ -3677,10 +4116,15 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3677,10 +4317,15 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                  std::size_t n = bus.audio().drain_samples(audio_buf, 2048);
                  if (n > 0 && !fast_forward_active) {
                      gba_mod_audio_mix(audio_buf, n);
@@ -13545,7 +14785,7 @@ index b560791..1bf70f3 100644
                  // Present-in-place can remain inside a single step_once() for
                  // the entire windowed session. Advance deterministic replays
                  // here as well as in the outer loop so windowed repros exercise
-@@ -3692,7 +4136,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3692,7 +4337,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                      ++frames_presented;
                      if (args.frames >= 0 && frames_presented >= args.frames)
                          host_quit = true;
@@ -13558,7 +14798,7 @@ index b560791..1bf70f3 100644
                  }
                  if (phase_active) {
                      frame_phase.record(frame, fp_t0, fp_t1, fp_t2, fp_t3,
-@@ -3945,12 +4393,21 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3945,12 +4594,21 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
      };
      uint64_t demo_last_frame = ~uint64_t{0};
      uint64_t sc_last_frame = ~uint64_t{0};  // widescreen sidecar per-frame sync
@@ -13580,7 +14820,7 @@ index b560791..1bf70f3 100644
      // Passive bounded headless runs need no per-frame host work. Keep their
      // guest call stack intact just like windowed play and unwind only after the
      // requested final VBlank. Emerald's IRQ-driven SoundMainRAM mixer is a
-@@ -3962,6 +4419,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3962,6 +4620,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
      // still require the outer loop at each frame boundary.
      const bool passive_headless_present_in_place =
          !args.window && args.frames >= 0 && args.tcp_port <= 0 &&
@@ -13588,7 +14828,7 @@ index b560791..1bf70f3 100644
          !demo_input && !input_replay_requested && present_in_place;
      if (passive_headless_present_in_place) {
          std::fprintf(stderr, "[gbarecomp:runtime] headless present-in-place ON "
-@@ -3979,6 +4437,13 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3979,6 +4638,13 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
      uint64_t save_last_flush_frame = ppu.frame_count();
      if (input_replay_requested) apply_input_replay();
      if (args.window) pump_host_input();
@@ -13602,7 +14842,7 @@ index b560791..1bf70f3 100644
  
      for (uint64_t i = 0; i < step_budget && !host_quit; ++i) {
          // Paused: hold the guest still, keep the window alive (input pump,
-@@ -3989,7 +4454,101 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3989,7 +4655,101 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
              std::this_thread::sleep_for(std::chrono::milliseconds(10));
          }
          if (host_quit) break;
@@ -13704,7 +14944,7 @@ index b560791..1bf70f3 100644
          if (input_replay_requested) {
              apply_input_replay();
          } else if (demo_input) {
-@@ -4042,7 +4601,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -4042,7 +4802,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
          }
          if (args.window) {
              ++dispatches_since_pump;
@@ -13713,7 +14953,7 @@ index b560791..1bf70f3 100644
                  pump_host_input();
                  dispatches_since_pump = 0;
              }
-@@ -4086,10 +4645,15 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -4086,10 +4846,15 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                  std::size_t n = bus.audio().drain_samples(audio_buf, 2048);
                  if (n > 0 && !fast_forward_active) {
                      gba_mod_audio_mix(audio_buf, n);
@@ -13729,7 +14969,7 @@ index b560791..1bf70f3 100644
                  if (phase_active) fp_t4 = FramePhaseRing::now_ns();
                  dispatches_since_pump = 0;
                  last_presented_frame = frame;
-@@ -4101,7 +4665,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -4101,7 +4866,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                      // Normal play presents/paces every frame. Fast-forward
                      // runs N guest frames per one paced host presentation,
                      // making its selected multiplier independent of monitor Hz.
@@ -13742,7 +14982,7 @@ index b560791..1bf70f3 100644
                  }
                  if (phase_active) {
                      frame_phase.record(frame, fp_t0, fp_t1, fp_t2, fp_t3,
-@@ -4134,12 +4702,43 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -4134,12 +4903,43 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                  save_last_flush_frame = fc_now;
              }
          }
@@ -13786,7 +15026,7 @@ index b560791..1bf70f3 100644
      // Drop the present-in-place hook before the captured runner locals (win,
      // pacer, live_fb, …) go out of scope at function return.
      runtime_set_frame_present_hook(nullptr);
-@@ -4224,6 +4823,37 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -4224,6 +5024,37 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                           "[gbarecomp:runtime] failed to write %s\n",
                           args.dump_png.c_str());
          }
@@ -13825,10 +15065,27 @@ index b560791..1bf70f3 100644
  
      std::printf("\nfinal_pc=0x%08x unmapped=%zu io_unhandled=%zu "
 diff --git a/src/runtime/runtime.h b/src/runtime/runtime.h
-index cb6717c..b109ede 100644
+index cb6717c..09d7fdc 100644
 --- a/src/runtime/runtime.h
 +++ b/src/runtime/runtime.h
-@@ -188,6 +188,17 @@ struct RunOptions {
+@@ -168,6 +168,16 @@ struct RunOptions {
+     // present after the game image, before the settings menu; guest thread.
+     void (*host_overlay)(HostOverlay* overlay) = nullptr;
+ 
++    // Optional extra windows owned by the game (an item tracker, say), created
++    // with SDL on the main thread. Every SDL event addressed to a window other
++    // than the game window goes to aux_window_event instead of the game, its
++    // hotkeys and its menu, so closing such a window never quits the game.
++    // aux_window_tick runs once per event pump, after the events, on the same
++    // thread (the guest thread in normal play, between frames), so it may read
++    // guest memory and render its windows. `sdl_event` is an `SDL_Event*`.
++    void (*aux_window_event)(const void* sdl_event) = nullptr;
++    void (*aux_window_tick)() = nullptr;
++
+     // Optional game-owned debug TCP commands (JSON line in, JSON line out).
+     // Return non-zero when the request was handled and `reply` was written
+     // through `write` (may be called repeatedly to stream a large reply).
+@@ -188,6 +198,17 @@ struct RunOptions {
      // experiments, and RECOMP_SOLAR_OFF forces it off regardless.
      bool has_solar_sensor = false;
  
@@ -13846,7 +15103,7 @@ index cb6717c..b109ede 100644
      // Optional game-owned light source for the cartridge solar sensor
      // (gba_solar.h). Emulating the sensor is a runner CAPABILITY; deciding
      // where light comes from is game POLICY, so anything with I/O — a camera,
-@@ -295,6 +306,19 @@ struct RunOptions {
+@@ -295,6 +316,19 @@ struct RunOptions {
      bool launcher_default_sharp_filter = false;
      bool launcher_expose_affine_filter = false;
      bool launcher_default_affine_filter = false;
@@ -13866,7 +15123,7 @@ index cb6717c..b109ede 100644
      // >240 offers the launcher's 16:9 widescreen toggle, mapped to
      // --view-width <this> when enabled. 0/240 = no widescreen surface shown.
      // Games with MULTIPLE extended widths use the aspect vocabulary below
-@@ -313,6 +337,45 @@ struct RunOptions {
+@@ -313,6 +347,45 @@ struct RunOptions {
      // null => the launcher's default "assets/img/boxart.tga". Multi-variant
      // repos stage one file per variant (e.g. "assets/img/boxart_firered.tga").
      const char* launcher_boxart = nullptr;
@@ -14322,7 +15579,7 @@ index 2563d4d..f95a3b7 100644
      bus->set_bios_access_enabled(g_cpu.R[15] < 0x00004000u);
  
 diff --git a/src/runtime/runtime_bus_bridge.cpp b/src/runtime/runtime_bus_bridge.cpp
-index 947db1c..0fb1cc3 100644
+index 947db1c..e1d46af 100644
 --- a/src/runtime/runtime_bus_bridge.cpp
 +++ b/src/runtime/runtime_bus_bridge.cpp
 @@ -94,7 +94,7 @@ static const bool g_phase_prof = [] {
@@ -14391,7 +15648,7 @@ index 947db1c..0fb1cc3 100644
              bus->io().run_timed_dma(1);   // VBlank-timed DMA
              if (!g_session_execution && g_vblank_input_hook) g_vblank_input_hook();
          }
-@@ -956,23 +961,19 @@ void runtime_set_vblank_input_hook(std::function<void()> h) {
+@@ -956,23 +961,20 @@ void runtime_set_vblank_input_hook(std::function<void()> h) {
      g_vblank_input_hook = std::move(h);
  }
  
@@ -14414,6 +15671,7 @@ index 947db1c..0fb1cc3 100644
 +extern "C" {
 +void (*g_runtime_before_solo_instruction)(uint32_t, int) = nullptr;
 +uint32_t g_runtime_before_solo_instruction_pc = 0;
++int g_runtime_cheats_enabled = 0;
 +}
  
 +namespace {
@@ -14427,7 +15685,7 @@ index 947db1c..0fb1cc3 100644
      // ── BIOS open-bus prefetch latch (MC-HP-002) ─────────────────────────
      // Called once per guest instruction (the generated prologue calls this with
      // g_cpu.R[15] == the current PC). While PC is in the BIOS, keep the bus's
-@@ -982,9 +983,52 @@ extern "C" bool runtime_should_yield(void) {
+@@ -982,9 +984,52 @@ extern "C" bool runtime_should_yield(void) {
      // for the GBA SWI return at BIOS 0x188 that is mem[0x190]=0xE3A02004). A
      // single compare per instruction; the image read happens only inside the
      // BIOS. See gba_bus.cpp prefetch_word / the open-bus read paths.
@@ -14482,7 +15740,7 @@ index 947db1c..0fb1cc3 100644
  
      // Generated direct calls can enter mutable/self-modifying code without
      // crossing runtime_dispatch. Unwind stale AOT at its per-instruction
-@@ -1002,6 +1046,12 @@ extern "C" bool runtime_should_yield(void) {
+@@ -1002,6 +1047,12 @@ extern "C" bool runtime_should_yield(void) {
      // Present-in-place quit: fully unwind the guest to the runner once requested.
      if (g_frame_present_quit) return true;
  
@@ -14495,7 +15753,7 @@ index 947db1c..0fb1cc3 100644
      bool halted = bus && bus->io().halted();
  
      // Some games, including Pokemon FireRed, busy-wait on a VBlank flag instead
-@@ -1106,7 +1156,20 @@ extern "C" bool runtime_should_yield(void) {
+@@ -1106,7 +1157,20 @@ extern "C" bool runtime_should_yield(void) {
      return halted;
  }
  
@@ -14516,7 +15774,7 @@ index 947db1c..0fb1cc3 100644
  void runtime_capture_timing_context(RuntimeTimingContext& out) {
      out.cycles = g_runtime_cycles;
      out.vblank_starts = g_runtime_vblank_starts;
-@@ -1120,6 +1183,9 @@ void runtime_restore_timing_context(const RuntimeTimingContext& in) {
+@@ -1120,6 +1184,9 @@ void runtime_restore_timing_context(const RuntimeTimingContext& in) {
      g_runtime_yielded_vblank_start = in.yielded_vblank;
      g_pending_cycles = in.pending_cycles;
      g_event_budget = in.event_budget;
@@ -14526,7 +15784,7 @@ index 947db1c..0fb1cc3 100644
      // These are speculative idle proofs, not guest state. Invalidating them
      // on rebinding prevents one machine's proof being applied to another.
      g_idle_sites.clear();
-@@ -1138,7 +1204,10 @@ void runtime_session_begin_instruction() {
+@@ -1138,7 +1205,10 @@ void runtime_session_begin_instruction() {
  }
  void runtime_session_begin_slice(std::uint64_t deadline) {
      g_session_instruction_started = false; g_session_slice = true;
@@ -14538,7 +15796,7 @@ index 947db1c..0fb1cc3 100644
  }
  void runtime_session_ram_dispatch_boundary(std::uint32_t pc) {
      if (!g_session_execution) return;
-@@ -1147,13 +1216,16 @@ void runtime_session_ram_dispatch_boundary(std::uint32_t pc) {
+@@ -1147,13 +1217,16 @@ void runtime_session_ram_dispatch_boundary(std::uint32_t pc) {
          // Resume at its target after every machine's devices pay the caller's
          // cycle debt, before even the callback's validation reads take place.
          g_cpu.R[15]=pc;

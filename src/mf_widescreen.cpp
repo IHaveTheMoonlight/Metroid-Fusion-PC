@@ -298,7 +298,7 @@ struct Scene {
     GbaBus* bus = nullptr;
     std::uint64_t epoch = std::numeric_limits<std::uint64_t>::max();
     std::array<BgState, 4> backgrounds{};
-    std::array<HudEntry, 6> hud{};
+    std::array<HudEntry, 7> hud{};
     unsigned hud_count = 0;
     int minimap_x = 214;
     bool valid = false;
@@ -572,7 +572,9 @@ bool cache_hud(const GbaBus& bus, std::uint32_t extra_left,
         return false;
     ++slot;
     if (!matches(slot, 0x00FA, 0x80D6, 0x60DC)) return false;
-    const unsigned count = slot + 1;
+    unsigned count = slot + 1;
+    // Roaming SA-X heart monitor (mf_sax.cpp), docked with the minimap.
+    if (matches(count, 0x0004, 0x40C4, 0xF3DE)) ++count;
     if (count > g_scene.hud.size()) return false;
 
     const int left_shift = left_ok && extra_left >= 4 ? int(extra_left - 4) : 0;

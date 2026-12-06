@@ -9,7 +9,9 @@
 
 #include "launcher_ini.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -69,6 +71,42 @@ bool read_option(const char* key) {
     return read_option_default(key, false);
 }
 
+// An integer option (0-100), `fallback` when missing.
+int read_level(const char* key, int fallback) {
+    if (g_config_path.empty()) return fallback;
+    std::ifstream file(g_config_path);
+    if (!file) return fallback;
+    bool in_section = false;
+    std::string line;
+    while (std::getline(file, line)) {
+        line = trim(line);
+        if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB &&
+            static_cast<unsigned char>(line[2]) == 0xBF)
+            line.erase(0, 3);
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        if (line[0] == '[') {
+            const auto end = line.find(']');
+            in_section = end != std::string::npos &&
+                         trim(line.substr(1, end - 1)) == "MetroidFusion";
+            continue;
+        }
+        if (!in_section) continue;
+        const auto eq = line.find('=');
+        if (eq == std::string::npos || trim(line.substr(0, eq)) != key) continue;
+        const std::string value = trim(line.substr(eq + 1));
+        if (value.empty() || !std::isdigit(static_cast<unsigned char>(value[0]))) return fallback;
+        return std::clamp(std::atoi(value.c_str()), 0, 100);
+    }
+    return fallback;
+}
+
+void write_level(const char* key, int value) {
+    if (g_config_path.empty()) return;
+    const std::string v = std::to_string(std::clamp(value, 0, 100));
+    launcher_ini_kv_write(g_config_path.c_str(), "MetroidFusion", key, v.c_str());
+}
+
 void write_option(const char* key, int value) {
     if (g_config_path.empty()) return;
     launcher_ini_kv_write(g_config_path.c_str(), "MetroidFusion", key,
@@ -81,6 +119,24 @@ int get_skip_intro() { return read_option("skip_new_game_intro") ? 1 : 0; }
 void set_skip_intro(int value) { write_option("skip_new_game_intro", value); }
 int get_roaming_sax() { return read_option("roaming_sax") ? 1 : 0; }
 void set_roaming_sax(int value) { write_option("roaming_sax", value); }
+// The Roaming SA-X dropdown: Off, then sax_frequency 0-3 (rare, normal,
+// frequent, relentless). Turning it off keeps the frequency for next time.
+constexpr const char* kSaxChoices[] = {"Off", "Rare", "Normal", "Frequent", "Relentless"};
+int get_sax_choice() {
+    return get_roaming_sax() ? 1 + std::clamp(read_level("sax_frequency", 1), 0, 3) : 0;
+}
+void set_sax_choice(int value) {
+    set_roaming_sax(value > 0);
+    if (value > 0) write_level("sax_frequency", std::clamp(value - 1, 0, 3));
+}
+int get_sax_monitor() { return read_level("sax_monitor", 1) ? 1 : 0; }
+void set_sax_monitor(int value) { write_option("sax_monitor", value); }
+// The Infection dropdown: Off, Mild, Normal, Severe, Lethal (infection 0-4).
+constexpr const char* kInfectionChoices[] = {"Off", "Mild", "Normal", "Severe", "Lethal"};
+int get_infection() { return std::clamp(read_level("infection", 0), 0, 4); }
+void set_infection(int value) { write_level("infection", std::clamp(value, 0, 4)); }
+int get_infection_radar() { return read_level("infection_radar", 1) ? 1 : 0; }
+void set_infection_radar(int value) { write_option("infection_radar", value); }
 int get_fast_save_loading() { return read_option("fast_save_loading") ? 1 : 0; }
 void set_fast_save_loading(int value) { write_option("fast_save_loading", value); }
 int get_beta_life_bar() { return read_option("beta_life_bar") ? 1 : 0; }
@@ -91,6 +147,52 @@ int get_coop_pickup_alerts() {
 void set_coop_pickup_alerts(int value) {
     write_option("coop_pickup_notifications", value);
 }
+int get_item_tracker() { return read_option("item_tracker") ? 1 : 0; }
+void set_item_tracker(int value) { write_option("item_tracker", value); }
+int get_fast_doors() { return read_option("fast_doors") ? 1 : 0; }
+void set_fast_doors(int value) { write_option("fast_doors", value); }
+int get_fast_elevators() { return read_option("fast_elevators") ? 1 : 0; }
+void set_fast_elevators(int value) { write_option("fast_elevators", value); }
+int get_fast_text() { return read_option("fast_text") ? 1 : 0; }
+void set_fast_text(int value) { write_option("fast_text", value); }
+int get_accurate_clock() { return read_option("accurate_clock") ? 1 : 0; }
+void set_accurate_clock(int value) { write_option("accurate_clock", value); }
+int get_map_stats() { return read_option("map_stats") ? 1 : 0; }
+void set_map_stats(int value) { write_option("map_stats", value); }
+int get_no_low_health_alarm() { return read_option("no_low_health_alarm") ? 1 : 0; }
+void set_no_low_health_alarm(int value) { write_option("no_low_health_alarm", value); }
+
+// Cheats page (also in the in-game menu's Cheats section, mf_extras.cpp).
+int get_infinite_health() { return read_option("infinite_health") ? 1 : 0; }
+void set_infinite_health(int value) { write_option("infinite_health", value); }
+int get_infinite_missiles() { return read_option("infinite_missiles") ? 1 : 0; }
+void set_infinite_missiles(int value) { write_option("infinite_missiles", value); }
+int get_infinite_power_bombs() { return read_option("infinite_power_bombs") ? 1 : 0; }
+void set_infinite_power_bombs(int value) { write_option("infinite_power_bombs", value); }
+int get_reveal_map() { return read_option("reveal_map") ? 1 : 0; }
+void set_reveal_map(int value) { write_option("reveal_map", value); }
+int get_reveal_items() { return read_option("reveal_items") ? 1 : 0; }
+void set_reveal_items(int value) { write_option("reveal_items", value); }
+int get_reveal_blocks() { return read_option("reveal_blocks") ? 1 : 0; }
+void set_reveal_blocks(int value) { write_option("reveal_blocks", value); }
+
+int get_music_volume() { return read_level("music_volume", 100); }
+void set_music_volume(int value) { write_level("music_volume", value); }
+int get_sfx_volume() { return read_level("sfx_volume", 100); }
+void set_sfx_volume(int value) { write_level("sfx_volume", value); }
+
+const RecompLauncherCGameVolume kVolumes[] = {
+    {"fusion.music_volume", "Music volume",
+     "Volume of the music, separately from sound effects (on top of Volume). "
+     "Can also be changed in the in-game menu's Audio section. Single player "
+     "only; online co-op plays everything at Volume.",
+     get_music_volume, set_music_volume},
+    {"fusion.sfx_volume", "Sound effects volume",
+     "Volume of sound effects, separately from the music (on top of Volume). "
+     "Can also be changed in the in-game menu's Audio section. Single player "
+     "only; online co-op plays everything at Volume.",
+     get_sfx_volume, set_sfx_volume},
+};
 
 const RecompLauncherCGameOption kOptions[] = {
     {
@@ -104,7 +206,8 @@ const RecompLauncherCGameOption kOptions[] = {
     {
         "fusion.skip_new_game_intro",
         "Skip new-game intro",
-        "Skip the story cutscene when starting a new file.",
+        "Press Start during the story cutscene of a new file to skip it. "
+        "Without a press it plays as normal.",
         get_skip_intro,
         set_skip_intro,
     },
@@ -116,6 +219,55 @@ const RecompLauncherCGameOption kOptions[] = {
         "press takes control. Single player only.",
         get_fast_save_loading,
         set_fast_save_loading,
+    },
+    {
+        "fusion.fast_doors",
+        "Faster door transitions",
+        "Doors and passages fade out and back in twice as fast. Single "
+        "player only.",
+        get_fast_doors,
+        set_fast_doors,
+    },
+    {
+        "fusion.fast_elevators",
+        "Faster elevators",
+        "Elevators travel twice as fast, including the fades between "
+        "elevator rooms. Single player only.",
+        get_fast_elevators,
+        set_fast_elevators,
+    },
+    {
+        "fusion.fast_text",
+        "Fast message text",
+        "Navigation room messages type out at full speed without holding a "
+        "button, the speed you normally get by holding A. Single player only.",
+        get_fast_text,
+        set_fast_text,
+    },
+    {
+        "fusion.accurate_clock",
+        "Accurate in-game clock",
+        "The game's clock counts a second every 60 frames instead of 64, so "
+        "it no longer runs about 6% slow. Single player only.",
+        get_accurate_clock,
+        set_accurate_clock,
+    },
+    {
+        "fusion.map_stats",
+        "Map clock and item count",
+        "The pause screen map shows the in-game time and the Energy, Missile "
+        "and Power Bomb Tanks found (Select switches between the whole game "
+        "and this sector) from the start, instead of only after beating the "
+        "game. Your save is not changed. Single player only.",
+        get_map_stats,
+        set_map_stats,
+    },
+    {
+        "fusion.no_low_health_alarm",
+        "No low-health alarm",
+        "Silences the beeping when energy is low. Single player only.",
+        get_no_low_health_alarm,
+        set_no_low_health_alarm,
     },
     {
         "fusion.beta_life_bar",
@@ -130,13 +282,23 @@ const RecompLauncherCGameOption kOptions[] = {
     {
         "fusion.roaming_sax",
         "Roaming SA-X",
-        "The SA-X wanders the station and turns up in random rooms. If it "
+        "The SA-X roams the station's map room by room, closing in on you, "
+        "and you meet it when you walk into the room it has reached. If it "
         "spots you it chases you through doors; get far enough ahead, or a "
         "couple of rooms away, to lose it. It never appears on its own in "
         "boss, save, recharge or Navigation rooms, and your docking bay is "
-        "always safe. Made for randomizer runs. Single player only.",
-        get_roaming_sax,
-        set_roaming_sax,
+        "always safe. Rare to Relentless set how long it rests between hunts "
+        "and how fast and directly it comes for you. The radar is a heart "
+        "monitor next to the minimap: green while it is far away or resting, "
+        "turning yellow and then red as it closes in, with a faster and more "
+        "irregular beat. Made for randomizer runs. Single player only.",
+        get_sax_choice,
+        set_sax_choice,
+        kSaxChoices,
+        static_cast<int>(std::size(kSaxChoices)),
+        "Radar",
+        get_sax_monitor,
+        set_sax_monitor,
     },
     {
         "fusion.coop_pickup_notifications",
@@ -146,6 +308,71 @@ const RecompLauncherCGameOption kOptions[] = {
         get_coop_pickup_alerts,
         set_coop_pickup_alerts,
     },
+    {
+        "fusion.infection",
+        "Infection",
+        "X freed from a destroyed enemy fly straight at Samus, and absorbing "
+        "any X feeds a hidden infection instead of healing. Shoot them to "
+        "freeze them for a moment. The infection wears off while you keep "
+        "clear; absorb too many too quickly and Samus dies. The radar next "
+        "to the minimap shows it. You start with the Charge Beam, and "
+        "charged shots break Core-X shells like missiles. Mild takes about "
+        "ten X in quick succession, Normal six, Severe four (faster X) and "
+        "Lethal three (faster still). Single player only.",
+        get_infection,
+        set_infection,
+        kInfectionChoices,
+        static_cast<int>(std::size(kInfectionChoices)),
+        "Radar",
+        get_infection_radar,
+        set_infection_radar,
+    },
+    {
+        "fusion.item_tracker",
+        "Item tracker",
+        "Opens a second window showing the items, security levels and tanks "
+        "you have collected, drawn with the game's own font and, on randomizer "
+        "seeds, the randomizer's item graphics. Randomizer seeds also show "
+        "Infant Metroids against the seed's goal and tanks found out of those "
+        "placed in the seed. Items you switch off in the pause screen still "
+        "count as found. Drag it anywhere, resize it, or right-click it for "
+        "Always on top; it can also be toggled from the in-game menu. Single "
+        "player only.",
+        get_item_tracker,
+        set_item_tracker,
+    },
+};
+
+const RecompLauncherCGameOption kCheats[] = {
+    {"fusion.infinite_health", "Infinite health",
+     "Energy stays full and nothing can kill Samus. No Energy Tanks are "
+     "given. Single player only; needs Cheats on.",
+     get_infinite_health, set_infinite_health},
+    {"fusion.infinite_missiles", "Infinite missiles",
+     "Missiles never run out once you have them. Does not give missiles. "
+     "Single player only; needs Cheats on.",
+     get_infinite_missiles, set_infinite_missiles},
+    {"fusion.infinite_power_bombs", "Infinite power bombs",
+     "Power Bombs never run out once you have them. Does not give power "
+     "bombs. Single player only; needs Cheats on.",
+     get_infinite_power_bombs, set_infinite_power_bombs},
+    {"fusion.reveal_map", "Reveal map",
+     "Shows every room in every sector on the map, grey as if you had not "
+     "been there yet, secret areas included. Items stay hidden unless Reveal "
+     "items is on. Your save is not changed. Single player only; needs "
+     "Cheats on.",
+     get_reveal_map, set_reveal_map},
+    {"fusion.reveal_items", "Reveal items",
+     "With Reveal map on, also marks every item on the map, secret ones "
+     "included, before you have been in the room. Single player only; needs "
+     "Cheats on.",
+     get_reveal_items, set_reveal_items},
+    {"fusion.reveal_blocks", "Reveal blocks",
+     "Breakable blocks show what they are, as if you had bombed them: shot, "
+     "bomb, missile, power bomb, speed booster, screw attack and crumble "
+     "blocks, and hidden tanks. They still break the usual way. Single "
+     "player only; needs Cheats on.",
+     get_reveal_blocks, set_reveal_blocks},
 };
 
 }  // namespace
@@ -156,6 +383,16 @@ void mf_options_init(const char* executable) {
             ? std::filesystem::path(executable).parent_path()
             : std::filesystem::current_path();
     g_config_path = (base / "config.ini").string();
+}
+
+const RecompLauncherCGameVolume* mf_game_volumes(int* count) {
+    if (count) *count = static_cast<int>(std::size(kVolumes));
+    return kVolumes;
+}
+
+const RecompLauncherCGameOption* mf_game_cheats(int* count) {
+    if (count) *count = static_cast<int>(std::size(kCheats));
+    return kCheats;
 }
 
 const RecompLauncherCGameOption* mf_game_options(int* count) {

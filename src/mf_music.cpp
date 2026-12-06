@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -286,6 +287,99 @@ bool play_audio_file(const std::string& path, int index) {
 
 void stop_preview_impl();
 
+// ---- What the selected ROM actually has in each sound slot ----------------
+// The catalog names describe the retail game. Randomizers and hacks repoint
+// some slots at their own songs (the Randovania patcher replaces the credits
+// song and fills two empty music slots, for example), so the list marks the
+// replaced slots and lists sounds in retail-empty slots as extras. Previews
+// render from the selected ROM, so the preview cache is tied to it as well.
+enum RomSoundState : unsigned char { kRomSoundRetail, kRomSoundChanged, kRomSoundAdded };
+
+struct RomSounds {
+    std::string path;        // ROM the scan below describes
+    std::uint64_t key = 0;   // content hash of that ROM, 0 = unreadable
+    std::array<unsigned char, MF_SOUND_COUNT> state{};
+    std::array<std::string, MF_SOUND_COUNT> names;
+};
+RomSounds g_rom_sounds;
+bool g_rom_sounds_scanned = false;
+
+std::string current_rom_path() {
+    return g_rom_hint.empty() ? read_first_line("rom.cfg") : g_rom_hint;
+}
+
+std::uint64_t fnv1a(const std::vector<unsigned char>& bytes) {
+    std::uint64_t h = 1469598103934665603ull;
+    for (unsigned char b : bytes) h = (h ^ b) * 1099511628211ull;
+    return h;
+}
+
+// Drops cached previews rendered from a different ROM.
+void sync_preview_cache(std::uint64_t key) {
+    if (!key) return;
+    const std::filesystem::path dir =
+        std::filesystem::path(exe_dir()) / "music_preview_cache";
+    const std::filesystem::path stamp = dir / "rom.key";
+    char want[32];
+    std::snprintf(want, sizeof(want), "%016llx",
+                  static_cast<unsigned long long>(key));
+    if (read_first_line(stamp.string().c_str()) == want) return;
+    stop_preview_impl();
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("track_", 0) == 0 && e.path().extension() == ".wav")
+            std::filesystem::remove(e.path(), ec);
+    }
+    std::filesystem::create_directories(dir, ec);
+    if (std::FILE* f = std::fopen(stamp.string().c_str(), "w")) {
+        std::fprintf(f, "%s\n", want);
+        std::fclose(f);
+    }
+}
+
+void scan_rom_sounds() {
+    const std::string path = current_rom_path();
+    if (g_rom_sounds_scanned && g_rom_sounds.path == path) return;
+    g_rom_sounds_scanned = true;
+    g_rom_sounds = RomSounds{};
+    g_rom_sounds.path = path;
+    if (path.empty()) return;
+    std::vector<unsigned char> rom;
+    if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+        unsigned char buf[1 << 16];
+        std::size_t n;
+        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0 &&
+               rom.size() <= (32u << 20))
+            rom.insert(rom.end(), buf, buf + n);
+        std::fclose(f);
+    }
+    const std::size_t table_end = MF_SOUND_TABLE_OFFSET + MF_SOUND_COUNT * 8u;
+    if (rom.size() < table_end || rom.size() > (32u << 20)) return;
+    g_rom_sounds.key = fnv1a(rom);
+    sync_preview_cache(g_rom_sounds.key);
+    if (std::memcmp(&rom[0xAC], "AMTE", 4) != 0) return;  // USA table layout only
+    const unsigned int null_header = mf_sound_retail_null_header();
+    for (int id = 0; id < MF_SOUND_COUNT; ++id) {
+        const unsigned char* e = &rom[MF_SOUND_TABLE_OFFSET + id * 8u];
+        const unsigned int header = e[0] | (e[1] << 8) | (e[2] << 16) |
+                                    (static_cast<unsigned int>(e[3]) << 24);
+        const unsigned int retail = mf_sound_retail_header(id);
+        const MfSoundEntry* entry = mf_sound_entry(id);
+        if (header == retail || header == null_header || !entry) continue;
+        const bool sfx = id >= MF_SOUND_FIRST_SFX;
+        if (entry->category >= 0) {
+            g_rom_sounds.state[id] = kRomSoundChanged;
+            g_rom_sounds.names[id] =
+                std::string(entry->name) + " (replaced by your ROM)";
+        } else if (retail == null_header) {
+            g_rom_sounds.state[id] = kRomSoundAdded;
+            g_rom_sounds.names[id] =
+                (sfx ? "Extra Sound #" : "Extra Song #") + std::to_string(id);
+        }
+    }
+}
+
 // `warm` renders into the cache only (an effect prepared ahead of time):
 // it never queues the result for playback.
 void render_original_preview(int index, std::string output, std::string rom,
@@ -444,6 +538,7 @@ int preview_track_impl(void*, int index) {
 
 void set_rom_path_impl(void*, const char* path) {
     g_rom_hint = path ? path : "";
+    scan_rom_sounds();
 }
 
 // Launcher effect sound: the original from the ROM, rendered once into the
@@ -497,24 +592,40 @@ int play_effect_impl(void*, int index) {
 void stop_preview_cb(void*) { stop_preview_impl(); }
 int previewing_cb(void*) { return previewing_impl(); }
 
+// Two categories after the catalog's own hold the sounds the ROM added in
+// retail-empty slots: songs, then sound effects.
+int extra_category(bool sfx) { return mf_sound_category_count() + (sfx ? 1 : 0); }
+
 const char* provider_name(void*, int index) {
     const MfSoundEntry* entry = mf_sound_entry(index);
-    return entry ? entry->name : nullptr;
+    if (!entry) return nullptr;
+    scan_rom_sounds();
+    if (g_rom_sounds.state[static_cast<std::size_t>(index)] != kRomSoundRetail)
+        return g_rom_sounds.names[static_cast<std::size_t>(index)].c_str();
+    return entry->name;
 }
 
 const char* provider_category_name(void*, int category) {
+    if (category == extra_category(false) || category == extra_category(true))
+        return "Added by Your ROM";
     const MfSoundCategory* c = mf_sound_category(category);
     return c ? c->name : nullptr;
 }
 
 int provider_category_is_sfx(void*, int category) {
+    if (category == extra_category(true)) return 1;
+    if (category == extra_category(false)) return 0;
     const MfSoundCategory* c = mf_sound_category(category);
     return c ? c->is_sfx : 0;
 }
 
 int provider_track_category(void*, int index) {
     const MfSoundEntry* entry = mf_sound_entry(index);
-    return entry ? entry->category : -1;
+    if (!entry) return -1;
+    scan_rom_sounds();
+    if (g_rom_sounds.state[static_cast<std::size_t>(index)] == kRomSoundAdded)
+        return extra_category(index >= MF_SOUND_FIRST_SFX);
+    return entry->category;
 }
 
 const char* provider_path(void*, int index) {
@@ -545,7 +656,7 @@ extern "C" const void* mf_music_launcher_provider(void) {
         stop_preview_cb,
         previewing_cb,
         set_rom_path_impl,
-        mf_sound_category_count(),
+        mf_sound_category_count() + 2,   // + the "Added by Your ROM" pair
         provider_category_name,
         provider_category_is_sfx,
         provider_track_category,

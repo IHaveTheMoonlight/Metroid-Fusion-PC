@@ -6,6 +6,10 @@
 #include "mf_music.h"
 #include "mf_sprites.h"
 #include "mf_widescreen.h"
+#include "mf_audio_levels.h"
+#include "mf_extras.h"
+#include "recomp_runtime_ui.h"
+#include "mf_tracker.h"
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -101,6 +105,40 @@ int main(int argc, char** argv) {
         }
     };
     options.quit_requested = mf_quit_requested;
+    // Item tracker: its own window, toggled from the launcher option or the
+    // in-game menu (Display > Item tracker window).
+    options.aux_window_event = mf_tracker_window_event;
+    options.aux_window_tick = mf_tracker_tick;
+    // Plus Audio > Music volume / Sound effects volume, and Cheats > Infinite
+    // health / missiles / power bombs.
+    {
+        static std::vector<RecompRuntimeUiItem> menu_items;
+        std::size_t n = 0;
+        auto add = [&](const void* items) {
+            const auto* first = static_cast<const RecompRuntimeUiItem*>(items);
+            menu_items.insert(menu_items.end(), first, first + n);
+        };
+        add(mf_audio_levels_menu_items(&n));
+        add(mf_tracker_menu_items(&n));
+        add(mf_extras_menu_items(&n));
+        options.ui_extra_items = menu_items.data();
+        options.ui_extra_item_count = menu_items.size();
+    }
+    options.ui_get = [](const char* key, int* value) {
+        return mf_audio_levels_ui_get(key, value) || mf_tracker_ui_get(key, value) ||
+                       mf_extras_ui_get(key, value)
+                   ? 1 : 0;
+    };
+    options.ui_set = [](const char* key, int value) {
+        return mf_audio_levels_ui_set(key, value) || mf_tracker_ui_set(key, value) ||
+                       mf_extras_ui_set(key, value)
+                   ? 1 : 0;
+    };
+    options.ui_enabled = [](const char* key) {
+        return mf_audio_levels_ui_enabled(key) && mf_tracker_ui_enabled(key) &&
+                       mf_extras_ui_enabled(key)
+                   ? 1 : 0;
+    };
     options.solo_rom_init = mf_solo_rom_init;
     options.write_launcher_setting = game_write_launcher_setting;
     options.launcher_save_path = "saves/metroid_fusion_usa.sav";

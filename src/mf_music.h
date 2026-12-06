@@ -52,6 +52,11 @@ uint8_t mf_music_netplay_psg_mute_mask(void);
 // Drops all overlay playback state (tests, ROM reloads).
 void mf_music_reset_overlay(void);
 
+// Separate music and sound effect levels, 0-100 (100 = as the game plays
+// them). Applied to the cartridge's own sounds and to replacements. Solo play
+// only, like the rest of the overlay: netplay keeps untouched guest audio.
+void mf_music_set_mix_volumes(int music, int sfx);
+
 #ifdef __cplusplus
 }
 #endif
