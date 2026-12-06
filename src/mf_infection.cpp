@@ -40,11 +40,16 @@
 //     energy to 0, which the game's own hazard check turns into a death.
 //     Core-X absorption still refills, as it calls from elsewhere.
 //   * InGameHandler (every in-game frame): the meter drains once Samus has
-//     gone a while without absorbing an X, and the Charge Beam is kept on.
-//     ProjectileCallLoadGraphicsAndClearProjectiles turns it on before the
-//     beam graphics load, so the first room already has the right ones.
-//   * ProjectileGetSpriteWeakness: Core-X shells that take missiles also
-//     take charged shots (WEAKNESS_CHARGE_BEAM, added by a return trap).
+//     gone a while without absorbing an X.
+//   * ProjectileGetSpriteWeakness: every sprite that takes missiles also
+//     takes charged shots (WEAKNESS_CHARGE_BEAM, added by a return trap),
+//     except the Gerons and the missile hatch, which stand in for missile
+//     blocks. The mode no longer hands out the Charge Beam (that kept the
+//     first Core-X from appearing); mf_solo turns on the Chargeable Normal
+//     Beam Q.O.L option instead.
+//   * SpriteSpawnNewXParasite: Core-X shells (and the beam / Varia /
+//     stabilizer ones) spawn no X, neither the ring that comes out when the
+//     shell starts to move nor the one each hit used to knock loose.
 //
 // The meter lives in unused EWRAM next to the Roaming SA-X state, so save
 // states and rewind keep it in step with the game. The netplay runner never
@@ -75,9 +80,9 @@ constexpr uint32_t kXParasiteMove = 0x080610D8;
 constexpr uint32_t kRefillSamus = 0x080123C4;             // SpriteUtilRefillSamus
 constexpr uint32_t kAbsorbXRefillCall = 0x08061654;       // BL in SamusAbsorbX
 constexpr uint32_t kGetSpriteWeakness = 0x08083044;       // ProjectileGetSpriteWeakness
-constexpr uint32_t kLoadProjectileGfx = 0x080820EC;       // ProjectileCallLoadGraphicsAndClearProjectiles
 constexpr uint32_t kInGameHandler = 0x0800DD24;
 constexpr uint32_t kXParasiteInit = 0x08061938;
+constexpr uint32_t kSpawnNewXParasite = 0x0800FCA4;      // SpriteSpawnNewXParasite
 // What ProjectileCheckHittingSprite calls when a shot meets a sprite in an X
 // pose (beams and bombs / charge beam / missiles); identical bodies.
 constexpr uint32_t kXShotBeams = 0x08084CAC, kXShotCharge = 0x08084CC8, kXShotMissiles = 0x08084CE4;
@@ -100,9 +105,6 @@ constexpr uint32_t kSamusX = gSamusData + 0x16, kSamusY = gSamusData + 0x18;
 constexpr uint32_t kSamusDrawTop = gSamusData + 0x26;  // s16, negative
 constexpr uint32_t gEquipment = 0x03001310;
 constexpr uint32_t kEnergy = gEquipment + 0x00;
-constexpr uint32_t kBeamStatus = gEquipment + 0x0A;
-constexpr uint8_t kChargeBeam = 1u << 0;
-constexpr uint32_t kMarsPermanentBeams = 0x0300003B;  // MARS: upgrades collected
 
 constexpr int kSpriteSize = 0x38, kMaxSprites = 24;
 constexpr int kStatus = 0x00, kWorkY = 0x06, kWorkX = 0x08, kAnimFrame = 0x16, kOam = 0x18,
@@ -157,18 +159,11 @@ constexpr int kSspOffset = 0x2A;
 // WEAKNESS_* bits.
 constexpr uint32_t kWeakCharge = 1u << 0, kWeakSuper = 1u << 2, kWeakMissiles = 1u << 3;
 
-// Secondary sprite ids of the Core-X shells (include/constants/sprite.h).
-bool is_core_x_shell(uint8_t id) {
-    switch (id) {
-    case 0x1B:                                      // morph ball
-    case 0x28: case 0x54: case 0x56: case 0x58:     // charge, wide, plasma, wave
-    case 0x5D: case 0x5E: case 0x5F: case 0x60:     // before varia, hi-jump, speed, varia
-    case 0x61: case 0x62: case 0x63:                // space jump, gravity, screw attack
-    case 0x75:                                      // ice
-        return true;
-    default:
-        return false;
-    }
+// Primary sprites that block the way, as missile blocks do: the Missile,
+// Super Missile and Power Bomb Gerons and the missile hatch
+// (include/constants/sprite.h). Charged shots leave them to missiles.
+bool is_missile_gate(uint8_t id) {
+    return (id >= 0x41 && id <= 0x43) || id == 0x75 || (id >= 0x78 && id <= 0x87);
 }
 
 // --- Settings ----------------------------------------------------------------------
@@ -202,7 +197,6 @@ struct State {
 static_assert(sizeof(State) <= 0x20, "state must fit the free EWRAM gap");
 
 bool g_enabled = false;
-bool g_mars = false;
 const uint8_t* g_rom = nullptr;
 std::size_t g_size = 0;
 // OBJ palette row holding each extra tint this frame (-1: none free).
@@ -266,14 +260,6 @@ uint32_t next_random() {
 
 bool in_file() { return !r8(gDemoState) && !r8(gIsLoadingFile) && r8(gFirstRoomLoaded); }
 
-void give_charge_beam() {
-    const uint8_t beams = r8(kBeamStatus);
-    if (!(beams & kChargeBeam)) w8(kBeamStatus, beams | kChargeBeam);
-    if (g_mars) {
-        const uint8_t permanent = r8(kMarsPermanentBeams);
-        if (!(permanent & kChargeBeam)) w8(kMarsPermanentBeams, permanent | kChargeBeam);
-    }
-}
 
 bool is_tagged(uint32_t sprite) { return (r8(sprite + kWork0) & kTag) == kTag; }
 bool is_chaser(uint32_t sprite) { return is_tagged(sprite) && (r8(sprite + kWork0) & kChaserBit); }
@@ -577,7 +563,6 @@ int on_in_game(uint32_t, int, ArmCpuState*) {
         save(s);
         return 0;
     }
-    give_charge_beam();
     update_tints();
     for (int i = 0; i < kMaxSprites; ++i) {  // X in other AIs (waiting in a room, ...)
         const uint32_t base = gSpriteData + i * kSpriteSize;
@@ -599,9 +584,13 @@ int on_in_game(uint32_t, int, ArmCpuState*) {
     return 0;
 }
 
-int on_load_projectile_gfx(uint32_t, int, ArmCpuState*) {
-    if (g_enabled && !r8(gDemoState)) give_charge_beam();
-    return 0;
+// The X a Core-X shell lets out (PSPRITE_X_PARASITE_CORE_X_OR_PARASITE): none.
+// No caller of this id looks at the slot it returns.
+int on_spawn_x(uint32_t, int, ArmCpuState* cpu) {
+    if (!g_enabled || !cpu || (cpu->R[0] & 0xFF) != kIdXCoreXOrParasite) return 0;
+    cpu->R[0] = 0xFF;  // UCHAR_MAX: no slot
+    cpu->R[15] = cpu->R[14] & ~1u;
+    return 1;
 }
 
 int on_weakness(uint32_t addr, int, ArmCpuState* cpu) {
@@ -613,7 +602,7 @@ int on_weakness(uint32_t addr, int, ArmCpuState* cpu) {
     const uint32_t slot = cpu->R[0] & 0xFF;
     if (slot >= kMaxSprites) return 0;
     const uint32_t base = gSpriteData + slot * kSpriteSize;
-    if (!(r8(base + kProperties) & kSecondary) || !is_core_x_shell(r8(base + kSpriteId))) return 0;
+    if (!(r8(base + kProperties) & kSecondary) && is_missile_gate(r8(base + kSpriteId))) return 0;
     g_weak_active = true;
     g_weak_redispatch = true;
     g_weak_return = cpu->R[14];
@@ -649,17 +638,6 @@ bool bl_targets(const uint8_t* rom, std::size_t size, uint32_t pc, uint32_t targ
     if (off & 0x400000) off -= 0x800000;
     return pc + 4 + off == target;
 }
-bool is_mars(const uint8_t* rom, std::size_t size) {
-    // MARS keeps a table of patcher pointers at 0x7FF000 (0xFF in the retail ROM).
-    for (uint32_t at : {0x7FF000u, 0x7FF008u, 0x7FF00Cu, 0x7FF010u}) {
-        const uint8_t* p = rom_at(rom, size, 0x08000000u + at, 4);
-        if (!p) return false;
-        const uint32_t v = static_cast<uint32_t>(p[0] | p[1] << 8 | p[2] << 16 | p[3] << 24);
-        if (v < 0x08000000u || v >= 0x08000000u + size) return false;
-    }
-    return true;
-}
-
 struct Hook {
     const char* id;
     uint32_t addr;
@@ -676,12 +654,14 @@ constexpr Hook kHooks[] = {
     {"mf-infection-move", kXParasiteMove, &on_x_move},
     {"mf-infection-refill", kRefillSamus, &on_refill},
     {"mf-infection-frame", kInGameHandler, &on_in_game},
-    {"mf-infection-gfx", kLoadProjectileGfx, &on_load_projectile_gfx},
     {"mf-infection-weakness", kGetSpriteWeakness, &on_weakness},
     {"mf-infection-weakness-trap", kWeaknessTrap, &on_weakness_trap},
+    {"mf-infection-core-x-spawn", kSpawnNewXParasite, &on_spawn_x},
 };
 
 }  // namespace
+
+bool mf_infection_enabled() { return g_enabled; }
 
 void mf_infection_init(const std::uint8_t* rom, std::size_t size, int level, bool radar) {
     g_enabled = false;
@@ -691,7 +671,7 @@ void mf_infection_init(const std::uint8_t* rom, std::size_t size, int level, boo
     if (level <= 0) return;
     g_tuning = &kTunings[std::clamp(level, 1, 4) - 1];
     for (uint32_t addr : {kXParasite, kXParasiteFlyingMovement, kXParasiteMove, kRefillSamus,
-                          kGetSpriteWeakness, kLoadProjectileGfx, kInGameHandler, kXParasiteInit}) {
+                          kGetSpriteWeakness, kInGameHandler, kXParasiteInit, kSpawnNewXParasite}) {
         if (!is_thumb_push(rom, size, addr)) {
             std::fprintf(stderr, "infection: ROM layout not recognized (0x%08X); disabled\n",
                          static_cast<unsigned>(addr));
@@ -715,7 +695,6 @@ void mf_infection_init(const std::uint8_t* rom, std::size_t size, int level, boo
     }
     g_rom = rom;
     g_size = size;
-    g_mars = is_mars(rom, size);
     g_rng ^= static_cast<uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count());
     if (!g_rng) g_rng = 1;
     for (const Hook& h : kHooks) {

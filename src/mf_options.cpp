@@ -8,6 +8,7 @@
 #include "mf_options.h"
 
 #include "launcher_ini.h"
+#include "../gbarecomp/src/gba/sha1.h"
 
 #include <algorithm>
 #include <cctype>
@@ -155,6 +156,18 @@ int get_fast_elevators() { return read_option("fast_elevators") ? 1 : 0; }
 void set_fast_elevators(int value) { write_option("fast_elevators", value); }
 int get_fast_text() { return read_option("fast_text") ? 1 : 0; }
 void set_fast_text(int value) { write_option("fast_text", value); }
+// Gameplay and sound changes (mf_qol.cpp): on unless config.ini sets 0.
+#define MF_QOL_OPTION(name, key)                                                  int get_##name() { return read_option_default(key, true) ? 1 : 0; }          void set_##name(int value) { write_option(key, value); }
+MF_QOL_OPTION(qol_skip_adam, "qol_skip_adam")
+MF_QOL_OPTION(qol_morph_ball_idle, "qol_morph_ball_idle")
+MF_QOL_OPTION(qol_charge_spin, "qol_charge_spin")
+MF_QOL_OPTION(qol_bomb_jump, "qol_bomb_jump")
+MF_QOL_OPTION(qol_landing_momentum, "qol_landing_momentum")
+MF_QOL_OPTION(qol_single_wall_jump, "qol_single_wall_jump")
+MF_QOL_OPTION(qol_zazabi_weapons, "qol_zazabi_weapons")
+MF_QOL_OPTION(qol_normal_beam_charge, "qol_normal_beam_charge")
+MF_QOL_OPTION(qol_skip_monologue, "qol_skip_monologue")
+#undef MF_QOL_OPTION
 int get_accurate_clock() { return read_option("accurate_clock") ? 1 : 0; }
 void set_accurate_clock(int value) { write_option("accurate_clock", value); }
 int get_map_stats() { return read_option("map_stats") ? 1 : 0; }
@@ -175,6 +188,18 @@ int get_reveal_items() { return read_option("reveal_items") ? 1 : 0; }
 void set_reveal_items(int value) { write_option("reveal_items", value); }
 int get_reveal_blocks() { return read_option("reveal_blocks") ? 1 : 0; }
 void set_reveal_blocks(int value) { write_option("reveal_blocks", value); }
+int get_debug_menu() { return read_option("debug_menu") ? 1 : 0; }
+void set_debug_menu(int value) { write_option("debug_menu", value); }
+
+// Difficulty for new files (difficulty 0-2) and the text language (language
+// 0-5, in kLanguageChoices order; mf_language.cpp maps it to the game's).
+constexpr const char* kDifficultyChoices[] = {"Easy", "Normal", "Hard"};
+int get_difficulty() { return std::clamp(read_level("difficulty", 1), 0, 2); }
+void set_difficulty(int value) { write_level("difficulty", std::clamp(value, 0, 2)); }
+constexpr const char* kLanguageChoices[] = {"English", "Japanese", "German", "French",
+                                            "Italian", "Spanish"};
+int get_language() { return std::clamp(read_level("language", 0), 0, 5); }
+void set_language(int value) { write_level("language", std::clamp(value, 0, 5)); }
 
 int get_music_volume() { return read_level("music_volume", 100); }
 void set_music_volume(int value) { write_level("music_volume", value); }
@@ -195,6 +220,39 @@ const RecompLauncherCGameVolume kVolumes[] = {
 };
 
 const RecompLauncherCGameOption kOptions[] = {
+    {
+        "fusion.difficulty",
+        "Difficulty",
+        "The Japanese release's difficulty setting. Starting an empty file "
+        "asks for it, as in Japan (a Difficulty window beside START); this "
+        "is where its arrow starts. A file keeps the difficulty it was "
+        "started on, and files from before this option play on Normal (the "
+        "only difficulty outside Japan). Easy: "
+        "half damage, X give five times as much, the SA-X, Arachnus, Box and "
+        "Ridley have half their health, and several bosses attack less. "
+        "Hard: half again as much damage, and tanks give half as much (50 "
+        "energy, 2 missiles, 1 power bomb). The in-game menu's General page "
+        "shows the difficulty of the file you are playing. Single player "
+        "only.",
+        get_difficulty,
+        set_difficulty,
+        kDifficultyChoices,
+        static_cast<int>(std::size(kDifficultyChoices)),
+    },
+    {
+        "fusion.language",
+        "Language",
+        "Language of the game's text: messages, Navigation conversations and "
+        "the story scenes, from the translations on the cartridge. The title "
+        "screen, file select and pause-screen labels are pictures and stay in "
+        "English. Randomizer item messages may only be changed in English. "
+        "Can also be changed in the in-game menu's General page. Single "
+        "player only.",
+        get_language,
+        set_language,
+        kLanguageChoices,
+        static_cast<int>(std::size(kLanguageChoices)),
+    },
     {
         "fusion.no_item_freeze",
         "No item/event freeze",
@@ -270,6 +328,69 @@ const RecompLauncherCGameOption kOptions[] = {
         set_no_low_health_alarm,
     },
     {
+        "fusion.qol_skip_adam",
+        "Skip ADAM with Start",
+        "Press Start during a Navigation conversation (ADAM, Samus's thoughts or the Federation) to end it at once: the map's pan to the target and the rest of the text are skipped, but its music changes still happen and it counts as heard. A question takes its default answer. Single player only.",
+        get_qol_skip_adam,
+        set_qol_skip_adam,
+    },
+    {
+        "fusion.qol_skip_monologue",
+        "Skip monologues with Start",
+        "Press Start while Samus talks to herself (the opening and ending, the elevator rides, the Federation's message) to skip to the fade-out. Single player only.",
+        get_qol_skip_monologue,
+        set_qol_skip_monologue,
+    },
+    {
+        "fusion.qol_morph_ball_idle",
+        "Morph Ball rests when still",
+        "On the ground the Morph Ball only rolls while it moves left or right; standing still, it stops where it was instead of spinning in place. It still spins in the air, as in a ball jump. Single player only.",
+        get_qol_morph_ball_idle,
+        set_qol_morph_ball_idle,
+    },
+    {
+        "fusion.qol_charge_spin",
+        "Charged shots keep spin",
+        "Firing a charged beam during a spin jump, wall jump, Space Jump or Screw Attack no longer drops Samus out of it; the charge is fired and the jump carries on. Single player only.",
+        get_qol_charge_spin,
+        set_qol_charge_spin,
+    },
+    {
+        "fusion.qol_bomb_jump",
+        "Infinite Bomb Jump",
+        "A bomb that catches the falling Morph Ball in mid-air bounces it as high as one on the ground, so bombs can be chained upward as in Super Metroid and Zero Mission. Single player only.",
+        get_qol_bomb_jump,
+        set_qol_bomb_jump,
+    },
+    {
+        "fusion.qol_landing_momentum",
+        "Keep speed when landing",
+        "Landing from a jump with a direction held keeps Samus's horizontal speed (running, or rolling in Morph Ball) instead of starting again from a standstill. Single player only.",
+        get_qol_landing_momentum,
+        set_qol_landing_momentum,
+    },
+    {
+        "fusion.qol_single_wall_jump",
+        "Single-wall wall jumps",
+        "During a wall jump, pressing back toward the wall turns Samus around at once, so she can wall jump up a single wall as in Super Metroid and Zero Mission. Single player only.",
+        get_qol_single_wall_jump,
+        set_qol_single_wall_jump,
+    },
+    {
+        "fusion.qol_zazabi_weapons",
+        "Zazabi weak to all weapons",
+        "Zazabi can be hurt by Super, Ice and Diffusion Missiles and by every charged beam, not only by the Missile and the charged Charge Beam. Single player only.",
+        get_qol_zazabi_weapons,
+        set_qol_zazabi_weapons,
+    },
+    {
+        "fusion.qol_normal_beam_charge",
+        "Chargeable Normal Beam",
+        "The beam can be charged before the Charge Beam is found; a charged Normal Beam shot is fired on release. Always on in Infection mode. Single player only.",
+        get_qol_normal_beam_charge,
+        set_qol_normal_beam_charge,
+    },
+    {
         "fusion.beta_life_bar",
         "Beta life bar",
         "Replaces the energy counter and tanks with the life bar from the "
@@ -315,8 +436,9 @@ const RecompLauncherCGameOption kOptions[] = {
         "any X feeds a hidden infection instead of healing. Shoot them to "
         "freeze them for a moment. The infection wears off while you keep "
         "clear; absorb too many too quickly and Samus dies. The radar next "
-        "to the minimap shows it. You start with the Charge Beam, and "
-        "charged shots break Core-X shells like missiles. Mild takes about "
+        "to the minimap shows it. The beam charges from the start (Chargeable "
+        "Normal Beam is forced on), and charged shots hurt anything missiles "
+        "do except Gerons and missile hatches. Core-X let out no X. Mild takes about "
         "ten X in quick succession, Normal six, Severe four (faster X) and "
         "Lethal three (faster still). Single player only.",
         get_infection,
@@ -373,6 +495,15 @@ const RecompLauncherCGameOption kCheats[] = {
      "blocks, and hidden tanks. They still break the usual way. Single "
      "player only; needs Cheats on.",
      get_reveal_blocks, set_reveal_blocks},
+    {"fusion.debug_menu", "Debug menu",
+     "The developers' debug screen, still in the game. Pause and press R: "
+     "instead of the status screen you get a page where you can set energy, "
+     "missiles and power bombs and their maximums, beams, bombs, suits and "
+     "other abilities, security levels, maps, the story event and the "
+     "in-game time, or quick save. Changes stay if you save. Can also be "
+     "turned on in the in-game menu (from the next pause). Single player "
+     "only; needs Cheats on.",
+     get_debug_menu, set_debug_menu},
 };
 
 }  // namespace
@@ -402,4 +533,15 @@ const RecompLauncherCGameOption* mf_game_options(int* count) {
 
 bool mf_coop_pickup_alerts_enabled() {
     return read_option_default("coop_pickup_notifications", true);
+}
+
+const char* mf_compatibility_rom_label(const std::uint8_t* rom, std::size_t size) {
+    if (!rom || size < 0xC0) return nullptr;
+    if (std::memcmp(rom + 0xAC, "AMTE", 4) == 0) return "US romhack";
+    if (std::memcmp(rom + 0xAC, "AMTJ", 4) == 0) {
+        // Metroid Fusion (Japan), the retail cartridge.
+        constexpr const char* kJapanSha1 = "5d21c668baa84da4a5b745be56809bb277f947a3";
+        return gba::sha1(rom, size).hex() == kJapanSha1 ? "Japanese ROM" : "Japanese romhack";
+    }
+    return nullptr;
 }

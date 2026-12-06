@@ -340,8 +340,12 @@ unsigned mf_skin_rom_index_build_count() {
 void mf_skin_begin_rom(const Byte* rom, std::size_t size) {
     mf_skin_invalidate_cache();
     gba::clear_hires_obj_presentation();
+    // Stock USA, MARS and hacks of the USA game (code AMTE). Frames are matched
+    // to the pack by tile content, so a hack's redrawn Samus frames simply
+    // stay as the hack drew them.
+    const bool usa_based = rom && size >= 0xB0 && std::memcmp(rom + 0xAC, "AMTE", 4) == 0;
     g_skin_enabled = !mf_local_skin().empty() &&
-        (mf_has_usa_coop_layout(rom, size) || mf_is_mars_rom(rom, size));
+        (mf_has_usa_coop_layout(rom, size) || mf_is_mars_rom(rom, size) || usa_based);
     mf_beta_hud_set_enabled(false);
     gba::g_obj_presentation_provider = g_skin_enabled ? samus_obj_view : nullptr;
 }

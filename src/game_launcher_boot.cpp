@@ -19,5 +19,6 @@ int game_launcher_preboot(std::vector<std::string>& args,
     int cheat_count = 0;
     const RecompLauncherCGameOption* cheats = mf_game_cheats(&cheat_count);
     gbarecomp_seam::set_launcher_game_cheats(cheats, cheat_count);
+    gbarecomp_seam::set_launcher_compatibility_label(mf_compatibility_rom_label);
     return gbarecomp_launcher_preboot(args, options);
 }

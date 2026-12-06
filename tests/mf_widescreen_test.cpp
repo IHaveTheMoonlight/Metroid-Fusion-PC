@@ -468,6 +468,34 @@ void real_fog_assets(const char* path) {
     std::puts("real USA fog assets PASS");
 }
 
+// A camera against the room's two-block border at a 304px view: a screen
+// shake's 2px nudge must not undock the HUD, but a real overhang still does.
+void hud_sides_through_shake() {
+    std::array<BgState, 4> bgs{};
+    auto& bg = bgs[1];
+    bg.kind = BgKind::kRoomMap;
+    bg.width = 34;
+    bool left = false, right = false;
+    for (int shake : {0, -2, 2}) {
+        bg.base_x = 32;
+        bg.hofs = std::uint16_t(32 + shake);
+        room_sides_available(bgs, 32, 32, left, right);
+        CHECK(left && right);
+        bg.base_x = 34 * 16 - 32 - 240;
+        bg.hofs = std::uint16_t((bg.base_x & 511) + shake);
+        room_sides_available(bgs, 32, 32, left, right);
+        CHECK(left && right);
+    }
+    bg.base_x = 32;
+    bg.hofs = 32;
+    room_sides_available(bgs, 40, 40, left, right);
+    CHECK(!left && right);
+    bg.base_x = 34 * 16 - 32 - 240;
+    bg.hofs = std::uint16_t(bg.base_x);
+    room_sides_available(bgs, 40, 40, left, right);
+    CHECK(left && !right);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -477,6 +505,7 @@ int main(int argc, char** argv) {
     room_edge_fill();
     wrapped_layer_authentication();
     hud_placement();
+    hud_sides_through_shake();
     hud_render_integration();
     raw_frame_policy();
     transition_scene();

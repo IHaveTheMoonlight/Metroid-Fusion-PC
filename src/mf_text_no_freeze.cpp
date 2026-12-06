@@ -25,6 +25,7 @@ namespace {
 
 constexpr std::uint32_t kRomBase = 0x08000000u;
 constexpr std::size_t kRomBytes = 8u * 1024u * 1024u;
+constexpr std::size_t kMaxRomBytes = 32u * 1024u * 1024u;
 
 // ---------------------------------------------------------------------------
 // Patch locations (Metroid Fusion USA, AMTE; same layout in MARS seeds)
@@ -301,8 +302,10 @@ bool patch_rom(const std::vector<std::uint8_t>& src, bool mars,
         return false;
     };
 
-    if (src.size() != kRomBytes)
-        return fail("expected an 8 MiB GBA ROM");
+    // Hacks of the USA game may be expanded up to 32 MiB; every site below is
+    // in the first 8 MiB and checked before it is changed.
+    if (src.size() < kRomBytes || src.size() > kMaxRomBytes)
+        return fail("not a supported GBA ROM size");
     if (src[0xAC] != 'A' || src[0xAD] != 'M' || src[0xAE] != 'T' ||
         src[0xAF] != 'E')
         return fail("this is not Metroid Fusion (USA): missing AMTE code");
@@ -437,7 +440,7 @@ bool patch_rom(const std::vector<std::uint8_t>& src, bool mars,
 
 bool mf_apply_text_no_freeze(std::uint8_t* rom, std::size_t size,
                              std::string* error) {
-    if (!rom || size < kRomBytes || size > 32u * 1024u * 1024u) {
+    if (!rom || size < kRomBytes || size > kMaxRomBytes) {
         if (error) *error = "not a supported GBA ROM size";
         return false;
     }
@@ -452,8 +455,8 @@ bool mf_apply_text_no_freeze(std::uint8_t* rom, std::size_t size,
 
 bool mf_apply_wide_sprite_cull(std::uint8_t* rom, std::size_t size,
                                std::string* error) {
-    if (!rom || size != kRomBytes) {
-        if (error) *error = "not an 8 MiB GBA ROM";
+    if (!rom || size < kRomBytes || size > kMaxRomBytes) {
+        if (error) *error = "not a supported GBA ROM size";
         return false;
     }
     std::vector<std::uint8_t> src(rom, rom + size);

@@ -9,6 +9,7 @@
 #include "mf_tracker.h"
 
 #include "launcher_ini.h"
+#include "launcher_rom_font.h"
 #include "recomp_runtime_ui.h"
 
 #include <SDL.h>
@@ -24,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -126,8 +128,18 @@ int glyph_code(int c) {   // ASCII -> game character code (data/text.tbl)
 void read_font(const std::uint8_t* rom, std::size_t size) {
     // DrawCharacter: glyph tiles at 0x08682FAC + code*32 (right half +32 when
     // wider than 8, bottom half +0x400); GetCharacterWidth: 0x08576234[code].
-    constexpr std::size_t kFont = 0x682FAC, kWidths = 0x576234;
-    if (kFont + 0xE0 * 32 + 0x400 + 64 > size || kWidths + 0x100 > size) return;
+    // Romhacks restyle or move both, so follow the game's own pointers.
+    const std::size_t kFont = lng_rom_font_locate(rom, size, kLngFusionFontPointers,
+                                                  static_cast<int>(std::size(kLngFusionFontPointers)),
+                                                  0x682FAC);
+    std::size_t kWidths = 0x576234;
+    constexpr std::size_t kWidthsLiteral = 0x079130;  // GetCharacterWidth's pool word
+    if (kWidthsLiteral + 4 <= size) {
+        std::uint32_t at = 0;
+        std::memcpy(&at, rom + kWidthsLiteral, 4);
+        if (at >= 0x08000000u && at - 0x08000000u + 0x100 <= size) kWidths = at - 0x08000000u;
+    }
+    if (!kFont || kFont + 0xE0 * 32 + 0x400 + 64 > size || kWidths + 0x100 > size) return;
     const int aw = kGlyphCols * 16, ah = kGlyphRows * 16;
     g_font_rgba.assign(static_cast<std::size_t>(aw) * ah * 4, 0);
     for (int c = 0x20; c < 0x80; ++c) {

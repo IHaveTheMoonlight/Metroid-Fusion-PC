@@ -6,7 +6,10 @@
 #include "mf_sax.h"
 #include "mf_skin.h"
 #include "mf_audio_levels.h"
+#include "mf_difficulty.h"
+#include "mf_language.h"
 #include "mf_extras.h"
+#include "mf_qol.h"
 #include "mf_tracker.h"
 #include "mf_widescreen.h"
 
@@ -60,6 +63,8 @@ bool infection_radar = true;
 bool fast_save_loading = false;
 bool beta_life_bar = false;
 bool item_tracker = false;
+int difficulty = 1;
+int language = 0;
 MfExtrasOptions extras;
 std::string config_path;
 
@@ -125,6 +130,8 @@ void mf_solo_rom_init(const uint8_t* rom, std::size_t size, bool, bool, const ch
     fast_save_loading = false;
     beta_life_bar = false;
     item_tracker = false;
+    difficulty = 1;
+    language = 0;
     extras = MfExtrasOptions{};
     intro_skip_pending = false;
     bool in_section = false;
@@ -152,6 +159,12 @@ void mf_solo_rom_init(const uint8_t* rom, std::size_t size, bool, bool, const ch
         if (in_section && line == "fast_save_loading = 1") fast_save_loading = true;
         if (in_section && line == "beta_life_bar = 1") beta_life_bar = true;
         if (in_section && line == "item_tracker = 1") item_tracker = true;
+        if (in_section && line.starts_with("difficulty = ") && line.size() == 14 &&
+            line[13] >= '0' && line[13] <= '2')
+            difficulty = line[13] - '0';
+        if (in_section && line.starts_with("language = ") && line.size() == 12 &&
+            line[11] >= '0' && line[11] < '0' + kMfLangCount)
+            language = line[11] - '0';
         if (in_section && line == "fast_doors = 1") extras.fast_doors = true;
         if (in_section && line == "fast_elevators = 1") extras.fast_elevators = true;
         if (in_section && line == "accurate_clock = 1") extras.accurate_clock = true;
@@ -169,6 +182,15 @@ void mf_solo_rom_init(const uint8_t* rom, std::size_t size, bool, bool, const ch
     mf_tracker_rom_init(rom, size, config_path.c_str(), item_tracker);
     mf_audio_levels_init(config_path.c_str());
     mf_extras_init(rom, size, config_path.c_str(), extras);
+    mf_difficulty_init(rom, size, difficulty);
+    mf_language_init(rom, size, config_path.c_str(), language);
+    {
+        MfQolOptions qol = mf_qol_read(config_path.c_str());
+        // Infection mode charges the beam this way instead of handing out the
+        // Charge Beam (which kept the first Core-X from appearing).
+        if (mf_infection_enabled()) qol.normal_beam_charge = true;
+        mf_qol_init(rom, size, qol);
+    }
     gba_mod_set_function_hook_enabled(kIntroHookId, 0);
     if (intro_supported && skip_intro) {
         if (!intro_hook_registered) {

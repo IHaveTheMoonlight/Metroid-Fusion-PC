@@ -92,6 +92,10 @@ constexpr uint32_t kPopUpProcessText = 0x0807A0FC;
 constexpr uint32_t kMinimapSetVisitedTiles = 0x0807578C;
 constexpr uint32_t kMinimapSetCollectedItems = 0x08075884;
 constexpr uint32_t kPauseScreenMapHandler = 0x0807552C;
+// PauseScreenInit's `PAUSE_SCREEN_DATA.enableDebug = FALSE` (strb r5,
+// [r4, #2]; r4 = &PAUSE_SCREEN_DATA) in the USA and Japanese releases. The
+// Debug ROM is the retail ROM with that store changed to write a nonzero value.
+constexpr uint32_t kPauseDebugStores[] = {0x08076A2E, 0x080771EA};
 constexpr uint32_t kMinimapCopyTileGfx = 0x08075368;       // literal +0x58: sMinimapTilesGfx
 constexpr uint32_t kBlockDestroyBombChainBlock = 0x0806AF4C;
 constexpr uint32_t kBlockApplyClipdataAction = 0x0806B424;  // literal +0x34: tilemap behaviors
@@ -151,7 +155,8 @@ bool g_active = false;  // solo run with the hooks installed
 std::string g_config_path;
 bool g_infinite_health = false, g_infinite_missiles = false, g_infinite_pbs = false;
 bool g_reveal_map = false, g_reveal_items = false, g_reveal_blocks = false;
-bool g_map_ok = false, g_blocks_ok = false;  // the ROM has what each needs
+bool g_debug_menu = false;
+bool g_map_ok = false, g_blocks_ok = false, g_debug_ok = false;  // the ROM has what each needs
 // Map tile (0-1023) -> the same tile without its item dot: plain tile in
 // bits 0-9, flips to XOR in bits 10-11, bit 15 set when there is one.
 uint16_t g_strip_item[1024] = {};
@@ -182,6 +187,7 @@ constexpr const char* kPowerBombsKey = "infinite_power_bombs";
 constexpr const char* kRevealMapKey = "reveal_map";
 constexpr const char* kRevealItemsKey = "reveal_items";
 constexpr const char* kRevealBlocksKey = "reveal_blocks";
+constexpr const char* kDebugMenuKey = "debug_menu";
 // "assist." keys are greyed out by the runtime while Cheats are off.
 constexpr const char* kHealthItem = "assist.mf_infinite_health";
 constexpr const char* kMissilesItem = "assist.mf_infinite_missiles";
@@ -189,6 +195,7 @@ constexpr const char* kPowerBombsItem = "assist.mf_infinite_power_bombs";
 constexpr const char* kRevealMapItem = "assist.mf_reveal_map";
 constexpr const char* kRevealItemsItem = "assist.mf_reveal_items";
 constexpr const char* kRevealBlocksItem = "assist.mf_reveal_blocks";
+constexpr const char* kDebugMenuItem = "assist.mf_debug_menu";
 
 const RecompRuntimeUiItem kMenuItems[] = {
     {kHealthItem, "Cheats", "Infinite health",
@@ -215,6 +222,12 @@ const RecompRuntimeUiItem kMenuItems[] = {
      "Breakable blocks show what they are, as if bombed: shot, bomb, missile, "
      "power bomb, speed booster, screw attack and crumble blocks, and hidden "
      "tanks. They still break the usual way.",
+     RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, nullptr, 0, nullptr},
+    {kDebugMenuItem, "Cheats", "Debug menu",
+     "The developers' debug screen, left in the game. Pause and press R: "
+     "instead of the status screen you can set energy, ammo, items, security "
+     "levels, maps, the story event and the time, or quick save. Takes "
+     "effect the next time you pause. Changes stay if you save.",
      RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, nullptr, 0, nullptr},
 };
 
@@ -733,6 +746,20 @@ int on_destroy_bomb_chain(uint32_t, int, ArmCpuState* cpu) {
     return 0;
 }
 
+// Debug menu: PauseScreenInit has just cleared enableDebug; set it again so
+// the rest of the init loads the debug screen and R opens it. It does not
+// need the rest of this module, so it also runs on the Japanese release.
+uint32_t g_debug_after = 0;  // the instruction after this ROM's store
+int on_pause_debug(uint32_t pc, int, ArmCpuState* cpu) {
+    if (!cpu || !g_debug_ok || pc != g_debug_after || !g_debug_menu) return 0;
+    if (!(g_runtime_cheats_enabled != 0 || cheats_forced())) return 0;
+    if (g_active && r8(gDemoState) != 0) return 0;  // USA addresses only
+    if (uint8_t* p = ptr(cpu->R[4] + 2, 1)) *p = 1;
+    return 0;
+}
+constexpr const char* kPauseDebugHookId = "mf-extras-pause-debug";
+bool g_debug_registered = false;
+
 // Once a frame from InGameHandler.
 void update_reveals() {
     if (r16(gMainGameMode) != kGameModeInGame) return;
@@ -833,6 +860,7 @@ const Cheat kCheatList[] = {
     {kRevealMapItem, kRevealMapKey, &g_reveal_map},
     {kRevealItemsItem, kRevealItemsKey, &g_reveal_items},
     {kRevealBlocksItem, kRevealBlocksKey, &g_reveal_blocks},
+    {kDebugMenuItem, kDebugMenuKey, &g_debug_menu},
 };
 const Cheat* find_cheat(const char* item) {
     if (!item) return nullptr;
@@ -889,12 +917,32 @@ void mf_extras_init(const std::uint8_t* rom, std::size_t size, const char* confi
     g_reveal_map = mf_extras_cheat_read(g_config_path.c_str(), kRevealMapKey);
     g_reveal_items = mf_extras_cheat_read(g_config_path.c_str(), kRevealItemsKey);
     g_reveal_blocks = mf_extras_cheat_read(g_config_path.c_str(), kRevealBlocksKey);
+    g_debug_menu = mf_extras_cheat_read(g_config_path.c_str(), kDebugMenuKey);
     g_map_applied = g_items_applied = false;
     std::memset(g_map_added, 0, sizeof(g_map_added));
     g_map_raw_pending = false;
     g_revealed.clear();
     g_revealed_room = 0xFFFF;
-    if (!layout_ok(rom, size)) return;
+    // strb r1, [r0]; strb r5, [r4, #2]; mov r0, sb (0xA3 in the Debug ROM,
+    // where the menu is always on).
+    g_debug_ok = false;
+    g_debug_after = 0;
+    for (const uint32_t store : kPauseDebugStores)
+        if (rom_bytes(rom, size, store - 2, {0x01, 0x70, 0xA5, 0x70, 0x48, 0x46})) {
+            g_debug_ok = true;
+            g_debug_after = store + 2;
+        }
+    if (!g_debug_registered) {
+        for (const uint32_t store : kPauseDebugStores)
+            gba_mod_register_function_entry_plugin(kPauseDebugHookId, store + 2, 1, &on_pause_debug);
+        g_debug_registered = true;
+    }
+    gba_mod_set_function_hook_enabled(kPauseDebugHookId, g_debug_ok ? 1 : 0);
+    if (!layout_ok(rom, size)) {
+        if (g_debug_ok) std::fprintf(stderr, "extras: debug menu available (%s)\n",
+                                     g_debug_menu ? "on" : "off");
+        return;
+    }
     g_opts = options;
     g_map_ok = rom_bytes(rom, size, kMinimapSetVisitedTiles, {0xF0, 0xB5, 0x57, 0x46}) &&
                // Randomizer seeds rewrite this one's body; either start is fine.
@@ -914,11 +962,11 @@ void mf_extras_init(const std::uint8_t* rom, std::size_t size, const char* confi
     g_active = true;
     std::fprintf(stderr,
                  "extras: doors=%d elevators=%d clock=%d no_alarm=%d text=%d map_stats=%d "
-                 "cheats(health=%d missiles=%d pbs=%d map=%d/%d items=%d blocks=%d/%d)\n",
+                 "cheats(health=%d missiles=%d pbs=%d map=%d/%d items=%d blocks=%d/%d debug=%d/%d)\n",
                  g_opts.fast_doors, g_opts.fast_elevators, g_opts.accurate_clock,
                  g_opts.no_low_health_alarm, g_opts.fast_text, g_opts.map_stats, g_infinite_health,
                  g_infinite_missiles, g_infinite_pbs, g_reveal_map, g_map_ok, g_reveal_items,
-                 g_reveal_blocks, g_blocks_ok);
+                 g_reveal_blocks, g_blocks_ok, g_debug_menu, g_debug_ok);
 }
 
 const void* mf_extras_menu_items(std::size_t* count) {
@@ -946,6 +994,7 @@ int mf_extras_ui_set(const char* key, int value) {
 int mf_extras_ui_enabled(const char* key) {
     const Cheat* c = find_cheat(key);
     if (!c) return 1;
+    if (c->flag == &g_debug_menu) return g_debug_ok ? 1 : 0;
     if (!g_active) return 0;
     if (c->flag == &g_reveal_map) return g_map_ok ? 1 : 0;
     if (c->flag == &g_reveal_items) return g_map_ok && g_reveal_map ? 1 : 0;

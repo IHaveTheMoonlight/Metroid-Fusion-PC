@@ -2,6 +2,9 @@
 
 #include "recomp_launcher.h"
 
+#include <cstddef>
+#include <cstdint>
+
 // Launcher GAME-card Options menu entries. Call once before the launcher with
 // the running executable so config.ini resolves next to it.
 void mf_options_init(const char* executable);
@@ -15,6 +18,12 @@ bool mf_coop_pickup_alerts_enabled();
 const RecompLauncherCGameVolume* mf_game_volumes(int* count);
 
 // Cheats page toggles: Infinite health / missiles / power bombs and Reveal
-// map / items / blocks (config.ini infinite_health, infinite_missiles,
-// infinite_power_bombs, reveal_map, reveal_items, reveal_blocks).
+// map / items / blocks, Debug menu (config.ini infinite_health,
+// infinite_missiles, infinite_power_bombs, reveal_map, reveal_items,
+// reveal_blocks, debug_menu).
 const RecompLauncherCGameOption* mf_game_cheats(int* count);
+
+// Launcher name for a ROM that is not the retail USA cartridge (and not a
+// co-op capable MARS / Debug image): "US romhack", "Japanese romhack" or
+// "Japanese ROM"; nullptr for anything else.
+const char* mf_compatibility_rom_label(const std::uint8_t* rom, std::size_t size);
