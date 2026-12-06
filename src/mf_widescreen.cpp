@@ -114,6 +114,29 @@ std::uint32_t read32(const std::uint8_t* p) {
     return read16(p) | (std::uint32_t(read16(p + 2)) << 16);
 }
 
+// --- Power bomb blast ---------------------------------------------------------
+// Haze_PowerBombExpanding / Haze_PowerBombRetracting (run from IWRAM) write one
+// WIN1H per scanline: the blast ellipse's row from
+// sHaze_PowerBomb_WindowValuesPointers[size] about the bomb's screen position,
+// clamped to [0, 240]. Inside and outside the blast differ by window masks and
+// colour effects, so margins left at WINOUT look untouched. The same rows are
+// rebuilt unclamped from the power bomb's state and used only when their
+// clamped form equals the whole table the game is showing this frame.
+constexpr std::uint32_t kPbTableLiteral = 0x06FA9Cu;       // Haze_PowerBombExpanding's pool word
+constexpr std::uint32_t kCurrentHazeValue = 0x03000043u;   // 8 expanding, 9 retracting
+constexpr std::uint32_t kCurrentPowerBomb = 0x03000110u;   // semiMinorAxis +2, x +4, y +6
+constexpr std::uint32_t kBg1Position = 0x03001228u;        // x, y (sub-pixels)
+constexpr std::uint32_t kHazeTables[] = {0x02024000u, 0x02024A00u};  // gHazeValues, gPreviousHazeValues
+constexpr int kPbRows = 160;
+constexpr int kPbLastRow = 159;   // the haze code's 53 * 3
+constexpr int kScreenW = 240;
+
+std::size_t g_pb_table = 0;  // file offset of the 161 per-size row pointers
+struct PbBlast {
+    bool valid = false;
+    std::int16_t left[kPbRows] = {}, right[kPbRows] = {};
+} g_pb;
+
 const std::uint8_t* ewram_at(const GbaBus& bus, std::uint32_t address,
                              std::size_t bytes) {
     if (address < kEwramBase) return nullptr;
@@ -592,7 +615,92 @@ bool cache_hud(const GbaBus& bus, std::uint32_t extra_left,
     return true;
 }
 
+// The haze code's rows for one blast: unclamped left/right per scanline.
+void pb_rows(int size, int cx, int cy, std::int16_t* left, std::int16_t* right) {
+    std::fill_n(left, kPbRows, std::int16_t{0});
+    std::fill_n(right, kPbRows, std::int16_t{0});
+    const std::size_t src = read32(g_rom + g_pb_table + size * 4u) - 0x08000000u;
+    const int end = std::clamp(cy + size + 1, 0, kPbLastRow);
+    int i = cy - size, sub = 0;
+    if (i < 0) { sub = -i; i = 0; }
+    else if (i > kPbLastRow) i = kPbLastRow;
+    for (; i < end && sub <= 2 * size + 1; ++i, ++sub) {
+        const auto outer = static_cast<std::int16_t>(read16(g_rom + src + sub * 4u));
+        const auto inner = static_cast<std::int16_t>(read16(g_rom + src + sub * 4u + 2u));
+        left[i] = static_cast<std::int16_t>(cx + inner * 2);
+        right[i] = static_cast<std::int16_t>(cx + outer * 2);
+    }
+}
+
+// A row as WIN1H holds it (X1 high byte, X2 low byte).
+std::uint16_t pb_clamped(int left, int right) {
+    return static_cast<std::uint16_t>(std::clamp(left, 0, kScreenW) << 8 |
+                                      std::clamp(right, 0, kScreenW));
+}
+
+// Which blast the game's WIN1H table shows this frame, if any.
+void pb_update(const GbaBus& bus) {
+    g_pb.valid = false;
+    if (!g_pb_table) return;
+    const auto* iwram = bus.iwram_ptr();
+    const std::uint8_t haze = iwram[kCurrentHazeValue - kIwramBase];
+    if (haze != 8 && haze != 9) return;
+    const auto* pb = iwram + (kCurrentPowerBomb - kIwramBase);
+    const int size = pb[2];
+    const int step = haze == 8 ? 3 : -3;  // the table was made before this frame's step
+    const int px = read16(pb + 4), py = read16(pb + 6);
+    const int bx = read16(iwram + (kBg1Position - kIwramBase));
+    const int by = read16(iwram + (kBg1Position - kIwramBase) + 2u);
+    const int cx = static_cast<std::int16_t>((px - bx) >> 2);
+    const int cy = static_cast<std::int16_t>((py - by) >> 2);
+    const std::uint8_t* tables[2];
+    for (int t = 0; t < 2; ++t) tables[t] = ewram_at(bus, kHazeTables[t], kPbRows * 2u);
+    const int sizes[3] = {size - step, size, size + step};
+    std::int16_t left[kPbRows], right[kPbRows];
+    for (const int s : sizes) {
+        if (s < 4 || s > kPbLastRow) continue;
+        for (int radius = 0; radius <= 4; ++radius)
+            for (int dy = -radius; dy <= radius; ++dy)
+                for (int dx = -radius; dx <= radius; ++dx) {
+                    if (std::max(std::abs(dx), std::abs(dy)) != radius) continue;
+                    pb_rows(s, cx + dx, cy + dy, left, right);
+                    for (const std::uint8_t* table : tables) {
+                        if (!table) continue;
+                        bool match = true;
+                        for (int row = 0; match && row < kPbRows; ++row)
+                            match = read16(table + row * 2u) == pb_clamped(left[row], right[row]);
+                        if (!match) continue;
+                        std::copy_n(left, kPbRows, g_pb.left);
+                        std::copy_n(right, kPbRows, g_pb.right);
+                        g_pb.valid = true;
+                        return;
+                    }
+                }
+    }
+    if (std::getenv("MF_WIDESCREEN_TRACE"))
+        std::fprintf(stderr, "mf_widescreen: power bomb rows unmatched (size %d)\n", size);
+}
+
+// gba::g_ws_window_h_provider: WIN1 rows of the blast, unclamped.
+int pb_window_provider(int window, int screen_y, int native_start, int native_end,
+                       int* start, int* end) {
+    if (window != 1 || !g_pb.valid || screen_y < 0 || screen_y >= kPbRows) return 0;
+    for (const int d : {0, -1, 1}) {  // HBlank DMA may run a line apart
+        const int row = screen_y + d;
+        if (row < 0 || row >= kPbRows) continue;
+        const int left = g_pb.left[row], right = g_pb.right[row];
+        const int x1 = std::clamp(left, 0, kScreenW), x2 = std::clamp(right, 0, kScreenW);
+        if (x1 != native_start || (x1 > x2 ? kScreenW : x2) != native_end) continue;
+        if (left >= right) return 0;
+        *start = left;
+        *end = right;
+        return 1;
+    }
+    return 0;
+}
+
 void fail_closed() {
+    g_pb.valid = false;
     g_scene.valid = false;
     g_scene.hud_count = 0;
     g_scene.minimap_x = 214;
@@ -688,7 +796,19 @@ void mf_widescreen_set_rom(const std::uint8_t* rom, std::size_t size) {
     g_last_trace_status = -1;
     g_last_trace_reason.clear();
     g_last_mode_key = ~std::uint64_t{0};
+    g_pb_table = 0;
+    g_pb.valid = false;
     if (!rom || size < kCommonTilemapBytes) return;
+    if (kPbTableLiteral + 4u <= size) {
+        const std::uint32_t table = read32(rom + kPbTableLiteral);
+        const std::size_t at = table - 0x08000000u;
+        bool ok = table >= 0x08000000u && at + 161u * 4u <= size;
+        for (std::size_t i = 0; ok && i < 161u; ++i) {
+            const std::uint32_t rows = read32(rom + at + i * 4u);
+            ok = rows >= 0x08000000u && rows - 0x08000000u + (2u * i + 2u) * 4u <= size;
+        }
+        if (ok) g_pb_table = at;
+    }
 
     const bool usa_layout = mf_has_usa_coop_layout(rom, size);
     bool mars_layout = false;
@@ -777,6 +897,7 @@ void mf_widescreen_init(std::uint32_t, std::uint32_t) {
     gba::g_ws_tilemap_run = {&tilemap_provider, &tilemap_run_provider};
     gba::g_ws_obj_attr_x_provider = &hud_obj_x_provider;
     gba::g_ws_obj_x_provider = &wide_obj_x_provider;
+    gba::g_ws_window_h_provider = &pb_window_provider;
     fail_closed();
 }
 
@@ -909,6 +1030,7 @@ void mf_widescreen_frame(const gbarecomp::ExtendedViewFrameInfo* frame) {
     // be discarded by that native WINOUT mask. Unsupported scenes reset this.
     gba::g_ws_obj_margin_window_passthrough = 1;
     cache_hud(*bus, frame->extra_left, frame->extra_right, left_ok, right_ok);
+    pb_update(*bus);
     trace_status(1, area, room, scene == ScenePhase::kPlay
                                     ? "native tile parity"
                                     : "room transition");

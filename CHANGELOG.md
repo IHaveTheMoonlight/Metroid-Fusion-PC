@@ -44,6 +44,7 @@
 - **Full controller support in the menu.** LB/RB switch sections, the d-pad or left stick moves (held directions repeat), A changes the highlighted setting, B or Start resumes, and Up from the first row reaches the section bar. A and B follow the Controller A/B layout, so with Nintendo positions the right face button confirms. The buttons at the bottom name your keyboard or controller buttons, depending on which you last used. On a keyboard, Q/E, Page Up/Down or Tab switch sections. The button you close the menu with is no longer passed on to the game, so closing with B or A doesn't also jump or shoot.
 - **Beta life bar** now lines up with the missile and power bomb counters beside it. The bar is centred on their icons, and the box under it is as tall as their number boxes, level with them, with the same digits. The box has fully rounded ends, and its right end lines up with the end of the bar.
 - **Custom music is louder.** Replacement music tracks play about 3.5 dB louder, so they no longer sound quiet next to the game's own sound effects. Loud peaks are rounded off gently instead of clipping. Music volume still turns them down as before.
+- Fixed power bomb blasts stopping at the edges of the original 4:3 screen in widescreen and adaptive view. The sides kept looking like the area outside the blast (or showed the room untouched) while the middle lit up, then went dark. The blast now continues across the whole width with its real shape.
 
 ## 1.3.12 — 2026-12-05
 
