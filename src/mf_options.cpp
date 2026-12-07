@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -114,6 +115,34 @@ void write_option(const char* key, int value) {
                           value ? "1" : "0");
 }
 
+// A string value, empty when missing.
+std::string read_string(const char* key) {
+    if (g_config_path.empty()) return {};
+    std::ifstream file(g_config_path);
+    if (!file) return {};
+    bool in_section = false;
+    std::string line, result;
+    while (std::getline(file, line)) {
+        line = trim(line);
+        if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB &&
+            static_cast<unsigned char>(line[2]) == 0xBF)
+            line.erase(0, 3);
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        if (line[0] == '[') {
+            const auto end = line.find(']');
+            in_section = end != std::string::npos &&
+                         trim(line.substr(1, end - 1)) == "MetroidFusion";
+            continue;
+        }
+        if (!in_section) continue;
+        const auto eq = line.find('=');
+        if (eq != std::string::npos && trim(line.substr(0, eq)) == key)
+            result = trim(line.substr(eq + 1));
+    }
+    return result;
+}
+
 int get_no_freeze() { return read_option("no_item_freeze") ? 1 : 0; }
 void set_no_freeze(int value) { write_option("no_item_freeze", value); }
 int get_skip_intro() { return read_option("skip_new_game_intro") ? 1 : 0; }
@@ -141,6 +170,31 @@ void set_infection_radar(int value) { write_option("infection_radar", value); }
 int get_fast_save_loading() { return read_option("fast_save_loading") ? 1 : 0; }
 void set_fast_save_loading(int value) { write_option("fast_save_loading", value); }
 int get_beta_life_bar() { return read_option("beta_life_bar") ? 1 : 0; }
+// HD tile pack: Off, then each folder under hd_packs/ that has a pack.ini
+// (mf_hd_pack.cpp reads config key hd_pack). Filled in by mf_options_init.
+constexpr int kMaxHdPacks = 15;
+std::string g_hd_pack_names[kMaxHdPacks];
+const char* g_hd_pack_choices[kMaxHdPacks + 1] = {"Off"};
+int g_hd_pack_count = 1;
+int get_hd_pack() {
+    const std::string name = read_string("hd_pack");
+    for (int i = 1; i < g_hd_pack_count; ++i)
+        if (g_hd_pack_names[i - 1] == name) return i;
+    return 0;
+}
+void set_hd_pack(int value) {
+    if (g_config_path.empty()) return;
+    const char* name = value > 0 && value < g_hd_pack_count ? g_hd_pack_choices[value] : "";
+    launcher_ini_kv_write(g_config_path.c_str(), "MetroidFusion", "hd_pack", name);
+}
+// Camera zoom: config key camera_zoom (0 off, 1 = 1.25x).
+constexpr const char* kZoomChoices[] = {"Off", "1.25x"};
+int get_camera_zoom() { return std::clamp(read_level("camera_zoom", 0), 0, 1); }
+void set_camera_zoom(int value) { write_level("camera_zoom", std::clamp(value, 0, 1)); }
+// Lighting 0-2 (mf_lighting.cpp: Off, Subtle, Moody).
+constexpr const char* kLightingChoices[] = {"Off", "Subtle", "Moody"};
+int get_lighting() { return std::clamp(read_level("lighting", 0), 0, 2); }
+void set_lighting(int value) { write_level("lighting", std::clamp(value, 0, 2)); }
 void set_beta_life_bar(int value) { write_option("beta_life_bar", value); }
 int get_coop_pickup_alerts() {
     return read_option_default("coop_pickup_notifications", true) ? 1 : 0;
@@ -219,7 +273,8 @@ const RecompLauncherCGameVolume kVolumes[] = {
      get_sfx_volume, set_sfx_volume},
 };
 
-const RecompLauncherCGameOption kOptions[] = {
+// Not const: mf_options_init fills in the HD pack list.
+RecompLauncherCGameOption kOptions[] = {
     {
         "fusion.difficulty",
         "Difficulty",
@@ -401,6 +456,47 @@ const RecompLauncherCGameOption kOptions[] = {
         set_beta_life_bar,
     },
     {
+        "fusion.lighting",
+        "Lighting",
+        "Subtle: soft coloured glows around shots, explosions and X, and "
+        "bloom on bright pixels; rooms keep their brightness. Moody: rooms "
+        "are darker, Samus carries a light, and shots, explosions, X and "
+        "bright scenery light up what is around them. Drawn over the "
+        "picture; the game itself is unchanged, so co-op works too. Can "
+        "also be changed in the in-game menu's Graphics section.",
+        get_lighting,
+        set_lighting,
+        kLightingChoices,
+        static_cast<int>(std::size(kLightingChoices)),
+    },
+    {
+        "fusion.camera_zoom",
+        "Camera zoom",
+        "1.25x: the camera pulls back to show a quarter more of the room in "
+        "every direction, with Samus still in the middle. Works with "
+        "widescreen. Space the original screen never showed is filled with "
+        "the room's own walls. Menus, the map and cutscenes keep the normal "
+        "view. Can also be changed in the in-game menu's Graphics section.",
+        get_camera_zoom,
+        set_camera_zoom,
+        kZoomChoices,
+        static_cast<int>(std::size(kZoomChoices)),
+    },
+    {
+        "fusion.hd_pack",
+        "HD tile pack",
+        "Draws hi-res replacement art from a pack in the hd_packs folder "
+        "beside the game. Packs replace backgrounds and sprites tile by "
+        "tile at your window's full resolution; anything a pack doesn't "
+        "cover looks as usual. Each pack is a folder with a pack.ini; set "
+        "hd_dump = 1 in config.ini to save every tile the game shows so "
+        "artists can make one. Applies the next time the game starts.",
+        get_hd_pack,
+        set_hd_pack,
+        g_hd_pack_choices,
+        1,
+    },
+    {
         "fusion.roaming_sax",
         "Roaming SA-X",
         "The SA-X roams the station's map room by room, closing in on you, "
@@ -514,6 +610,24 @@ void mf_options_init(const char* executable) {
             ? std::filesystem::path(executable).parent_path()
             : std::filesystem::current_path();
     g_config_path = (base / "config.ini").string();
+    // HD tile packs: folders under hd_packs/ with a pack.ini.
+    g_hd_pack_count = 1;
+    std::error_code error;
+    std::vector<std::string> names;
+    for (const auto& entry : std::filesystem::directory_iterator(base / "hd_packs", error)) {
+        if (!entry.is_directory(error)) continue;
+        if (!std::filesystem::exists(entry.path() / "pack.ini", error)) continue;
+        names.push_back(entry.path().filename().string());
+    }
+    std::sort(names.begin(), names.end());
+    for (const auto& name : names) {
+        if (g_hd_pack_count > kMaxHdPacks) break;
+        g_hd_pack_names[g_hd_pack_count - 1] = name;
+        g_hd_pack_choices[g_hd_pack_count] = g_hd_pack_names[g_hd_pack_count - 1].c_str();
+        ++g_hd_pack_count;
+    }
+    for (auto& option : kOptions)
+        if (std::strcmp(option.key, "fusion.hd_pack") == 0) option.num_choices = g_hd_pack_count;
 }
 
 const RecompLauncherCGameVolume* mf_game_volumes(int* count) {

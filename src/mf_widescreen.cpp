@@ -110,6 +110,7 @@ std::size_t g_rom_size = 0;
 std::size_t g_common_tilemap_offset = 0;
 bool g_common_tilemap_found = false;
 bool g_hud_layout_verified = false;
+bool g_margin_fill = true;  // continue walls into black margin cells (MF_WIDESCREEN_NO_FILL=1 turns off)
 
 extern "C" unsigned long long g_runtime_state_epoch;
 
@@ -138,9 +139,13 @@ constexpr int kPbLastRow = 159;   // the haze code's 53 * 3
 constexpr int kScreenW = 240;
 
 std::size_t g_pb_table = 0;  // file offset of the 161 per-size row pointers
+// Rows above/below the picture (vertical margins), unclamped.
+constexpr int kPbExtTop = 96;
+constexpr int kPbExtRows = kPbExtTop + kPbRows + 96;
 struct PbBlast {
     bool valid = false;
     std::int16_t left[kPbRows] = {}, right[kPbRows] = {};
+    std::int16_t ext_left[kPbExtRows] = {}, ext_right[kPbExtRows] = {};
 } g_pb;
 
 const std::uint8_t* ewram_at(const GbaBus& bus, std::uint32_t address,
@@ -321,6 +326,7 @@ struct HudEntry {
     std::uint16_t attr1 = 0;
     std::uint16_t attr2 = 0;
     int x = 0;
+    int y = 0;
 };
 
 struct Scene {
@@ -346,6 +352,42 @@ int g_last_trace_status = -1;
 std::string g_last_trace_reason;
 std::uint64_t g_last_mode_key = ~std::uint64_t{0};
 
+// The room-map position a hardware pixel of `bg` shows.
+void layer_world(const BgState& bg, int hardware_x, int screen_y, std::uint16_t hofs,
+                 std::uint16_t vofs, int& world_x, int& world_y) {
+    const int x_delta = wrap_delta(int(hofs) - (bg.base_x & 511), 512);
+    const int y_delta = wrap_delta(int(vofs) - (bg.base_y & 255), 256);
+    world_x = bg.base_x + x_delta + hardware_x;
+    world_y = bg.base_y + y_delta + screen_y;
+}
+
+// The four tilemap entries of the metatile at a block of a room map.
+const std::uint8_t* metatile_entries(const BgState& bg, int block_x, int block_y) {
+    if (block_x < 0 || block_y < 0 || block_x >= int(bg.width) || block_y >= int(bg.height))
+        return nullptr;
+    const std::size_t map_index = std::size_t(block_y) * bg.width + std::size_t(block_x);
+    const std::uint16_t metatile = read16(bg.map + map_index * 2u);
+    const bool common = (metatile & 0x8000u) != 0;
+    const std::uint32_t tilemap_index = common ? (metatile & 0x7fffu) : metatile;
+    const std::size_t entry_offset = std::size_t(tilemap_index) * 8u;
+    if (common) {
+        if (!g_common_tilemap_found || entry_offset + 8u > kCommonTilemapBytes) return nullptr;
+        return g_rom + g_common_tilemap_offset + entry_offset;
+    }
+    if (entry_offset + 8u > bg.tilemap_bytes) return nullptr;
+    return bg.tilemap + entry_offset;
+}
+
+// False when a room-map layer has no row at this screen pixel (above or
+// below the room, which only a view taller than 160 lines reaches).
+bool room_row_exists(const BgState& bg, int hardware_x, int screen_y, std::uint16_t hofs,
+                     std::uint16_t vofs) {
+    int world_x = 0, world_y = 0;
+    layer_world(bg, hardware_x, screen_y, hofs, vofs, world_x, world_y);
+    const int block_y = floor_div(world_y, 16);
+    return block_y >= 0 && block_y < int(bg.height);
+}
+
 std::optional<std::uint16_t> expected_entry(const BgState& bg,
                                             int hardware_x, int screen_y,
                                             std::uint16_t hofs, std::uint16_t vofs,
@@ -355,10 +397,8 @@ std::optional<std::uint16_t> expected_entry(const BgState& bg,
     if (bg.kind != BgKind::kRoomMap) return std::nullopt;
     if (!bg.map || !bg.tilemap || !bg.width || !bg.height) return std::nullopt;
 
-    const int x_delta = wrap_delta(int(hofs) - (bg.base_x & 511), 512);
-    const int y_delta = wrap_delta(int(vofs) - (bg.base_y & 255), 256);
-    const int world_x = bg.base_x + x_delta + hardware_x;
-    const int world_y = bg.base_y + y_delta + screen_y;
+    int world_x = 0, world_y = 0;
+    layer_world(bg, hardware_x, screen_y, hofs, vofs, world_x, world_y);
     const int block_y = floor_div(world_y, 16);
     if (block_y < 0 || block_y >= int(bg.height)) return std::nullopt;
     // At a known room's left/right boundary, continue the edge metatile into
@@ -369,28 +409,11 @@ std::optional<std::uint16_t> expected_entry(const BgState& bg,
     if (columns && world_x < last_x)
         *columns = 8u - (static_cast<unsigned>(bounded_x) & 7u);
     const int block_x = bounded_x / 16;
-
-    const std::size_t map_index = std::size_t(block_y) * bg.width +
-                                  std::size_t(block_x);
-    const std::uint16_t metatile = read16(bg.map + map_index * 2u);
-    const bool common = (metatile & 0x8000u) != 0;
-    const std::uint32_t tilemap_index = common ? (metatile & 0x7fffu)
-                                               : metatile;
-    const std::size_t entry_offset = std::size_t(tilemap_index) * 8u;
-    const std::uint8_t* table = nullptr;
-    if (common) {
-        if (!g_common_tilemap_found || entry_offset + 8u > kCommonTilemapBytes)
-            return std::nullopt;
-        table = g_rom + g_common_tilemap_offset;
-    } else {
-        if (entry_offset + 8u > bg.tilemap_bytes) return std::nullopt;
-        table = bg.tilemap;
-    }
-
+    const std::uint8_t* entries = metatile_entries(bg, block_x, block_y);
+    if (!entries) return std::nullopt;
     const int sub_x = (bounded_x - block_x * 16) / 8;
     const int sub_y = (world_y - block_y * 16) / 8;
-    const std::size_t quadrant = std::size_t(sub_y * 2 + sub_x) * 2u;
-    return read16(table + entry_offset + quadrant);
+    return read16(entries + std::size_t(sub_y * 2 + sub_x) * 2u);
 }
 
 std::optional<std::uint16_t> expected_entry(const BgState& bg,
@@ -420,6 +443,364 @@ std::optional<std::uint16_t> native_vram_entry(const GbaBus& bus, int bg_index,
         ((tile_y & 31u) * 32u + (tile_x & 31u)) * 2u;
     if (offset + 2u > kVramSize) return std::nullopt;
     return read16(vram + offset);
+}
+
+// --- Margin fill ---------------------------------------------------------------
+// Rooms fill space the GBA camera never shows with empty or black blocks. The
+// wider view exposes some of it as black bars beside walls. Where a margin
+// cell shows nothing on every layer but the wall at the edge of the native
+// picture does, the margin shows the wall again from one or two blocks
+// further in (whole metatiles, so patterns keep their phase).
+
+bool near_black(const std::uint8_t* pal, unsigned index) {
+    const std::uint16_t c = read16(pal + index * 2u);
+    return (c & 0x1Fu) <= 2u && ((c >> 5) & 0x1Fu) <= 2u && ((c >> 10) & 0x1Fu) <= 2u;
+}
+
+// What a BG tile draws: nothing, some black pixels over transparency, a solid
+// black square, or real colour.
+enum class TileLook { kClear, kBlackPartial, kBlackSolid, kColour };
+
+TileLook tile_look(const GbaBus& bus, int bg, std::uint16_t entry) {
+    const auto* io = bus.io().raw();
+    const std::uint16_t bgcnt = read16(io + 0x08u + std::size_t(bg) * 2u);
+    const bool eight = (bgcnt & 0x80u) != 0;
+    const std::size_t bytes = eight ? 64u : 32u;
+    const std::size_t address = ((bgcnt >> 2) & 3u) * 0x4000u + (entry & 0x3FFu) * bytes;
+    if (address + bytes > 0x10000u) return TileLook::kClear;  // past BG tile memory
+    const std::uint8_t* pixels = bus.vram_ptr() + address;
+    const std::uint8_t* pal = bus.pal_ptr();
+    const unsigned bank = eight ? 0u : (entry >> 12) * 16u;
+    unsigned opaque = 0;
+    for (std::size_t i = 0; i < bytes; ++i) {
+        const std::uint8_t b = pixels[i];
+        const unsigned lo = eight ? b : (b & 0xFu), hi = eight ? 0u : (b >> 4);
+        for (const unsigned index : {lo, hi}) {
+            if (!index) continue;
+            if (!near_black(pal, bank + index)) return TileLook::kColour;
+            ++opaque;
+        }
+    }
+    if (!opaque) return TileLook::kClear;
+    return opaque == 64u ? TileLook::kBlackSolid : TileLook::kBlackPartial;
+}
+
+// tile_look per layer and tilemap entry, kept for the frame (the fill asks
+// about the same few tiles thousands of times). A BGCNT change starts over.
+struct TileLookCache {
+    std::vector<std::uint32_t> stamp;
+    std::vector<std::uint8_t> look;
+    std::uint32_t gen = 0;
+    std::uint32_t frame = ~0u;
+    std::uint16_t bgcnt = 0;
+};
+std::array<TileLookCache, 4> g_look_cache;
+extern std::uint32_t g_fill_frame;
+
+TileLook cached_tile_look(const GbaBus& bus, int bg, std::uint16_t entry) {
+    auto& cache = g_look_cache[std::size_t(bg) & 3u];
+    const std::uint16_t bgcnt = read16(bus.io().raw() + 0x08u + std::size_t(bg) * 2u);
+    if (cache.stamp.empty()) {
+        cache.stamp.assign(0x10000u, 0u);
+        cache.look.assign(0x10000u, 0u);
+    }
+    if (cache.frame != g_fill_frame || cache.bgcnt != bgcnt) {
+        cache.frame = g_fill_frame;
+        cache.bgcnt = bgcnt;
+        if (++cache.gen == 0) {
+            std::fill(cache.stamp.begin(), cache.stamp.end(), 0u);
+            cache.gen = 1;
+        }
+    }
+    if (cache.stamp[entry] != cache.gen) {
+        cache.stamp[entry] = cache.gen;
+        cache.look[entry] = static_cast<std::uint8_t>(tile_look(bus, bg, entry));
+    }
+    return static_cast<TileLook>(cache.look[entry]);
+}
+
+// The live hardware tilemap entry of a text BG at a screen pixel.
+std::uint16_t hardware_entry(const GbaBus& bus, int bg, int hardware_x, int screen_y) {
+    const auto* io = bus.io().raw();
+    const std::uint16_t bgcnt = read16(io + 0x08u + std::size_t(bg) * 2u);
+    const unsigned size = (bgcnt >> 14) & 3u;
+    const int width = (size & 1u) ? 512 : 256, height = (size & 2u) ? 512 : 256;
+    const int px = (hardware_x + read16(io + 0x10u + std::size_t(bg) * 4u)) & (width - 1);
+    const int py = (screen_y + read16(io + 0x12u + std::size_t(bg) * 4u)) & (height - 1);
+    const int tx = px / 8, ty = py / 8;
+    int block = 0;
+    if (size == 1u) block = tx / 32;
+    else if (size == 2u) block = ty / 32;
+    else if (size == 3u) block = tx / 32 + (ty / 32) * 2;
+    const std::size_t address = ((bgcnt >> 8) & 0x1Fu) * 0x800u + std::size_t(block) * 0x800u +
+                                std::size_t((ty % 32) * 32 + tx % 32) * 2u;
+    if (address + 2u > kVramSize) return 0;
+    return read16(bus.vram_ptr() + address);
+}
+
+// True when this cell shows only black: the front-most layer with anything
+// to draw there is black (or nothing is drawn over a black backdrop). The HUD
+// is OBJ, so it doesn't count.
+bool cell_void(const GbaBus& bus, int hardware_x, int screen_y) {
+    const auto* io = bus.io().raw();
+    const std::uint16_t dispcnt = read16(io);
+    if (!near_black(bus.pal_ptr(), 0)) return false;  // a coloured backdrop is scenery
+    // Front to back by BGCNT priority, ties by layer number (insertion sort:
+    // stable and allocation-free).
+    std::array<int, 4> order{0, 1, 2, 3};
+    std::array<unsigned, 4> priority{};
+    for (int i = 0; i < 4; ++i) priority[i] = read16(io + 0x08u + std::size_t(i) * 2u) & 3u;
+    for (int i = 1; i < 4; ++i)
+        for (int j = i; j > 0 && priority[order[j]] < priority[order[j - 1]]; --j)
+            std::swap(order[j], order[j - 1]);
+    for (const int bg : order) {
+        if (!(dispcnt & (0x100u << bg))) continue;
+        const auto& layer = g_scene.backgrounds[bg];
+        if (!layer.enabled || layer.kind == BgKind::kBlank) continue;
+        std::uint16_t entry = 0;
+        if (layer.kind == BgKind::kRoomMap) {
+            const auto* scroll = io + 0x10u + std::size_t(bg) * 4u;
+            // Above/below the room (tall views): nothing on this layer.
+            if (!room_row_exists(layer, hardware_x, screen_y, read16(scroll), read16(scroll + 2)))
+                continue;
+            const auto expected = expected_entry(layer, hardware_x, screen_y, read16(scroll),
+                                                 read16(scroll + 2));
+            if (!expected) return false;
+            entry = *expected;
+        } else if (layer.kind == BgKind::kHardwareWrapped) {
+            entry = hardware_entry(bus, bg, hardware_x, screen_y);
+        } else {
+            return false;
+        }
+        switch (cached_tile_look(bus, bg, entry)) {
+        case TileLook::kColour: return false;
+        case TileLook::kBlackSolid: return true;
+        default: break;
+        }
+    }
+    return true;
+}
+
+// True when a room-map layer shows one of the common metatiles here: items,
+// breakable blocks, hatches and the like. Those are never copied.
+bool cell_special(int hardware_x, int screen_y) {
+    const auto* io = g_scene.bus->io().raw();
+    for (int bg = 0; bg <= 2; ++bg) {
+        const auto& layer = g_scene.backgrounds[bg];
+        if (!layer.enabled || layer.kind != BgKind::kRoomMap || !layer.map) continue;
+        const auto* scroll = io + 0x10u + std::size_t(bg) * 4u;
+        int world_x = 0, world_y = 0;
+        layer_world(layer, hardware_x, screen_y, read16(scroll), read16(scroll + 2), world_x,
+                    world_y);
+        const int block_x = std::clamp(world_x, 0, int(layer.width) * 16 - 1) / 16;
+        const int block_y = floor_div(world_y, 16);
+        if (block_y < 0 || block_y >= int(layer.height)) continue;
+        const std::size_t index = std::size_t(block_y) * layer.width + std::size_t(block_x);
+        if (read16(layer.map + index * 2u) & 0x8000u) return true;
+    }
+    // Any block with a behaviour (tanks, breakable or shot blocks, doors,
+    // ladders...) per the clipdata, which follows BG1's coordinates.
+    const auto& main = g_scene.backgrounds[1];
+    if (main.kind != BgKind::kRoomMap) return false;
+    const auto& bus = *g_scene.bus;
+    const auto* iwram = bus.iwram_ptr();
+    const std::uint32_t clip_address = read32(iwram + (kBackgroundsData - kIwramBase) + 0x18u);
+    const int clip_w = read16(iwram + (kBackgroundsData - kIwramBase) + 0x1Cu);
+    const int clip_h = read16(iwram + (kBackgroundsData - kIwramBase) + 0x1Eu);
+    const std::uint32_t behaviors = read32(iwram + (kTilemapPointers - kIwramBase) + 8u);
+    if (clip_w <= 0 || clip_h <= 0) return false;
+    int world_x = 0, world_y = 0;
+    const auto* scroll = io + 0x14u;
+    layer_world(main, hardware_x, screen_y, read16(scroll), read16(scroll + 2), world_x, world_y);
+    const int block_x = std::clamp(world_x, 0, clip_w * 16 - 1) / 16;
+    const int block_y = floor_div(world_y, 16);
+    if (block_y < 0 || block_y >= clip_h) return false;
+    const std::uint8_t* clip = ewram_at(bus, clip_address, std::size_t(clip_w) * clip_h * 2u);
+    if (!clip) return false;
+    const std::uint16_t value = read16(clip + (std::size_t(block_y) * clip_w + block_x) * 2u);
+    const std::uint8_t* table = nullptr;
+    std::size_t table_bytes = 0;
+    if (!memory_view(bus, behaviors + value * 2u, table, table_bytes) || table_bytes < 2u)
+        return false;
+    return read16(table) != 0;
+}
+
+// The horizontal shift (a whole number of blocks toward the native picture)
+// whose content fills the margin cell at hardware_x, or 0 to leave it.
+// Each layer asks about the same pixels, so answers are kept per scanline.
+std::uint32_t g_fill_frame = 0;
+constexpr int kFillCacheMin = -128, kFillCacheMax = 368;
+constexpr std::size_t kFillCacheSize = kFillCacheMax - kFillCacheMin;
+std::array<std::uint32_t, kFillCacheSize> g_fill_stamp{};
+std::array<std::int8_t, kFillCacheSize> g_fill_shift{};
+std::array<std::uint32_t, 2> g_edge_stamp{};
+std::array<bool, 2> g_edge_void{};
+
+int compute_fill_shift(const GbaBus& bus, int hardware_x, int screen_y, std::uint32_t stamp) {
+    const int dir = hardware_x < 0 ? 1 : -1;
+    if (!cell_void(bus, hardware_x, screen_y)) return 0;
+    // Only continue a wall the native picture shows at its edge.
+    const int side = dir > 0 ? 0 : 1;
+    if (g_edge_stamp[side] != stamp) {
+        g_edge_stamp[side] = stamp;
+        g_edge_void[side] = cell_void(bus, dir > 0 ? 0 : 239, screen_y);
+    }
+    if (g_edge_void[side]) return 0;
+    for (const int blocks : {2, 1, 4, 3}) {
+        const int shift = dir * blocks * 16;
+        if (cell_special(hardware_x + shift, screen_y)) continue;
+        if (!cell_void(bus, hardware_x + shift, screen_y)) return shift;
+    }
+    return 0;
+}
+
+std::uint32_t fill_stamp(int screen_y) {
+    return (g_fill_frame << 8 | std::uint32_t(screen_y & 0xFF)) + 1u;
+}
+
+int margin_fill_shift(const GbaBus& bus, int hardware_x, int screen_y) {
+    if (hardware_x >= 0 && hardware_x < 240) return 0;
+    const std::uint32_t stamp = fill_stamp(screen_y);
+    if (hardware_x < kFillCacheMin || hardware_x >= kFillCacheMax)
+        return compute_fill_shift(bus, hardware_x, screen_y, stamp);
+    const std::size_t slot = std::size_t(hardware_x - kFillCacheMin);
+    if (g_fill_stamp[slot] != stamp) {
+        g_fill_stamp[slot] = stamp;
+        g_fill_shift[slot] = static_cast<std::int8_t>(
+            compute_fill_shift(bus, hardware_x, screen_y, stamp));
+    }
+    return g_fill_shift[slot];
+}
+
+// --- Vertical margins (camera zoom-out) ------------------------------------------
+// Rows above line 0 and below line 159 follow the same rules: a void cell under
+// (or over) a wall the native picture shows at its top (bottom) edge shows the
+// wall again from whole blocks further in. Side-margin columns first take the
+// horizontal shift the nearest native edge row uses, so corners continue the
+// side fill. Rows above are drawn with line 0's registers and rows below with
+// line 159's, so the edge rows are evaluated under the same scroll values.
+struct FillShift {
+    int dx = 0, dy = 0;
+};
+
+// The edge row's horizontal fill shift per column, once per frame.
+std::array<std::array<std::uint32_t, kFillCacheSize>, 2> g_edge_dx_stamp{};
+std::array<std::array<std::int8_t, kFillCacheSize>, 2> g_edge_dx{};
+std::array<std::uint32_t, kFillCacheSize> g_vfill_stamp{};
+std::array<FillShift, kFillCacheSize> g_vfill{};
+
+int edge_row_hshift(const GbaBus& bus, int hardware_x, int edge_row) {
+    if (hardware_x >= 0 && hardware_x < 240) return 0;
+    const std::uint32_t stamp = fill_stamp(edge_row);
+    if (hardware_x < kFillCacheMin || hardware_x >= kFillCacheMax)
+        return compute_fill_shift(bus, hardware_x, edge_row, stamp);
+    const int side = edge_row ? 1 : 0;
+    const std::size_t slot = std::size_t(hardware_x - kFillCacheMin);
+    if (g_edge_dx_stamp[side][slot] != stamp) {
+        g_edge_dx_stamp[side][slot] = stamp;
+        g_edge_dx[side][slot] = static_cast<std::int8_t>(
+            compute_fill_shift(bus, hardware_x, edge_row, stamp));
+    }
+    return g_edge_dx[side][slot];
+}
+
+// True in the two-block border the native camera never shows (or past the
+// room's top/bottom) when no room-map layer draws colour there. Rooms often
+// leave those blocks empty, so the backdrop layer behind shows through like a
+// window in the wall; it is not scenery to keep.
+bool cell_border_empty(const GbaBus& bus, int hardware_x, int screen_y) {
+    const auto& main = g_scene.backgrounds[1];
+    if (main.kind != BgKind::kRoomMap || !main.enabled) return false;
+    const auto* io = bus.io().raw();
+    int world_x = 0, world_y = 0;
+    layer_world(main, hardware_x, screen_y, read16(io + 0x14u), read16(io + 0x16u), world_x,
+                world_y);
+    const int block_y = floor_div(world_y, 16);
+    if (block_y >= 2 && block_y < int(main.height) - 2) return false;
+    for (int bg = 0; bg <= 2; ++bg) {
+        const auto& layer = g_scene.backgrounds[bg];
+        if (!layer.enabled || layer.kind != BgKind::kRoomMap) continue;
+        const auto* scroll = io + 0x10u + std::size_t(bg) * 4u;
+        if (!room_row_exists(layer, hardware_x, screen_y, read16(scroll), read16(scroll + 2)))
+            continue;
+        const auto entry = expected_entry(layer, hardware_x, screen_y, read16(scroll),
+                                          read16(scroll + 2));
+        if (!entry || cached_tile_look(bus, bg, *entry) == TileLook::kColour) return false;
+    }
+    return true;
+}
+
+bool cell_void_vertical(const GbaBus& bus, int hardware_x, int screen_y) {
+    return cell_void(bus, hardware_x, screen_y) || cell_border_empty(bus, hardware_x, screen_y);
+}
+
+// cell_void_vertical per pixel, once per frame. Rows above the picture are
+// drawn with line 0's registers and rows below with line 159's, so each side
+// keeps its own grid (rows -96..63 and 96..255) and never mixes scroll values.
+constexpr int kVoidRows = 160;
+struct VoidCache {
+    std::vector<std::uint32_t> stamp;
+    std::vector<std::uint8_t> value;
+};
+std::array<VoidCache, 2> g_void_cache;
+
+bool void_vertical(const GbaBus& bus, int hardware_x, int screen_y, int side) {
+    const int first_row = side ? 96 : -96;
+    if (hardware_x < kFillCacheMin || hardware_x >= kFillCacheMax || screen_y < first_row ||
+        screen_y >= first_row + kVoidRows)
+        return cell_void_vertical(bus, hardware_x, screen_y);
+    auto& cache = g_void_cache[std::size_t(side)];
+    if (cache.stamp.empty()) {
+        cache.stamp.assign(kFillCacheSize * kVoidRows, 0u);
+        cache.value.assign(kFillCacheSize * kVoidRows, 0u);
+    }
+    const std::size_t slot = std::size_t(screen_y - first_row) * kFillCacheSize +
+                             std::size_t(hardware_x - kFillCacheMin);
+    const std::uint32_t stamp = g_fill_frame + 1u;
+    if (cache.stamp[slot] != stamp) {
+        cache.stamp[slot] = stamp;
+        cache.value[slot] = cell_void_vertical(bus, hardware_x, screen_y) ? 1u : 0u;
+    }
+    return cache.value[slot] != 0;
+}
+
+FillShift compute_vertical_fill(const GbaBus& bus, int hardware_x, int screen_y) {
+    const int edge_row = screen_y < 0 ? 0 : 159;
+    const int dir = screen_y < 0 ? 1 : -1;
+    FillShift shift;
+    shift.dx = edge_row_hshift(bus, hardware_x, edge_row);
+    const int x = hardware_x + shift.dx;
+    const int side = screen_y < 0 ? 0 : 1;
+    if (!void_vertical(bus, x, screen_y, side)) return shift;
+    // Only continue a wall the native picture shows at its edge.
+    if (void_vertical(bus, x, edge_row, side)) return shift;
+    for (const int blocks : {2, 1, 4, 3}) {
+        const int dy = dir * blocks * 16;
+        if (cell_special(x, screen_y + dy)) continue;
+        if (!void_vertical(bus, x, screen_y + dy, side)) {
+            shift.dy = dy;
+            return shift;
+        }
+    }
+    return shift;
+}
+
+FillShift vertical_fill(const GbaBus& bus, int hardware_x, int screen_y) {
+    if (hardware_x < kFillCacheMin || hardware_x >= kFillCacheMax)
+        return compute_vertical_fill(bus, hardware_x, screen_y);
+    const std::uint32_t stamp = fill_stamp(screen_y);
+    const std::size_t slot = std::size_t(hardware_x - kFillCacheMin);
+    if (g_vfill_stamp[slot] != stamp) {
+        g_vfill_stamp[slot] = stamp;
+        g_vfill[slot] = compute_vertical_fill(bus, hardware_x, screen_y);
+    }
+    return g_vfill[slot];
+}
+
+// The fill shift for any margin pixel (side columns or rows above/below).
+FillShift fill_shift(const GbaBus& bus, int hardware_x, int screen_y) {
+    if (screen_y >= 0 && screen_y < 160) return {margin_fill_shift(bus, hardware_x, screen_y), 0};
+    return vertical_fill(bus, hardware_x, screen_y);
 }
 
 bool build_background(const GbaBus& bus, int bg_index, std::uint16_t dispcnt,
@@ -582,12 +963,10 @@ bool room_sides_available(const std::array<BgState, 4>& backgrounds,
     return true;
 }
 
-bool cache_hud(const GbaBus& bus, std::uint32_t extra_left,
-               std::uint32_t extra_right, bool left_ok, bool right_ok) {
-    g_scene.hud = {};
-    g_scene.hud_count = 0;
-    g_scene.minimap_x = 214;
-    if (!g_hud_layout_verified) return false;
+// The HUD's OAM slots this frame (they always start at slot 0): how many,
+// and which slot is the minimap's icon. 0 when the layout doesn't match.
+unsigned hud_layout(const GbaBus& bus, unsigned* out_icon_slot) {
+    if (!g_hud_layout_verified) return 0;
     const auto* oam = bus.oam_ptr();
     const auto attr = [&](unsigned slot, unsigned field) {
         return read16(oam + slot * 8u + field * 2u);
@@ -598,20 +977,38 @@ bool cache_hud(const GbaBus& bus, std::uint32_t extra_left,
     };
     if (!matches(0, 0x4002, 0x8000, 0x3050) ||
         !matches(1, 0x4002, 0x8020, 0x3054))
-        return false;
+        return 0;
     unsigned slot = 2;
     if (matches(slot, 0x0002, 0x4044, 0x3058)) ++slot;
     if (matches(slot, 0x0002, 0x4054, 0x305A)) ++slot;
     const unsigned icon_slot = slot;
     if (!matches(slot, 0x000A, 0x00DE, 0x60C5) &&
         !matches(slot, 0x000A, 0x00DE, 0x60C6))
-        return false;
+        return 0;
     ++slot;
-    if (!matches(slot, 0x00FA, 0x80D6, 0x60DC)) return false;
+    if (!matches(slot, 0x00FA, 0x80D6, 0x60DC)) return 0;
     unsigned count = slot + 1;
     // Roaming SA-X heart monitor (mf_sax.cpp), docked with the minimap.
     if (matches(count, 0x0004, 0x40C4, 0xF3DE)) ++count;
-    if (count > g_scene.hud.size()) return false;
+    if (count > g_scene.hud.size()) return 0;
+    *out_icon_slot = icon_slot;
+    return count;
+}
+
+bool cache_hud(const GbaBus& bus, std::uint32_t extra_left,
+               std::uint32_t extra_right, bool left_ok, bool right_ok,
+               std::uint32_t extra_top = 0) {
+    g_scene.hud = {};
+    g_scene.hud_count = 0;
+    g_scene.minimap_x = 214;
+    unsigned icon_slot = 0;
+    const unsigned count = hud_layout(bus, &icon_slot);
+    if (!count) return false;
+    const unsigned slot = icon_slot + 1;  // the minimap
+    const auto* oam = bus.oam_ptr();
+    const auto attr = [&](unsigned s, unsigned field) {
+        return read16(oam + s * 8u + field * 2u);
+    };
 
     const int left_shift = left_ok && extra_left >= 4 ? int(extra_left - 4) : 0;
     const int right_shift = right_ok && extra_right >= 10 ? int(extra_right - 10) : 0;
@@ -622,6 +1019,10 @@ bool cache_hud(const GbaBus& bus, std::uint32_t extra_left,
         entry.attr2 = attr(i, 2);
         const int native_x = int(entry.attr1 & 0x1FFu);
         entry.x = native_x + (i < icon_slot ? -left_shift : right_shift);
+        // A taller view (camera zoom-out) keeps the HUD at its top edge.
+        int native_y = int(entry.attr0 & 0xFFu);
+        if (native_y >= 160) native_y -= 256;
+        entry.y = native_y - int(extra_top);
     }
     g_scene.hud_count = count;
     g_scene.minimap_x = g_scene.hud[slot].x;
@@ -642,6 +1043,21 @@ void pb_rows(int size, int cx, int cy, std::int16_t* left, std::int16_t* right) 
         const auto inner = static_cast<std::int16_t>(read16(g_rom + src + sub * 4u + 2u));
         left[i] = static_cast<std::int16_t>(cx + inner * 2);
         right[i] = static_cast<std::int16_t>(cx + outer * 2);
+    }
+}
+
+// The same blast's rows above and below the picture (no clamping).
+void pb_rows_ext(int size, int cx, int cy) {
+    std::fill_n(g_pb.ext_left, kPbExtRows, std::int16_t{0});
+    std::fill_n(g_pb.ext_right, kPbExtRows, std::int16_t{0});
+    const std::size_t src = read32(g_rom + g_pb_table + size * 4u) - 0x08000000u;
+    for (int sub = 0; sub <= 2 * size + 1; ++sub) {
+        const int row = cy - size + sub + kPbExtTop;
+        if (row < 0 || row >= kPbExtRows) continue;
+        const auto outer = static_cast<std::int16_t>(read16(g_rom + src + sub * 4u));
+        const auto inner = static_cast<std::int16_t>(read16(g_rom + src + sub * 4u + 2u));
+        g_pb.ext_left[row] = static_cast<std::int16_t>(cx + inner * 2);
+        g_pb.ext_right[row] = static_cast<std::int16_t>(cx + outer * 2);
     }
 }
 
@@ -685,6 +1101,7 @@ void pb_update(const GbaBus& bus) {
                         if (!match) continue;
                         std::copy_n(left, kPbRows, g_pb.left);
                         std::copy_n(right, kPbRows, g_pb.right);
+                        pb_rows_ext(s, cx + dx, cy + dy);
                         g_pb.valid = true;
                         return;
                     }
@@ -697,7 +1114,17 @@ void pb_update(const GbaBus& bus) {
 // gba::g_ws_window_h_provider: WIN1 rows of the blast, unclamped.
 int pb_window_provider(int window, int screen_y, int native_start, int native_end,
                        int* start, int* end) {
-    if (window != 1 || !g_pb.valid || screen_y < 0 || screen_y >= kPbRows) return 0;
+    if (window != 1 || !g_pb.valid) return 0;
+    if (screen_y < 0 || screen_y >= kPbRows) {
+        // Rows above/below the picture (native_start/end = -1).
+        const int row = screen_y + kPbExtTop;
+        if (native_start != -1 || row < 0 || row >= kPbExtRows) return 0;
+        const int left = g_pb.ext_left[row], right = g_pb.ext_right[row];
+        if (left >= right) return 0;
+        *start = left;
+        *end = right;
+        return 1;
+    }
     for (const int d : {0, -1, 1}) {  // HBlank DMA may run a line apart
         const int row = screen_y + d;
         if (row < 0 || row >= kPbRows) continue;
@@ -737,15 +1164,38 @@ int tilemap_run_provider(int bg, int hardware_x, int screen_y, std::uint16_t* ou
     if (!background.enabled || !background.authenticated ||
         background.kind == BgKind::kUnavailable)
         return gba::kWsTilemapUnavailable;
-    if (background.kind == BgKind::kHardwareWrapped)
+    if (background.kind == BgKind::kHardwareWrapped) {
+        // Hardware-wrapped layers (BG3 backdrops, scrolling layers) fill
+        // the same way, from their own live tilemap.
+        if (g_margin_fill && out_entry) {
+            const FillShift shift = fill_shift(*g_scene.bus, hardware_x, screen_y);
+            if (shift.dx || shift.dy) {
+                const auto* io = g_scene.bus->io().raw();
+                const int fine = (hardware_x + read16(io + 0x10u + std::size_t(bg) * 4u)) & 7;
+                *out_entry = hardware_entry(*g_scene.bus, bg, hardware_x + shift.dx,
+                                            screen_y + shift.dy);
+                if (columns) *columns = 8u - static_cast<unsigned>(fine);
+                return gba::kWsTilemapReplace;
+            }
+        }
         return gba::kWsTilemapKeepWrapped;
+    }
     if (!out_entry) return gba::kWsTilemapUnavailable;
     // Haze/water rooms vary BGxHOFS/VOFS per scanline. The PPU takes the fine
     // pixel position from live IO, so choose the tile from the same values.
     const auto* io = g_scene.bus->io().raw();
     const auto* scroll = io + 0x10u + std::size_t(bg) * 4u;
-    const auto entry = expected_entry(background, hardware_x, screen_y,
-                                      read16(scroll), read16(scroll + 2), columns);
+    auto entry = expected_entry(background, hardware_x, screen_y,
+                                read16(scroll), read16(scroll + 2), columns);
+    if (g_margin_fill) {
+        const FillShift shift = fill_shift(*g_scene.bus, hardware_x, screen_y);
+        if (shift.dx || shift.dy) {
+            if (const auto filled = expected_entry(background, hardware_x + shift.dx,
+                                                   screen_y + shift.dy, read16(scroll),
+                                                   read16(scroll + 2)))
+                entry = filled;
+        }
+    }
     if (!entry) return gba::kWsTilemapUnavailable;
     *out_entry = *entry;
     return gba::kWsTilemapReplace;
@@ -782,6 +1232,19 @@ int hud_obj_x_provider(int oam_index, std::uint16_t attr0,
     return 1;
 }
 
+int hud_obj_y_provider(int oam_index, std::uint16_t attr0,
+                       std::uint16_t attr1, std::uint16_t attr2, int* out_y) {
+    if (!g_scene.valid || !g_scene.bus || !out_y || oam_index < 0 ||
+        unsigned(oam_index) >= g_scene.hud_count ||
+        (g_scene.global_epoch && g_runtime_state_epoch != g_scene.epoch))
+        return 0;
+    const auto& entry = g_scene.hud[unsigned(oam_index)];
+    if (entry.attr0 != attr0 || entry.attr1 != attr1 || entry.attr2 != attr2)
+        return 0;
+    *out_y = entry.y;
+    return 1;
+}
+
 void trace_status(int status, std::uint8_t area, std::uint8_t room,
                   const char* reason) {
     if (!std::getenv("MF_WIDESCREEN_TRACE")) return;
@@ -797,6 +1260,7 @@ void trace_status(int status, std::uint8_t area, std::uint8_t room,
 } // namespace
 
 void mf_widescreen_set_rom(const std::uint8_t* rom, std::size_t size) {
+    if (const char* off = std::getenv("MF_WIDESCREEN_NO_FILL")) g_margin_fill = *off == '0';
     g_rom = rom;
     g_rom_size = size;
     g_common_tilemap_offset = 0;
@@ -906,6 +1370,28 @@ std::string mf_widescreen_debug_json() {
 }
 #endif
 
+unsigned mf_widescreen_hud_objs(const GbaBus* bus, MfHudObj* out, unsigned max) {
+    if (!bus || !out) return 0;
+    if (g_scene.valid && g_scene.bus == bus && g_scene.hud_count &&
+        !(g_scene.global_epoch && g_runtime_state_epoch != g_scene.epoch)) {
+        const unsigned n = std::min(max, g_scene.hud_count);
+        for (unsigned i = 0; i < n; ++i)
+            out[i] = {g_scene.hud[i].attr0, g_scene.hud[i].attr1, g_scene.hud[i].attr2,
+                      g_scene.hud[i].x, g_scene.hud[i].y};
+        return n;
+    }
+    // Margins off (pillarboxed): the HUD is where the game put it.
+    unsigned icon_slot = 0;
+    const unsigned n = std::min(max, hud_layout(*bus, &icon_slot));
+    const auto* oam = bus->oam_ptr();
+    for (unsigned i = 0; i < n; ++i) {
+        const std::uint16_t a0 = read16(oam + i * 8u), a1 = read16(oam + i * 8u + 2u);
+        const int y = int(a0 & 0xFFu);
+        out[i] = {a0, a1, read16(oam + i * 8u + 4u), int(a1 & 0x1FFu), y >= 160 ? y - 256 : y};
+    }
+    return n;
+}
+
 bool mf_widescreen_minimap_x(const GbaBus* bus, int* out_x) {
     if (!bus || !out_x || !g_scene.valid || g_scene.bus != bus || !g_scene.hud_count)
         return false;
@@ -917,12 +1403,14 @@ void mf_widescreen_init(std::uint32_t, std::uint32_t) {
     gba::g_ws_tilemap_provider = &tilemap_provider;
     gba::g_ws_tilemap_run = {&tilemap_provider, &tilemap_run_provider};
     gba::g_ws_obj_attr_x_provider = &hud_obj_x_provider;
+    gba::g_ws_obj_attr_y_provider = &hud_obj_y_provider;
     gba::g_ws_obj_x_provider = &wide_obj_x_provider;
     gba::g_ws_window_h_provider = &pb_window_provider;
     fail_closed();
 }
 
 void mf_widescreen_frame(const gbarecomp::ExtendedViewFrameInfo* frame) {
+    g_fill_frame = (g_fill_frame + 1u) & 0xFFFFFFu;
     if (!frame) { fail_closed(); return; }
     GbaBus* bus = nullptr;
     bool registry_scene = false;
@@ -1050,7 +1538,8 @@ void mf_widescreen_frame(const gbarecomp::ExtendedViewFrameInfo* frame) {
     // Authorized margins are real room space, so ordinary guest OAM must not
     // be discarded by that native WINOUT mask. Unsupported scenes reset this.
     gba::g_ws_obj_margin_window_passthrough = 1;
-    cache_hud(*bus, frame->extra_left, frame->extra_right, left_ok, right_ok);
+    cache_hud(*bus, frame->extra_left, frame->extra_right, left_ok,
+              right_ok, frame->extra_top);
     pb_update(*bus);
     trace_status(1, area, room, scene == ScenePhase::kPlay
                                     ? "native tile parity"

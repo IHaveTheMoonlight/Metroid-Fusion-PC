@@ -8,6 +8,7 @@
 #include "mf_audio_levels.h"
 #include "mf_difficulty.h"
 #include "mf_language.h"
+#include "mf_lighting.h"
 #include "mf_extras.h"
 #include "mf_qol.h"
 #include "mf_tracker.h"
@@ -184,6 +185,7 @@ void mf_solo_rom_init(const uint8_t* rom, std::size_t size, bool, bool, const ch
     mf_extras_init(rom, size, config_path.c_str(), extras);
     mf_difficulty_init(rom, size, difficulty);
     mf_language_init(rom, size, config_path.c_str(), language);
+    mf_lighting_init(config_path.c_str());  // re-read after the launcher
     {
         MfQolOptions qol = mf_qol_read(config_path.c_str());
         // Infection mode charges the beam this way instead of handing out the

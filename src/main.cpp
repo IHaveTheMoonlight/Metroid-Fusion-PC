@@ -10,6 +10,9 @@
 #include "mf_difficulty.h"
 #include "mf_extras.h"
 #include "mf_language.h"
+#include "mf_lighting.h"
+#include "mf_hd_pack.h"
+#include "mf_zoom.h"
 #include "recomp_runtime_ui.h"
 #include "mf_tracker.h"
 #include <filesystem>
@@ -105,12 +108,19 @@ int main(int argc, char** argv) {
             else if (!error.empty())
                 std::fprintf(stderr, "widescreen: %s\n", error.c_str());
         }
+        mf_zoom_patch_rom(rom, size);  // camera zoom-out: vertical draw distance
     };
     options.quit_requested = mf_quit_requested;
     // Item tracker: its own window, toggled from the launcher option or the
     // in-game menu (Display > Item tracker window).
     options.aux_window_event = mf_tracker_window_event;
     options.aux_window_tick = mf_tracker_tick;
+    // Lighting (Graphics > Lighting): drawn over the picture by the host.
+    mf_lighting_init((executable.parent_path() / "config.ini").string().c_str());
+    options.host_overlay = mf_lighting_overlay;
+    // Camera zoom-out (config.ini camera_zoom): 1.25x more world on each axis.
+    mf_zoom_init((executable.parent_path() / "config.ini").string().c_str());
+    options.view_zoom_percent = mf_zoom_view_percent;
     // Plus Audio > Music volume / Sound effects volume, and Cheats > Infinite
     // health / missiles / power bombs.
     {
@@ -125,25 +135,29 @@ int main(int argc, char** argv) {
         add(mf_extras_menu_items(&n));
         add(mf_difficulty_menu_items(&n));
         add(mf_language_menu_items(&n));
+        add(mf_lighting_menu_items(&n));
+        add(mf_zoom_menu_items(&n));
         options.ui_extra_items = menu_items.data();
         options.ui_extra_item_count = menu_items.size();
     }
     options.ui_get = [](const char* key, int* value) {
         return mf_audio_levels_ui_get(key, value) || mf_tracker_ui_get(key, value) ||
                        mf_extras_ui_get(key, value) || mf_difficulty_ui_get(key, value) ||
-                       mf_language_ui_get(key, value)
+                       mf_language_ui_get(key, value) || mf_lighting_ui_get(key, value) ||
+                       mf_zoom_ui_get(key, value)
                    ? 1 : 0;
     };
     options.ui_set = [](const char* key, int value) {
         return mf_audio_levels_ui_set(key, value) || mf_tracker_ui_set(key, value) ||
                        mf_extras_ui_set(key, value) || mf_difficulty_ui_set(key, value) ||
-                       mf_language_ui_set(key, value)
+                       mf_language_ui_set(key, value) || mf_lighting_ui_set(key, value) ||
+                       mf_zoom_ui_set(key, value)
                    ? 1 : 0;
     };
     options.ui_enabled = [](const char* key) {
         return mf_audio_levels_ui_enabled(key) && mf_tracker_ui_enabled(key) &&
                        mf_extras_ui_enabled(key) && mf_difficulty_ui_enabled(key) &&
-                       mf_language_ui_enabled(key)
+                       mf_language_ui_enabled(key) && mf_lighting_ui_enabled(key)
                    ? 1 : 0;
     };
     options.solo_rom_init = mf_solo_rom_init;
@@ -180,6 +194,12 @@ int main(int argc, char** argv) {
         const auto exe = std::filesystem::absolute(argv[0], error);
         if (!error)
             mf_load_local_skin(exe.parent_path() / "samus.mfs");
+    }
+    // HD tile pack / tile dump (config.ini hd_pack, hd_dump).
+    {
+        std::error_code error;
+        const auto exe = std::filesystem::absolute(argv[0], error);
+        if (!error) mf_hd_pack_init(exe.parent_path());
     }
 #if defined(GBAGAME_NETPLAY)
     // The site relay keeps a running room alive from UDP traffic. Synchronous
