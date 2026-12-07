@@ -18,12 +18,11 @@ int mf_zoom_get();
 void mf_zoom_set(int mode);
 // RunOptions::view_zoom_percent: 100 or 125.
 int mf_zoom_view_percent();
-// RunOptions::patch_rom step. Re-reads the config, then (zoom on) widens the
-// game's vertical sprite/projectile on-screen checks so objects are drawn in
-// the new top/bottom rows. Every site is checked against the stock bytes and
-// skipped when it differs (hacks, randomizers). Solo only: co-op has its own
-// patch_rom and never applies this.
-void mf_zoom_patch_rom(std::uint8_t* rom, std::size_t size);
+// Installs native C++ function-entry hooks for SpriteCheckOnScreen,
+// ProjectileCheckOnScreen, and ParticleCheckOnScreen (zero ROM bytes modified).
+// Dynamically adapts horizontal and vertical draw-distance margins to the
+// active widescreen + zoom geometry and toggles live with no restart.
+void mf_zoom_install_hooks(const std::uint8_t* rom, std::size_t size);
 
 // In-game menu: Graphics > Camera zoom (RecompRuntimeUiItem array). Setting it
 // applies live and saves camera_zoom to config.ini.

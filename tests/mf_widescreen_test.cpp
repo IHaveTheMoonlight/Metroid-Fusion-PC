@@ -496,6 +496,169 @@ void hud_sides_through_shake() {
     CHECK(left && !right);
 }
 
+// Structural BG1 margin fill rules:
+// - BG2-framed rooms without a canonical deep-interior solid BG1 shell keep
+//   their clean black exterior hull (never cloning BG2 floors/lights/walls).
+// - Normal BG1 rooms pick their canonical deep-interior solid metatile (rejecting
+//   bright/emissive neon/lamp tiles and black tiles), fill thin-ceiling/wall
+//   border voids with the canonical solid block instead of doubling surface trim,
+//   and tile full 16x16 solid metatiles past horizontal room edges without 8px
+//   half-tile smearing.
+void margin_fill_structural_bg1_only() {
+    GbaBus bus;
+    std::vector<std::uint8_t> rom(0x4000, 0);
+    bus.set_rom(rom.data(), rom.size());
+
+    auto* io = const_cast<std::uint8_t*>(bus.io().raw());
+    auto* vram = bus.vram_ptr();
+    auto* pal = bus.pal_ptr();
+    auto* iwram = bus.iwram_ptr();
+    auto* ewram = bus.ewram_ptr();
+
+    put16(io + 0x00, 0x0600);  // BG1 + BG2 enabled
+    put16(io + 0x0A, 0x0001);  // BG1: char base 0, 4bpp, priority 1
+    put16(io + 0x0C, 0x0002);  // BG2: char base 0, 4bpp, priority 2
+    put16(io + 0x14, 32);      // BG1HOFS = 32 (block_x = 2 at screen x = 0)
+    put16(io + 0x16, 32);      // BG1VOFS = 32 (block_y = 2 at screen y = 0)
+    put16(io + 0x18, 32);      // BG2HOFS = 32
+    put16(io + 0x1A, 32);      // BG2VOFS = 32
+
+    // Palette 0: index 1 = black (0), index 2 = dark structural steel (8,8,10),
+    // index 3 = bright neon cyan (10,31,31).
+    put16(pal + 0, 0x0000);
+    put16(pal + 2, 0x0000);
+    put16(pal + 4, std::uint16_t(8 | (8 << 5) | (10 << 10)));
+    put16(pal + 6, std::uint16_t(10 | (31 << 5) | (31 << 10)));
+
+    // Tile 0: clear, Tile 1: black solid, Tile 2 & 3: structural steel L/R halves,
+    // Tile 4: bright emissive neon lamp.
+    std::memset(vram + 0 * 32, 0x00, 32);
+    std::memset(vram + 1 * 32, 0x11, 32);
+    std::memset(vram + 2 * 32, 0x22, 32);
+    std::memset(vram + 3 * 32, 0x22, 32);
+    std::memset(vram + 4 * 32, 0x33, 32);
+
+    // TileLook classification sanity check.
+    CHECK(tile_look(bus, 1, 0) == TileLook::kClear);
+    CHECK(tile_look(bus, 1, 1) == TileLook::kBlackSolid);
+    CHECK(tile_look(bus, 1, 2) == TileLook::kColour);
+    CHECK(tile_look(bus, 1, 4) == TileLook::kBright);
+
+    // Room tilemap (metatiles 0..4, 8 bytes each):
+    // 0 = clear, 1 = black hull, 2 = structural steel (L=2, R=3), 3 = ceiling trim,
+    // 4 = bright neon light.
+    std::array<std::uint8_t, 5 * 8> tilemap{};
+    auto set_meta = [&](std::size_t m, std::uint16_t tl, std::uint16_t tr,
+                        std::uint16_t bl, std::uint16_t br) {
+        put16(tilemap.data() + m * 8 + 0, tl);
+        put16(tilemap.data() + m * 8 + 2, tr);
+        put16(tilemap.data() + m * 8 + 4, bl);
+        put16(tilemap.data() + m * 8 + 6, br);
+    };
+    set_meta(0, 0, 0, 0, 0);
+    set_meta(1, 1, 1, 1, 1);
+    set_meta(2, 2, 3, 2, 3);
+    set_meta(3, 2, 2, 3, 3);
+    set_meta(4, 4, 4, 4, 4);
+
+    // 19x14 room in EWRAM: clipdata at 0x02026000, collision table at 0x02028000,
+    // behavior table at 0x02028100.
+    constexpr int kW = 19, kH = 14;
+    constexpr std::uint32_t kClipAddr = 0x02026000u;
+    constexpr std::uint32_t kColAddr = 0x02028000u;
+    constexpr std::uint32_t kBehAddr = 0x02028100u;
+    put32(iwram + (kBackgroundsData - kIwramBase) + 0x18u, kClipAddr);
+    put16(iwram + (kBackgroundsData - kIwramBase) + 0x1Cu, kW);
+    put16(iwram + (kBackgroundsData - kIwramBase) + 0x1Eu, kH);
+    put32(iwram + (kTilemapPointers - kIwramBase) + 4u, kColAddr);
+    put32(iwram + (kTilemapPointers - kIwramBase) + 8u, kBehAddr);
+    ewram[kColAddr - kEwramBase + 0x00] = 0;  // air
+    ewram[kColAddr - kEwramBase + 0x10] = 1;  // CLIPDATA_TYPE_SOLID
+    put16(ewram + (kBehAddr - kEwramBase) + 0x10 * 2, 0);
+
+    std::vector<std::uint8_t> bg1_map(kW * kH * 2, 0);
+    std::vector<std::uint8_t> bg2_map(kW * kH * 2, 0);
+    auto set_cell = [&](std::vector<std::uint8_t>& map, int x, int y, std::uint16_t v) {
+        put16(map.data() + (std::size_t(y) * kW + x) * 2, v);
+    };
+    auto set_clip = [&](int x, int y, std::uint16_t v) {
+        put16(ewram + (kClipAddr - kEwramBase) + (std::size_t(y) * kW + x) * 2, v);
+    };
+
+    // Border clipdata = solid (y in {0,1,2,11,12,13} or x in {0,1,17,18}); interior = air.
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            const bool border = (y <= 2 || y >= 11 || x <= 1 || x >= 17);
+            set_clip(x, y, border ? 0x10 : 0x00);
+        }
+    }
+
+    // Case A: BG2-framed room (like Docking Bay): BG1 empty, BG2 has bright ceiling/floor
+    // surrounded by black hull (metatile 1) at y=0,1,12,13 and x=0,18.
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            const bool outer = (y <= 1 || y >= 12 || x == 0 || x == 18);
+            set_cell(bg2_map, x, y, outer ? 1 : 4);
+        }
+    }
+
+    const auto previous_scene = g_scene;
+    g_solid_fill_cache = {};
+    g_scene = {};
+    g_scene.bus = &bus;
+    g_scene.valid = true;
+    g_scene.global_epoch = false;
+    for (int bg : {1, 2}) {
+        auto& st = g_scene.backgrounds[bg];
+        st.enabled = st.authenticated = true;
+        st.kind = BgKind::kRoomMap;
+        st.width = kW; st.height = kH;
+        st.base_x = 32; st.base_y = 32;
+        st.hofs = 32; st.vofs = 32;
+        st.map = (bg == 1) ? bg1_map.data() : bg2_map.data();
+        st.tilemap = tilemap.data();
+        st.tilemap_bytes = tilemap.size();
+    }
+
+    g_fill_frame = (g_fill_frame + 1u) & 0xFFFFFFu;
+    g_scene.solid_fill_metatile = resolve_room_solid_fill(bus, 0, 0);
+    CHECK(g_scene.solid_fill_metatile == 0);
+    // Out-of-bounds top/bottom/right margins stay clean black (never clone BG2).
+    CHECK(fill_shift(bus, 80, -8).kind == FillKind::kNone);
+    CHECK(fill_shift(bus, 80, 168).kind == FillKind::kNone);
+    CHECK(fill_shift(bus, 260, 80).kind == FillKind::kNone);
+
+    // Case B: Normal BG1 room with canonical deep-interior solid steel (metatile 2)
+    // along bottom/sides and a black border pocket at top (y=0,1 = metatile 1) above
+    // a 1-block-thick ceiling surface (y=2 = metatile 3, air at y=3).
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            if (y <= 1) set_cell(bg1_map, x, y, 1);       // black pocket in top border
+            else if (y == 2) set_cell(bg1_map, x, y, 3);  // ceiling surface trim
+            else if (y >= 11 || x <= 1 || x >= 17) set_cell(bg1_map, x, y, 2);  // solid steel
+            else set_cell(bg1_map, x, y, 0);
+        }
+    }
+    g_solid_fill_cache = {};
+    g_fill_frame = (g_fill_frame + 1u) & 0xFFFFFFu;
+    g_scene.solid_fill_metatile = resolve_room_solid_fill(bus, 0, 1);
+    CHECK(g_scene.solid_fill_metatile == 2);
+    // Top black pocket above 1-block ceiling fills with canonical solid steel (not ceiling trim!).
+    CHECK(fill_shift(bus, 80, -8).kind == FillKind::kSolidMetatile);
+
+    // Case C: Past room right edge (world_x = 19*16 = 304 -> hardware_x = 272 and 280),
+    // BG1 tiles both 8x8 halves of metatile 2 (tiles 2 and 3) in 16px phase instead of
+    // smearing tile 3.
+    std::uint16_t e0 = 0, e1 = 0;
+    unsigned cols = 0;
+    CHECK(tilemap_run_provider(1, 272, 168, &e0, &cols) == gba::kWsTilemapReplace);
+    CHECK(tilemap_run_provider(1, 280, 168, &e1, &cols) == gba::kWsTilemapReplace);
+    CHECK(e0 == 2 && e1 == 3);
+
+    g_solid_fill_cache = {};
+    g_scene = previous_scene;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -509,6 +672,7 @@ int main(int argc, char** argv) {
     hud_render_integration();
     raw_frame_policy();
     transition_scene();
+    margin_fill_structural_bg1_only();
     if (argc > 1) real_fog_assets(argv[1]);
     std::puts("Fusion widescreen raw-map authentication PASS");
     return 0;

@@ -15,10 +15,16 @@
 
 namespace gbarecomp { class HostOverlay; }
 
-enum MfLightingMode { kMfLightingOff, kMfLightingSubtle, kMfLightingMoody, kMfLightingCount };
+enum MfLightingMode {
+    kMfLightingOff,
+    kMfLightingSubtle,
+    kMfLightingMoody,
+    kMfLightingRetro,
+    kMfLightingCount,
+};
 extern const char* const kMfLightingNames[kMfLightingCount];
 
-// config.ini `lighting` (0-2, default 0). Called from main before the run.
+// config.ini `lighting` (0-3, default 0). Called from main before the run.
 void mf_lighting_init(const char* config_path);
 
 // RuntimeOptions::host_overlay.

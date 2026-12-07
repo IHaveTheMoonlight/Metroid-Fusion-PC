@@ -27,6 +27,9 @@ struct MfHudObj {
     int y;  // native screen row it is drawn at (add the view's top margin)
 };
 unsigned mf_widescreen_hud_objs(const gba::GbaBus* bus, MfHudObj* out, unsigned max);
+// True when the current ROM/bus is an authorized Metroid Fusion USA/Debug
+// live gameplay room (not menu, pause, cutscene, or loading).
+bool mf_widescreen_is_live_gameplay(const gba::GbaBus* bus);
 #if defined(MF_DEV_TOOLS)
 #include <string>
 // Test builds only: JSON snapshot of the current widescreen scene decision.

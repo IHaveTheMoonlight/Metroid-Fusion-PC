@@ -25,11 +25,11 @@
       <h1>Metroid Fusion PC</h1>
       <p>Play your Metroid Fusion ROM on Windows, solo or in online co-op with up to four players.</p>
       <div class="page-actions">
-        <a class="button primary" href="/metroid-fusion/downloads/MetroidFusionPC-windows-x64-v1.3.13.zip" download>Download for Windows</a>
+        <a class="button primary" href="/metroid-fusion/downloads/MetroidFusionPC-windows-x64-v1.3.14.zip" download>Download for Windows</a>
         <a class="button" href="#changelog">Changelog</a>
         <a class="button" href="https://discord.gg/PE5XAfsuud">Discord</a>
       </div>
-      <p class="release-meta">Windows 10 or 11, 64-bit · Version 1.3.13 · ZIP</p>
+      <p class="release-meta">Windows 10 or 11, 64-bit · Version 1.3.14 · ZIP</p>
     </header>
 
     <section class="release-section">
@@ -49,7 +49,7 @@
           <li>Open <code>MetroidFusionPC.exe</code> and select <strong>Play</strong>.</li>
         </ol>
         <p>Version 1.1.0 and later can update through the launcher. To update version 1.0.0, download the ZIP.</p>
-        <p>Version 1.3.13 ZIP SHA-256 <code>3fada636372d40ccdc5e41ba16c6de5bfd949e03c7417ff5896b16f9739f743c</code></p>
+        <p>Version 1.3.14 ZIP SHA-256 <code>d1a59107381df1f497b13f20b7a0ec905fca877bfcf7adee6ae181f5fd292c9d</code></p>
       </div>
     </section>
 
@@ -98,6 +98,22 @@
       <h2>Changelog</h2>
       <div class="release-body">
         <div class="release-log">
+          <div>
+            <h3>1.3.14 <time datetime="2026-12-07">2026-12-07</time></h3>
+            <ul>
+              <li><strong>Lighting.</strong> A new <strong>Lighting</strong> option (Q.O.L/Extras, or <em>Graphics</em> in the in-game menu, where it applies at once) with four settings: <strong>Off</strong>, <strong>Subtle</strong> (rooms keep their brightness while shots, explosions, X parasites and bright fixtures glow with dual-scale bloom), <strong>Moody</strong> (rooms darken with linear-space cool-shadow hue shifting and an HDR highlight shoulder, Samus carries a light, and room walls and floors cast real-time 2D shadows), and <strong>Retro</strong> (6-band pixel-art quantized shading over the Moody lighting model). Drawn over the picture by the PC version, so online co-op and save states work seamlessly.
+                <ul>
+                  <li><strong>What glows.</strong> Beams glow in their own colours (icy blue once you have the Ice Beam) and missiles burn orange, following each shot&#x27;s exact shape using per-pixel sprite IDs from the renderer. X parasites, Core-X forms, explosions, station pads and glowing scenery fixtures (such as Docking Bay neon strips) keep full vivid brightness with soft bloom. A power bomb floods the room as it grows. Sector 4&#x27;s live wires crackle with a flickering white light, lava and acid light the room above them, openable hatches glow in their security colour while locked hatches stay dark, and a shinespark, Speed Booster or Screw Attack lights Samus up in gold, blue or green.</li>
+                  <li><strong>2D wall shadows and screen-shake tracking.</strong> In Moody and Retro modes, lights cast 2D raycast shadows against the room&#x27;s solid walls and floors with a soft edge bleed, and lights, emitters and shadows stay locked to the room during explosions and boss screen shakes.</li>
+                  <li><strong>Sector 6 uses Moody whenever Lighting is on</strong> (Subtle, Moody or Retro); <strong>Off</strong> always stays completely off.</li>
+                  <li><strong>Crisp HUD, smooth performance and co-op.</strong> The HUD is composited pixel-for-pixel after lighting so energy digits and the minimap stay razor-sharp. Lighting snaps cleanly off on the pause screen, map, cutscenes and loading transitions, stays visible behind the in-game menu, caches GPU lighting across interpolated 120+ Hz frames, and works in online co-op too.</li>
+                </ul>
+              </li>
+              <li><strong>Widescreen: seamless structural wall fill.</strong> Rooms fill the space the GBA camera never showed with black, and wider or zoomed-out views used to expose black gaps or clone room artwork into the borders. Margin fill now uses each room&#x27;s deep-interior solid BG1 wall/rock blocks (never duplicating walkable floor surfaces, ceiling trim, emissive lights, or BG2-framed room artwork like the Docking Bay and Save/Navigation rooms), tiles full 16x16 solid wall blocks cleanly past room edges, and docks the minimap symmetrically to the corner. Items, breakable blocks and hatches are never copied, sprites near the right edge stay visible, and collisions and gameplay are untouched.</li>
+              <li><strong>HD tile packs (for artists).</strong> The game can now draw hi-res replacement art, at 2x, 3x or 4x, for any background or sprite tile, at your window&#x27;s full resolution — including while Camera zoom is active. Put a pack in <code>hd_packs/&lt;name&gt;/</code> beside the exe and select it from the launcher&#x27;s <strong>HD tile pack</strong> option (or set <code>hd_pack = &lt;name&gt;</code> in config.ini). A pack is a <code>pack.ini</code> (<code>scale=4</code>) and one indexed PNG per tile; pixel values are palette indices so fades, palette animation, colour effects, priorities, blending, widescreen margins and the HUD all work as normal. Set <code>hd_dump = 1</code> to dump seen 8x8 tiles, or use <code>tools/hd_extract_rom.py</code>, <code>tools/hd_pack_crisp.py</code> and <code>tools/hd_pack_scale2x.py</code> to build a starter pack.</li>
+              <li><strong>Camera zoom (1.25x).</strong> A new <strong>Camera zoom</strong> option (Q.O.L/Extras, or <em>Graphics</em> in the in-game menu) pulls the camera out to <strong>1.25x</strong>, showing a quarter more of the room in every direction (300x200 instead of 240x160, and wider in widescreen). The extra space is the room&#x27;s real level, with restored 8 px tile-run rendering on top and bottom rows, native OAM X/Y unwrapping for sprites in all margins, dark-room spotlight clamping, automatic sharp pixel-art prescaling on non-integer zoom ratios, and full-screen framing on menus, maps and cutscenes. Sprite, projectile and particle draw distances expand via native C++ hooks (zero ROM patches), so switching Camera zoom in the in-game menu takes effect immediately with no restart. Works with lighting, widescreen wall fill, HD tile packs and hi-res Samus skins. Single player only.</li>
+            </ul>
+          </div>
           <div>
             <h3>1.3.13 <time datetime="2026-12-06">2026-12-06</time></h3>
             <ul>

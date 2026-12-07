@@ -1,4 +1,5 @@
 #include "mf_coop.h"
+#include "mf_lighting.h"
 #include "mf_music.h"
 #include "mf_options.h"
 #include "mf_quit.h"
@@ -2001,6 +2002,7 @@ void mf_configure_coop(gbarecomp::GbaNetplayLaunch& launch) {
     launch.game_rules.quit_stage=[](GbaMultiplayerSession& session, unsigned seat) {
         return mf_quit_prompt_stage(session.input_machine(seat).bus.iwram_ptr());
     };
+    launch.game_rules.host_overlay = mf_lighting_overlay;
     launch.verify_alternate_rom=verify_alternate_rom;
     launch.configure_alternate_rom=[](gbarecomp::GbaNetplayLaunch& alternate,
                                        const gbarecomp::GbaNetplayBoot& boot) {

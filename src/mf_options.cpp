@@ -191,10 +191,10 @@ void set_hd_pack(int value) {
 constexpr const char* kZoomChoices[] = {"Off", "1.25x"};
 int get_camera_zoom() { return std::clamp(read_level("camera_zoom", 0), 0, 1); }
 void set_camera_zoom(int value) { write_level("camera_zoom", std::clamp(value, 0, 1)); }
-// Lighting 0-2 (mf_lighting.cpp: Off, Subtle, Moody).
-constexpr const char* kLightingChoices[] = {"Off", "Subtle", "Moody"};
-int get_lighting() { return std::clamp(read_level("lighting", 0), 0, 2); }
-void set_lighting(int value) { write_level("lighting", std::clamp(value, 0, 2)); }
+// Lighting 0-3 (mf_lighting.cpp: Off, Subtle, Moody, Retro).
+constexpr const char* kLightingChoices[] = {"Off", "Subtle", "Moody", "Retro"};
+int get_lighting() { return std::clamp(read_level("lighting", 0), 0, 3); }
+void set_lighting(int value) { write_level("lighting", std::clamp(value, 0, 3)); }
 void set_beta_life_bar(int value) { write_option("beta_life_bar", value); }
 int get_coop_pickup_alerts() {
     return read_option_default("coop_pickup_notifications", true) ? 1 : 0;
@@ -459,10 +459,10 @@ RecompLauncherCGameOption kOptions[] = {
         "fusion.lighting",
         "Lighting",
         "Subtle: soft coloured glows around shots, explosions and X, and "
-        "bloom on bright pixels; rooms keep their brightness. Moody: rooms "
-        "are darker, Samus carries a light, and shots, explosions, X and "
-        "bright scenery light up what is around them. Drawn over the "
-        "picture; the game itself is unchanged, so co-op works too. Can "
+        "bloom on bright pixels; rooms keep their brightness. Moody: linear "
+        "lighting with cool hue-shifted shadows, 2D wall shadows and HDR beam "
+        "punch. Retro: Moody with quantized pixel-art light bands. Drawn over "
+        "the picture; the game itself is unchanged, so co-op works too. Can "
         "also be changed in the in-game menu's Graphics section.",
         get_lighting,
         set_lighting,

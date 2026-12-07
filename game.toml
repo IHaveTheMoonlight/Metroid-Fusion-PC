@@ -406,3 +406,41 @@ note = "SetSpriteFlashTimer_ChargeBeam: a shot freezes a chasing X"
 addr = 0x08084CE4
 mode = "thumb"
 note = "SetSpriteFlashTimer_Missiles: a shot freezes a chasing X"
+
+# Native widescreen + camera zoom-out draw-distance hooks (mf_zoom.cpp).
+# Replaces the guest cull functions in native C++ with zero ROM modifications.
+[[mod_function_hook]]
+addr = 0x0800F568
+mode = "thumb"
+note = "SpriteCheckOnScreen: native dynamic wide/zoom sprite culling"
+
+[[mod_function_hook]]
+addr = 0x08081BF8
+mode = "thumb"
+note = "ProjectileCheckOnScreen: native dynamic wide/zoom projectile culling"
+
+[[mod_function_hook]]
+addr = 0x08072E50
+mode = "thumb"
+note = "ParticleCheckOnScreen: native dynamic wide/zoom particle culling"
+
+# Native OAM anchor observers for zoomed/wide 8-bit Y & 9-bit X unwrapping (mf_zoom.cpp).
+[[mod_function_hook]]
+addr = 0x08000ADC
+mode = "thumb"
+note = "ResetFreeOam: latch per-slot world OAM anchors for PPU unwrap"
+
+[[mod_function_hook]]
+addr = 0x0800ECC8
+mode = "thumb"
+note = "SpriteDraw: record true 16-bit screen anchor for sprite OAM slots"
+
+[[mod_function_hook]]
+addr = 0x08081A38
+mode = "thumb"
+note = "ProjectileDraw: record true 16-bit screen anchor for projectile OAM slots"
+
+[[mod_function_hook]]
+addr = 0x08072EF0
+mode = "thumb"
+note = "ParticleDraw: record true 16-bit screen anchor for particle OAM slots"

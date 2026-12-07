@@ -29,6 +29,8 @@ void mf_widescreen_frame(const gbarecomp::ExtendedViewFrameInfo*) {}
 void mf_widescreen_register_bus(gba::GbaBus*) {}
 void mf_widescreen_set_rom(const std::uint8_t*, std::size_t) {}
 bool mf_widescreen_minimap_x(const gba::GbaBus*, int*) { return false; }
+namespace gbarecomp { class HostOverlay; }
+void mf_lighting_overlay(gbarecomp::HostOverlay*) {}
 
 namespace {
 constexpr unsigned rom_base = 0x08000000;

@@ -3,7 +3,7 @@ Metroid Fusion PC
 
 A Windows launcher for your own Metroid Fusion Game Boy Advance ROM.
 
-Version 1.3.13
+Version 1.3.14
 Windows 10 or 11, 64-bit.
 
 

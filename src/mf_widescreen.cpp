@@ -336,6 +336,13 @@ struct Scene {
     std::array<HudEntry, 7> hud{};
     unsigned hud_count = 0;
     int minimap_x = 214;
+    std::uint32_t extra_right = 0;
+    bool bg0_overlay = false;
+    bool bg0_spotlight = false;
+    int spotlight_cx = 0;
+    int spotlight_cy = 0;
+    std::uint16_t spotlight_dark_tile = 0x03D3u;
+    std::uint16_t solid_fill_metatile = 0;  // canonical deep-interior solid BG1 metatile (0 = none)
     bool valid = false;
     bool global_epoch = true;
 };
@@ -361,12 +368,8 @@ void layer_world(const BgState& bg, int hardware_x, int screen_y, std::uint16_t 
     world_y = bg.base_y + y_delta + screen_y;
 }
 
-// The four tilemap entries of the metatile at a block of a room map.
-const std::uint8_t* metatile_entries(const BgState& bg, int block_x, int block_y) {
-    if (block_x < 0 || block_y < 0 || block_x >= int(bg.width) || block_y >= int(bg.height))
-        return nullptr;
-    const std::size_t map_index = std::size_t(block_y) * bg.width + std::size_t(block_x);
-    const std::uint16_t metatile = read16(bg.map + map_index * 2u);
+// The four tilemap entries of a metatile ID in a room map.
+const std::uint8_t* metatile_entries_id(const BgState& bg, std::uint16_t metatile) {
     const bool common = (metatile & 0x8000u) != 0;
     const std::uint32_t tilemap_index = common ? (metatile & 0x7fffu) : metatile;
     const std::size_t entry_offset = std::size_t(tilemap_index) * 8u;
@@ -376,6 +379,14 @@ const std::uint8_t* metatile_entries(const BgState& bg, int block_x, int block_y
     }
     if (entry_offset + 8u > bg.tilemap_bytes) return nullptr;
     return bg.tilemap + entry_offset;
+}
+
+// The four tilemap entries of the metatile at a block of a room map.
+const std::uint8_t* metatile_entries(const BgState& bg, int block_x, int block_y) {
+    if (block_x < 0 || block_y < 0 || block_x >= int(bg.width) || block_y >= int(bg.height))
+        return nullptr;
+    const std::size_t map_index = std::size_t(block_y) * bg.width + std::size_t(block_x);
+    return metatile_entries_id(bg, read16(bg.map + map_index * 2u));
 }
 
 // False when a room-map layer has no row at this screen pixel (above or
@@ -457,9 +468,27 @@ bool near_black(const std::uint8_t* pal, unsigned index) {
     return (c & 0x1Fu) <= 2u && ((c >> 5) & 0x1Fu) <= 2u && ((c >> 10) & 0x1Fu) <= 2u;
 }
 
+bool bright_emissive(const std::uint8_t* pal, unsigned index) {
+    const std::uint16_t c = read16(pal + index * 2u);
+    const unsigned r = c & 0x1Fu;
+    const unsigned g = (c >> 5) & 0x1Fu;
+    const unsigned b = (c >> 10) & 0x1Fu;
+    return (r >= 26u || g >= 26u || b >= 26u) && (r * 3u + g * 6u + b) >= 210u;
+}
+
 // What a BG tile draws: nothing, some black pixels over transparency, a solid
-// black square, or real colour.
-enum class TileLook { kClear, kBlackPartial, kBlackSolid, kColour };
+// black square, structural colour, or bright/emissive neon/lamp pixels.
+enum class TileLook : std::uint8_t {
+    kClear,
+    kBlackPartial,
+    kBlackSolid,
+    kColour,
+    kBright,
+};
+
+bool is_colour_look(TileLook look) {
+    return look == TileLook::kColour || look == TileLook::kBright;
+}
 
 TileLook tile_look(const GbaBus& bus, int bg, std::uint16_t entry) {
     const auto* io = bus.io().raw();
@@ -472,15 +501,22 @@ TileLook tile_look(const GbaBus& bus, int bg, std::uint16_t entry) {
     const std::uint8_t* pal = bus.pal_ptr();
     const unsigned bank = eight ? 0u : (entry >> 12) * 16u;
     unsigned opaque = 0;
+    unsigned colour = 0;
+    unsigned bright = 0;
     for (std::size_t i = 0; i < bytes; ++i) {
         const std::uint8_t b = pixels[i];
         const unsigned lo = eight ? b : (b & 0xFu), hi = eight ? 0u : (b >> 4);
         for (const unsigned index : {lo, hi}) {
             if (!index) continue;
-            if (!near_black(pal, bank + index)) return TileLook::kColour;
             ++opaque;
+            if (!near_black(pal, bank + index)) {
+                ++colour;
+                if (bright_emissive(pal, bank + index)) ++bright;
+            }
         }
     }
+    if (bright >= 4u) return TileLook::kBright;
+    if (colour) return TileLook::kColour;
     if (!opaque) return TileLook::kClear;
     return opaque == 64u ? TileLook::kBlackSolid : TileLook::kBlackPartial;
 }
@@ -554,6 +590,7 @@ bool cell_void(const GbaBus& bus, int hardware_x, int screen_y) {
         for (int j = i; j > 0 && priority[order[j]] < priority[order[j - 1]]; --j)
             std::swap(order[j], order[j - 1]);
     for (const int bg : order) {
+        if (bg == 0 && g_scene.bg0_overlay) continue;
         if (!(dispcnt & (0x100u << bg))) continue;
         const auto& layer = g_scene.backgrounds[bg];
         if (!layer.enabled || layer.kind == BgKind::kBlank) continue;
@@ -573,7 +610,8 @@ bool cell_void(const GbaBus& bus, int hardware_x, int screen_y) {
             return false;
         }
         switch (cached_tile_look(bus, bg, entry)) {
-        case TileLook::kColour: return false;
+        case TileLook::kColour:
+        case TileLook::kBright: return false;
         case TileLook::kBlackSolid: return true;
         default: break;
         }
@@ -625,89 +663,280 @@ bool cell_special(int hardware_x, int screen_y) {
     return read16(table) != 0;
 }
 
-// The horizontal shift (a whole number of blocks toward the native picture)
-// whose content fills the margin cell at hardware_x, or 0 to leave it.
-// Each layer asks about the same pixels, so answers are kept per scanline.
+// Clipdata query helpers for structural BG1 wall/floor detection.
+struct ClipInfo {
+    const std::uint8_t* clip = nullptr;
+    int width = 0;
+    int height = 0;
+    std::uint32_t collisions = 0;
+    std::uint32_t behaviors = 0;
+};
+
+bool load_clip_info(const GbaBus& bus, ClipInfo& out) {
+    const auto* iwram = bus.iwram_ptr();
+    const std::uint32_t clip_address = read32(iwram + (kBackgroundsData - kIwramBase) + 0x18u);
+    const int clip_w = read16(iwram + (kBackgroundsData - kIwramBase) + 0x1Cu);
+    const int clip_h = read16(iwram + (kBackgroundsData - kIwramBase) + 0x1Eu);
+    const std::uint32_t collisions = read32(iwram + (kTilemapPointers - kIwramBase) + 4u);
+    const std::uint32_t behaviors = read32(iwram + (kTilemapPointers - kIwramBase) + 8u);
+    if (clip_w <= 0 || clip_h <= 0 || !collisions) return false;
+    const std::uint8_t* clip = ewram_at(bus, clip_address, std::size_t(clip_w) * clip_h * 2u);
+    if (!clip) return false;
+    out = {clip, clip_w, clip_h, collisions, behaviors};
+    return true;
+}
+
+bool clip_block_solid(const GbaBus& bus, const ClipInfo& info, int bx, int by) {
+    if (bx < 0 || bx >= info.width || by < 0 || by >= info.height) return false;
+    const std::uint16_t value = read16(info.clip + (std::size_t(by) * info.width + bx) * 2u);
+    if (value & 0x8000u) return false;
+    const std::uint8_t* table = nullptr;
+    std::size_t table_bytes = 0;
+    if (!memory_view(bus, info.collisions + value, table, table_bytes) || table_bytes < 1u)
+        return false;
+    return *table == 1u;  // CLIPDATA_TYPE_SOLID
+}
+
+bool clip_block_plain_solid(const GbaBus& bus, const ClipInfo& info, int bx, int by) {
+    if (!clip_block_solid(bus, info, bx, by)) return false;
+    if (!info.behaviors) return true;
+    const std::uint16_t value = read16(info.clip + (std::size_t(by) * info.width + bx) * 2u);
+    const std::uint8_t* table = nullptr;
+    std::size_t table_bytes = 0;
+    if (!memory_view(bus, info.behaviors + value * 2u, table, table_bytes) || table_bytes < 2u)
+        return false;
+    return read16(table) == 0u;
+}
+
+// Compute the room's canonical deep-interior solid BG1 metatile (e.g. 0x0A1
+// steel bulkhead or 0x0BF cavern rock). Rooms framed purely by BG2 artwork
+// (Docking Bay, Elevators, Save/Nav/Data/Recharge chambers) have < 12 deep
+// interior solid BG1 cells and return 0 so their black exterior hull stays
+// clean instead of cloning decorative BG2 walls, lights, or floors.
+struct SolidFillRoomCache {
+    const std::uint8_t* bg1_map = nullptr;
+    const std::uint8_t* bg1_tilemap = nullptr;
+    std::uint32_t bg1_w = 0;
+    std::uint32_t bg1_h = 0;
+    std::uint32_t clip_addr = 0;
+    std::uint16_t bg1cnt = 0;
+    std::uint8_t area = 0xFFu;
+    std::uint8_t room = 0xFFu;
+    std::uint16_t metatile = 0;
+    bool valid = false;
+};
+SolidFillRoomCache g_solid_fill_cache;
+
+std::uint16_t resolve_room_solid_fill(const GbaBus& bus, std::uint8_t area, std::uint8_t room) {
+    const auto& bg1 = g_scene.backgrounds[1];
+    if (!bg1.enabled || bg1.kind != BgKind::kRoomMap || !bg1.map || !bg1.tilemap ||
+        !bg1.width || !bg1.height) {
+        return 0;
+    }
+    const auto* iwram = bus.iwram_ptr();
+    const std::uint32_t clip_addr = read32(iwram + (kBackgroundsData - kIwramBase) + 0x18u);
+    const std::uint16_t bg1cnt = read16(bus.io().raw() + 0x0Au);
+    if (g_solid_fill_cache.valid && g_solid_fill_cache.area == area &&
+        g_solid_fill_cache.room == room && g_solid_fill_cache.bg1_map == bg1.map &&
+        g_solid_fill_cache.bg1_tilemap == bg1.tilemap &&
+        g_solid_fill_cache.bg1_w == bg1.width && g_solid_fill_cache.bg1_h == bg1.height &&
+        g_solid_fill_cache.clip_addr == clip_addr && g_solid_fill_cache.bg1cnt == bg1cnt) {
+        return g_solid_fill_cache.metatile;
+    }
+
+    std::uint16_t best_metatile = 0;
+    ClipInfo clip{};
+    if (load_clip_info(bus, clip) && clip.width == int(bg1.width) &&
+        clip.height == int(bg1.height)) {
+        struct Entry { std::uint16_t id = 0; std::uint32_t count = 0; };
+        std::array<Entry, 64> hist{};
+        std::size_t hist_n = 0;
+        const int w = int(bg1.width), h = int(bg1.height);
+        for (int by = 0; by < h; ++by) {
+            for (int bx = 0; bx < w; ++bx) {
+                const std::uint16_t m = read16(bg1.map + (std::size_t(by) * w + bx) * 2u);
+                if (m == 0u || (m & 0x8000u)) continue;
+                if (!clip_block_plain_solid(bus, clip, bx, by)) continue;
+                // Strictly interior solid: every in-bounds cardinal neighbor must also be solid.
+                if ((bx > 0 && !clip_block_solid(bus, clip, bx - 1, by)) ||
+                    (bx + 1 < w && !clip_block_solid(bus, clip, bx + 1, by)) ||
+                    (by > 0 && !clip_block_solid(bus, clip, bx, by - 1)) ||
+                    (by + 1 < h && !clip_block_solid(bus, clip, bx, by + 1))) {
+                    continue;
+                }
+                std::size_t slot = hist_n;
+                for (std::size_t i = 0; i < hist_n; ++i) {
+                    if (hist[i].id == m) { slot = i; break; }
+                }
+                if (slot < hist_n) {
+                    ++hist[slot].count;
+                } else if (hist_n < hist.size()) {
+                    hist[hist_n++] = {m, 1u};
+                }
+            }
+        }
+        std::uint32_t best_count = 11u;  // require >= 12 deep-interior solid blocks
+        for (std::size_t i = 0; i < hist_n; ++i) {
+            if (hist[i].count <= best_count) continue;
+            const std::uint8_t* entries = metatile_entries_id(bg1, hist[i].id);
+            if (!entries) continue;
+            bool all_structural = true;
+            for (int q = 0; q < 4; ++q) {
+                if (cached_tile_look(bus, 1, read16(entries + q * 2u)) != TileLook::kColour) {
+                    all_structural = false;
+                    break;
+                }
+            }
+            if (!all_structural) continue;
+            best_count = hist[i].count;
+            best_metatile = hist[i].id;
+        }
+    }
+
+    g_solid_fill_cache = {bg1.map, bg1.tilemap, bg1.width, bg1.height, clip_addr,
+                          bg1cnt, area, room, best_metatile, true};
+    return best_metatile;
+}
+
+bool cell_solid_block(const GbaBus& bus, int hardware_x, int screen_y) {
+    const auto& main = g_scene.backgrounds[1];
+    if (main.kind != BgKind::kRoomMap || !main.enabled) return false;
+    ClipInfo clip{};
+    if (!load_clip_info(bus, clip)) return false;
+    int world_x = 0, world_y = 0;
+    const auto* scroll = bus.io().raw() + 0x14u;
+    layer_world(main, hardware_x, screen_y, read16(scroll), read16(scroll + 2), world_x, world_y);
+    const int block_x = std::clamp(world_x, 0, clip.width * 16 - 1) / 16;
+    const int block_y = floor_div(world_y, 16);
+    return clip_block_solid(bus, clip, block_x, block_y);
+}
+
+// True when BG1 itself draws a solid structural tile here (not empty over BG2,
+// not pure black, and solid in clipdata).
+bool cell_bg1_solid_colour(const GbaBus& bus, int hardware_x, int screen_y) {
+    const auto& main = g_scene.backgrounds[1];
+    if (!main.enabled || main.kind != BgKind::kRoomMap) return false;
+    const auto* scroll = bus.io().raw() + 0x14u;
+    const std::uint16_t hofs = read16(scroll), vofs = read16(scroll + 2);
+    if (!room_row_exists(main, hardware_x, screen_y, hofs, vofs)) return false;
+    const auto entry = expected_entry(main, hardware_x, screen_y, hofs, vofs);
+    if (!entry || !is_colour_look(cached_tile_look(bus, 1, *entry))) return false;
+    return cell_solid_block(bus, hardware_x, screen_y);
+}
+
+// True when BG1 draws a non-bright, non-special, strictly deep-interior solid
+// block whose neighbor one step further toward the room interior is also solid.
+// This guarantees we never clone walkable floor tops, ceiling undersides, or
+// inner room wall trim into out-of-bounds margins.
+bool cell_deep_solid_bg1(const GbaBus& bus, int hardware_x, int screen_y,
+                         int inner_dx, int inner_dy) {
+    const auto& main = g_scene.backgrounds[1];
+    if (!main.enabled || main.kind != BgKind::kRoomMap) return false;
+    const auto* scroll = bus.io().raw() + 0x14u;
+    const std::uint16_t hofs = read16(scroll), vofs = read16(scroll + 2);
+    if (!room_row_exists(main, hardware_x, screen_y, hofs, vofs)) return false;
+    const auto entry = expected_entry(main, hardware_x, screen_y, hofs, vofs);
+    if (!entry || cached_tile_look(bus, 1, *entry) != TileLook::kColour) return false;
+    if (cell_special(hardware_x, screen_y)) return false;
+    ClipInfo clip{};
+    if (!load_clip_info(bus, clip)) return false;
+    int world_x = 0, world_y = 0;
+    layer_world(main, hardware_x, screen_y, hofs, vofs, world_x, world_y);
+    const int bx = std::clamp(world_x, 0, clip.width * 16 - 1) / 16;
+    const int by = floor_div(world_y, 16);
+    if (!clip_block_plain_solid(bus, clip, bx, by)) return false;
+    const int nbx = bx + inner_dx;
+    const int nby = by + inner_dy;
+    if (nbx >= 0 && nbx < clip.width && nby >= 0 && nby < clip.height &&
+        !clip_block_solid(bus, clip, nbx, nby)) {
+        return false;
+    }
+    return true;
+}
+
+// Margin fill decision per pixel: leave authentic black/room tile, shift to a
+// deep-interior solid BG1 block, or tile the room's canonical solid BG1 block.
+enum class FillKind : std::uint8_t { kNone, kShift, kSolidMetatile };
+struct FillShift {
+    FillKind kind = FillKind::kNone;
+    int dx = 0, dy = 0;
+};
+
 std::uint32_t g_fill_frame = 0;
 constexpr int kFillCacheMin = -128, kFillCacheMax = 368;
 constexpr std::size_t kFillCacheSize = kFillCacheMax - kFillCacheMin;
 std::array<std::uint32_t, kFillCacheSize> g_fill_stamp{};
-std::array<std::int8_t, kFillCacheSize> g_fill_shift{};
+std::array<FillShift, kFillCacheSize> g_hfill{};
 std::array<std::uint32_t, 2> g_edge_stamp{};
-std::array<bool, 2> g_edge_void{};
+std::array<bool, 2> g_edge_solid{};
 
-int compute_fill_shift(const GbaBus& bus, int hardware_x, int screen_y, std::uint32_t stamp) {
+FillShift compute_horiz_fill(const GbaBus& bus, int hardware_x, int screen_y, std::uint32_t stamp) {
+    if (!g_scene.solid_fill_metatile) return {};
+    if (!cell_void(bus, hardware_x, screen_y)) return {};
     const int dir = hardware_x < 0 ? 1 : -1;
-    if (!cell_void(bus, hardware_x, screen_y)) return 0;
-    // Only continue a wall the native picture shows at its edge.
+    // Only continue a real structural BG1 wall at the native picture's edge.
     const int side = dir > 0 ? 0 : 1;
     if (g_edge_stamp[side] != stamp) {
         g_edge_stamp[side] = stamp;
-        g_edge_void[side] = cell_void(bus, dir > 0 ? 0 : 239, screen_y);
+        g_edge_solid[side] = cell_bg1_solid_colour(bus, dir > 0 ? 0 : 239, screen_y);
     }
-    if (g_edge_void[side]) return 0;
-    for (const int blocks : {2, 1, 4, 3}) {
+    if (!g_edge_solid[side]) return {};
+    for (const int blocks : {1, 2, 3, 4}) {
         const int shift = dir * blocks * 16;
-        if (cell_special(hardware_x + shift, screen_y)) continue;
-        if (!cell_void(bus, hardware_x + shift, screen_y)) return shift;
+        const int sx = hardware_x + shift;
+        if (!cell_solid_block(bus, sx, screen_y)) break;
+        if (cell_deep_solid_bg1(bus, sx, screen_y, dir, 0))
+            return {FillKind::kShift, shift, 0};
     }
-    return 0;
+    // 1-block-thin BG1 wall backed by a black border: fill cleanly with the
+    // room's canonical deep-interior solid BG1 block instead of cloning wall trim.
+    return {FillKind::kSolidMetatile, 0, 0};
 }
 
 std::uint32_t fill_stamp(int screen_y) {
     return (g_fill_frame << 8 | std::uint32_t(screen_y & 0xFF)) + 1u;
 }
 
-int margin_fill_shift(const GbaBus& bus, int hardware_x, int screen_y) {
-    if (hardware_x >= 0 && hardware_x < 240) return 0;
+FillShift margin_horiz_fill(const GbaBus& bus, int hardware_x, int screen_y) {
+    if (hardware_x >= 0 && hardware_x < 240) return {};
     const std::uint32_t stamp = fill_stamp(screen_y);
     if (hardware_x < kFillCacheMin || hardware_x >= kFillCacheMax)
-        return compute_fill_shift(bus, hardware_x, screen_y, stamp);
+        return compute_horiz_fill(bus, hardware_x, screen_y, stamp);
     const std::size_t slot = std::size_t(hardware_x - kFillCacheMin);
     if (g_fill_stamp[slot] != stamp) {
         g_fill_stamp[slot] = stamp;
-        g_fill_shift[slot] = static_cast<std::int8_t>(
-            compute_fill_shift(bus, hardware_x, screen_y, stamp));
+        g_hfill[slot] = compute_horiz_fill(bus, hardware_x, screen_y, stamp);
     }
-    return g_fill_shift[slot];
+    return g_hfill[slot];
 }
 
 // --- Vertical margins (camera zoom-out) ------------------------------------------
-// Rows above line 0 and below line 159 follow the same rules: a void cell under
-// (or over) a wall the native picture shows at its top (bottom) edge shows the
-// wall again from whole blocks further in. Side-margin columns first take the
-// horizontal shift the nearest native edge row uses, so corners continue the
-// side fill. Rows above are drawn with line 0's registers and rows below with
-// line 159's, so the edge rows are evaluated under the same scroll values.
-struct FillShift {
-    int dx = 0, dy = 0;
-};
-
-// The edge row's horizontal fill shift per column, once per frame.
+// Rows above line 0 and below line 159 follow the same structural BG1 rules:
+// rooms framed by BG2 illustrations (Docking Bay, Elevators, Save/Nav rooms)
+// keep their clean black exterior hull; BG1 cavern/station rooms fill border
+// voids with deep-interior solid BG1 blocks or the room's canonical solid rock/
+// steel block so walkable floors and ceilings are never doubled.
 std::array<std::array<std::uint32_t, kFillCacheSize>, 2> g_edge_dx_stamp{};
-std::array<std::array<std::int8_t, kFillCacheSize>, 2> g_edge_dx{};
+std::array<std::array<FillShift, kFillCacheSize>, 2> g_edge_dx{};
 std::array<std::uint32_t, kFillCacheSize> g_vfill_stamp{};
 std::array<FillShift, kFillCacheSize> g_vfill{};
 
-int edge_row_hshift(const GbaBus& bus, int hardware_x, int edge_row) {
-    if (hardware_x >= 0 && hardware_x < 240) return 0;
+FillShift edge_row_hfill(const GbaBus& bus, int hardware_x, int edge_row) {
+    if (hardware_x >= 0 && hardware_x < 240) return {};
     const std::uint32_t stamp = fill_stamp(edge_row);
     if (hardware_x < kFillCacheMin || hardware_x >= kFillCacheMax)
-        return compute_fill_shift(bus, hardware_x, edge_row, stamp);
+        return compute_horiz_fill(bus, hardware_x, edge_row, stamp);
     const int side = edge_row ? 1 : 0;
     const std::size_t slot = std::size_t(hardware_x - kFillCacheMin);
     if (g_edge_dx_stamp[side][slot] != stamp) {
         g_edge_dx_stamp[side][slot] = stamp;
-        g_edge_dx[side][slot] = static_cast<std::int8_t>(
-            compute_fill_shift(bus, hardware_x, edge_row, stamp));
+        g_edge_dx[side][slot] = compute_horiz_fill(bus, hardware_x, edge_row, stamp);
     }
     return g_edge_dx[side][slot];
 }
 
 // True in the two-block border the native camera never shows (or past the
-// room's top/bottom) when no room-map layer draws colour there. Rooms often
-// leave those blocks empty, so the backdrop layer behind shows through like a
-// window in the wall; it is not scenery to keep.
+// room's top/bottom) when no room-map layer draws colour there.
 bool cell_border_empty(const GbaBus& bus, int hardware_x, int screen_y) {
     const auto& main = g_scene.backgrounds[1];
     if (main.kind != BgKind::kRoomMap || !main.enabled) return false;
@@ -725,7 +954,7 @@ bool cell_border_empty(const GbaBus& bus, int hardware_x, int screen_y) {
             continue;
         const auto entry = expected_entry(layer, hardware_x, screen_y, read16(scroll),
                                           read16(scroll + 2));
-        if (!entry || cached_tile_look(bus, bg, *entry) == TileLook::kColour) return false;
+        if (!entry || is_colour_look(cached_tile_look(bus, bg, *entry))) return false;
     }
     return true;
 }
@@ -734,9 +963,7 @@ bool cell_void_vertical(const GbaBus& bus, int hardware_x, int screen_y) {
     return cell_void(bus, hardware_x, screen_y) || cell_border_empty(bus, hardware_x, screen_y);
 }
 
-// cell_void_vertical per pixel, once per frame. Rows above the picture are
-// drawn with line 0's registers and rows below with line 159's, so each side
-// keeps its own grid (rows -96..63 and 96..255) and never mixes scroll values.
+// cell_void_vertical per pixel, once per frame.
 constexpr int kVoidRows = 160;
 struct VoidCache {
     std::vector<std::uint32_t> stamp;
@@ -765,24 +992,34 @@ bool void_vertical(const GbaBus& bus, int hardware_x, int screen_y, int side) {
 }
 
 FillShift compute_vertical_fill(const GbaBus& bus, int hardware_x, int screen_y) {
+    if (!g_scene.solid_fill_metatile) return {};
     const int edge_row = screen_y < 0 ? 0 : 159;
     const int dir = screen_y < 0 ? 1 : -1;
-    FillShift shift;
-    shift.dx = edge_row_hshift(bus, hardware_x, edge_row);
-    const int x = hardware_x + shift.dx;
     const int side = screen_y < 0 ? 0 : 1;
-    if (!void_vertical(bus, x, screen_y, side)) return shift;
-    // Only continue a wall the native picture shows at its edge.
-    if (void_vertical(bus, x, edge_row, side)) return shift;
-    for (const int blocks : {2, 1, 4, 3}) {
-        const int dy = dir * blocks * 16;
-        if (cell_special(x, screen_y + dy)) continue;
-        if (!void_vertical(bus, x, screen_y + dy, side)) {
-            shift.dy = dy;
-            return shift;
-        }
+    const FillShift h = edge_row_hfill(bus, hardware_x, edge_row);
+    if (h.kind == FillKind::kSolidMetatile) {
+        if (void_vertical(bus, hardware_x, screen_y, side))
+            return {FillKind::kSolidMetatile, 0, 0};
+        return {};
     }
-    return shift;
+    const int x = hardware_x + (h.kind == FillKind::kShift ? h.dx : 0);
+    if (!void_vertical(bus, x, screen_y, side)) return h;
+    // Only continue a real structural BG1 ceiling/floor at the native edge row.
+    if (!cell_bg1_solid_colour(bus, x, edge_row)) return {};
+    const auto& main = g_scene.backgrounds[1];
+    const auto* scroll = bus.io().raw() + 0x14u;
+    const std::uint16_t hofs = read16(scroll), vofs = read16(scroll + 2);
+    for (const int blocks : {1, 2, 3, 4}) {
+        const int dy = dir * blocks * 16;
+        const int sy = screen_y + dy;
+        if (room_row_exists(main, x, sy, hofs, vofs) && !cell_solid_block(bus, x, sy))
+            break;
+        if (cell_deep_solid_bg1(bus, x, sy, 0, dir))
+            return {FillKind::kShift, h.kind == FillKind::kShift ? h.dx : 0, dy};
+    }
+    // Thin ceiling/floor over black border pockets (e.g. Sector 2 R0): fill with
+    // canonical deep-interior solid BG1 block instead of doubling surface trim.
+    return {FillKind::kSolidMetatile, 0, 0};
 }
 
 FillShift vertical_fill(const GbaBus& bus, int hardware_x, int screen_y) {
@@ -797,9 +1034,9 @@ FillShift vertical_fill(const GbaBus& bus, int hardware_x, int screen_y) {
     return g_vfill[slot];
 }
 
-// The fill shift for any margin pixel (side columns or rows above/below).
+// The fill decision for any margin pixel (side columns or rows above/below).
 FillShift fill_shift(const GbaBus& bus, int hardware_x, int screen_y) {
-    if (screen_y >= 0 && screen_y < 160) return {margin_fill_shift(bus, hardware_x, screen_y), 0};
+    if (screen_y >= 0 && screen_y < 160) return margin_horiz_fill(bus, hardware_x, screen_y);
     return vertical_fill(bus, hardware_x, screen_y);
 }
 
@@ -1142,6 +1379,9 @@ int pb_window_provider(int window, int screen_y, int native_start, int native_en
 void fail_closed() {
     g_pb.valid = false;
     g_scene.valid = false;
+    g_scene.bg0_overlay = false;
+    g_scene.bg0_spotlight = false;
+    g_scene.solid_fill_metatile = 0;
     g_scene.hud_count = 0;
     g_scene.minimap_x = 214;
     g_hud_side_bus = nullptr;
@@ -1165,11 +1405,36 @@ int tilemap_run_provider(int bg, int hardware_x, int screen_y, std::uint16_t* ou
         background.kind == BgKind::kUnavailable)
         return gba::kWsTilemapUnavailable;
     if (background.kind == BgKind::kHardwareWrapped) {
+        // Dark-room / dim-room BG0 spotlight (512x256 centered on Samus with a
+        // 128x128 hole): never apply wall fill_shift (which would clone the
+        // spotlight hole into the screen edges), and clamp outside the single
+        // spotlight region to the solid dark outer tile so 256px vertical wrap
+        // cannot stamp a second ring at the top/bottom edges under 1.25x zoom.
+        if (bg == 0 && g_scene.bg0_spotlight) {
+            const int dx = hardware_x - g_scene.spotlight_cx;
+            const int dy = screen_y - g_scene.spotlight_cy;
+            if (dx < -96 || dx >= 96 || dy < -96 || dy >= 96) {
+                if (out_entry) *out_entry = g_scene.spotlight_dark_tile;
+                if (columns) {
+                    *columns = (dy >= -96 && dy < 96 && dx < -96 && dx + 8 > -96)
+                                   ? static_cast<unsigned>(-96 - dx)
+                                   : 8u;
+                }
+                return gba::kWsTilemapReplace;
+            }
+            if (columns && dx + 8 > 96)
+                *columns = static_cast<unsigned>(96 - dx);
+            return gba::kWsTilemapKeepWrapped;
+        }
+        // Other LZ77 BG0 overlays (fog, meltdown, SA-X spotlight) are atmospheric
+        // screens, not room wall tiles, so never shift them with wall fill.
+        if (bg == 0 && g_scene.bg0_overlay)
+            return gba::kWsTilemapKeepWrapped;
         // Hardware-wrapped layers (BG3 backdrops, scrolling layers) fill
         // the same way, from their own live tilemap.
         if (g_margin_fill && out_entry) {
             const FillShift shift = fill_shift(*g_scene.bus, hardware_x, screen_y);
-            if (shift.dx || shift.dy) {
+            if (shift.kind == FillKind::kShift && (shift.dx || shift.dy)) {
                 const auto* io = g_scene.bus->io().raw();
                 const int fine = (hardware_x + read16(io + 0x10u + std::size_t(bg) * 4u)) & 7;
                 *out_entry = hardware_entry(*g_scene.bus, bg, hardware_x + shift.dx,
@@ -1185,15 +1450,60 @@ int tilemap_run_provider(int bg, int hardware_x, int screen_y, std::uint16_t* ou
     // pixel position from live IO, so choose the tile from the same values.
     const auto* io = g_scene.bus->io().raw();
     const auto* scroll = io + 0x10u + std::size_t(bg) * 4u;
-    auto entry = expected_entry(background, hardware_x, screen_y,
-                                read16(scroll), read16(scroll + 2), columns);
+    const std::uint16_t hofs = read16(scroll), vofs = read16(scroll + 2);
+    auto entry = expected_entry(background, hardware_x, screen_y, hofs, vofs, columns);
     if (g_margin_fill) {
         const FillShift shift = fill_shift(*g_scene.bus, hardware_x, screen_y);
-        if (shift.dx || shift.dy) {
+        if (shift.kind == FillKind::kSolidMetatile) {
+            if (bg == 1 && background.kind == BgKind::kRoomMap && g_scene.solid_fill_metatile) {
+                int world_x = 0, world_y = 0;
+                layer_world(background, hardware_x, screen_y, hofs, vofs, world_x, world_y);
+                if (const std::uint8_t* entries =
+                        metatile_entries_id(background, g_scene.solid_fill_metatile)) {
+                    const int sub_x = (world_x & 15) >> 3;
+                    const int sub_y = (world_y & 15) >> 3;
+                    entry = read16(entries + std::size_t(sub_y * 2 + sub_x) * 2u);
+                    if (columns) *columns = 8u - (static_cast<unsigned>(world_x) & 7u);
+                }
+            } else {
+                entry = kBlankEntry;
+            }
+        } else if (shift.kind == FillKind::kShift && (shift.dx || shift.dy)) {
+            unsigned filled_cols = 8u;
             if (const auto filled = expected_entry(background, hardware_x + shift.dx,
-                                                   screen_y + shift.dy, read16(scroll),
-                                                   read16(scroll + 2)))
+                                                   screen_y + shift.dy, hofs, vofs,
+                                                   &filled_cols)) {
                 entry = filled;
+                if (columns) *columns = std::min(*columns, filled_cols);
+            }
+        } else if (bg == 1 && background.kind == BgKind::kRoomMap && g_scene.solid_fill_metatile) {
+            // Past the left/right room boundary on solid structural BG1 edges,
+            // tile the full 16x16 edge metatile in world phase instead of smearing
+            // a single 8px half-tile, while keeping 8px clamping for door tunnels.
+            int world_x = 0, world_y = 0;
+            layer_world(background, hardware_x, screen_y, hofs, vofs, world_x, world_y);
+            const int max_x = int(background.width) * 16;
+            const int block_y = floor_div(world_y, 16);
+            if ((world_x < 0 || world_x >= max_x) && block_y >= 0 &&
+                block_y < int(background.height)) {
+                const int edge_bx = world_x < 0 ? 0 : int(background.width) - 1;
+                const std::uint16_t edge_m =
+                    read16(background.map + (std::size_t(block_y) * background.width + edge_bx) * 2u);
+                ClipInfo clip{};
+                if (edge_m && !(edge_m & 0x8000u) && load_clip_info(*g_scene.bus, clip) &&
+                    clip_block_plain_solid(*g_scene.bus, clip, edge_bx, block_y)) {
+                    if (const std::uint8_t* entries = metatile_entries_id(background, edge_m)) {
+                        const int sub_x = (world_x & 15) >> 3;
+                        const int sub_y = (world_y & 15) >> 3;
+                        const std::uint16_t tiled =
+                            read16(entries + std::size_t(sub_y * 2 + sub_x) * 2u);
+                        if (is_colour_look(cached_tile_look(*g_scene.bus, 1, tiled))) {
+                            entry = tiled;
+                            if (columns) *columns = 8u - (static_cast<unsigned>(world_x) & 7u);
+                        }
+                    }
+                }
+            }
         }
     }
     if (!entry) return gba::kWsTilemapUnavailable;
@@ -1207,12 +1517,15 @@ int tilemap_provider(int bg, int hardware_x, int screen_y, std::uint16_t* out_en
 
 int wide_obj_x_provider(int raw_x, int* out_x) {
     if (!g_scene.valid || !out_x) return 0;
-    // 9-bit OAM cannot express +256..+287: native hardware decodes those raw
-    // values as negative and treats them as far off-screen left. Fusion's
-    // sprite writer uses exactly that gap for objects whose left edge is just
-    // past the native 240px viewport, so in authorized gameplay margins read
-    // the same raw values as positive right-margin columns instead.
-    if (raw_x >= 0x100 && raw_x < 0x120) {
+    // 9-bit OAM cannot express +256..+383: native hardware decodes those raw
+    // values as negative and treats them as far off-screen left. In authorized
+    // gameplay margins (including zoomed 16:9 / ultrawide where extra_right
+    // pushes the right edge past 288) read values up to the active right edge
+    // plus slack as positive right-margin columns while keeping >= 0x180
+    // (-128..-1) for left-margin sprites.
+    const int limit = std::clamp(240 + static_cast<int>(g_scene.extra_right) + 32,
+                                 0x120, 0x180);
+    if (raw_x >= 0x100 && raw_x < limit) {
         *out_x = raw_x;
         return 1;
     }
@@ -1392,6 +1705,13 @@ unsigned mf_widescreen_hud_objs(const GbaBus* bus, MfHudObj* out, unsigned max) 
     return n;
 }
 
+bool mf_widescreen_is_live_gameplay(const GbaBus* bus) {
+    if (!bus || !g_common_tilemap_found || bus->rom_ptr() != g_rom ||
+        bus->rom_size() != g_rom_size)
+        return false;
+    return scene_phase(bus->iwram_ptr()) == ScenePhase::kPlay;
+}
+
 bool mf_widescreen_minimap_x(const GbaBus* bus, int* out_x) {
     if (!bus || !out_x || !g_scene.valid || g_scene.bus != bus || !g_scene.hud_count)
         return false;
@@ -1523,6 +1843,28 @@ void mf_widescreen_frame(const gbarecomp::ExtendedViewFrameInfo* frame) {
         g_hud_side_left = left_ok;
         g_hud_side_right = right_ok;
     }
+    g_scene.extra_right = frame->extra_right;
+    g_scene.solid_fill_metatile =
+        (scene == ScenePhase::kPlay) ? resolve_room_solid_fill(*bus, area, room) : 0u;
+    const std::uint8_t bg0_prop = iwram[kCurrentRoomEntry - kIwramBase + 1u];
+    g_scene.bg0_overlay = (bg0_prop & kBgLz77) != 0;
+    g_scene.bg0_spotlight = (bg0_prop == 0x43u || bg0_prop == 0x45u);
+    if (g_scene.bg0_spotlight) {
+        const std::uint16_t samus_x = read16(iwram + (0x03001244u + 0x16u - kIwramBase));
+        const std::uint16_t samus_y = read16(iwram + (0x03001244u + 0x18u - kIwramBase));
+        const std::uint16_t bg1_x = read16(iwram + (kBg1Position - kIwramBase));
+        const std::uint16_t bg1_y = read16(iwram + (kBg1Position + 2u - kIwramBase));
+        g_scene.spotlight_cx = static_cast<std::int16_t>(samus_x - bg1_x) >> 2;
+        g_scene.spotlight_cy = static_cast<std::int16_t>(samus_y - bg1_y - 64) >> 2;
+        const std::uint16_t bg0cnt = read16(frame->io + 0x08u);
+        const unsigned size = (bg0cnt >> 14) & 3u;
+        const int block = (size & 1u) ? 1 : 0;
+        const std::size_t off = ((bg0cnt >> 8) & 0x1Fu) * 0x800u +
+                                std::size_t(block) * 0x800u +
+                                std::size_t(16 * 32) * 2u;
+        if (off + 2u <= kVramSize)
+            g_scene.spotlight_dark_tile = read16(bus->vram_ptr() + off);
+    }
     g_scene.valid = true;
     gba::g_ws_authored_margin_layers = 1;
     gba::g_ws_pillarbox = 0;
@@ -1538,8 +1880,12 @@ void mf_widescreen_frame(const gbarecomp::ExtendedViewFrameInfo* frame) {
     // Authorized margins are real room space, so ordinary guest OAM must not
     // be discarded by that native WINOUT mask. Unsupported scenes reset this.
     gba::g_ws_obj_margin_window_passthrough = 1;
-    cache_hud(*bus, frame->extra_left, frame->extra_right, left_ok,
-              right_ok, frame->extra_top);
+    // When wall-fill populates margins past room boundaries, dock both HUD
+    // edges consistently so the minimap stays pinned symmetrically at the
+    // right corner instead of snapping inward over the room.
+    cache_hud(*bus, frame->extra_left, frame->extra_right,
+              left_ok || g_margin_fill, right_ok || g_margin_fill,
+              frame->extra_top);
     pb_update(*bus);
     trace_status(1, area, room, scene == ScenePhase::kPlay
                                     ? "native tile parity"

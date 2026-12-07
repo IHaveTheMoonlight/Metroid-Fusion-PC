@@ -101,14 +101,9 @@ int main(int argc, char** argv) {
             else if (!error.empty())
                 std::fprintf(stderr, "no-freeze: %s\n", error.c_str());
         }
-        {
-            std::string error;
-            if (mf_apply_wide_sprite_cull(rom, size, &error))
-                std::fprintf(stderr, "widescreen: extended sprite/projectile draw distance\n");
-            else if (!error.empty())
-                std::fprintf(stderr, "widescreen: %s\n", error.c_str());
-        }
-        mf_zoom_patch_rom(rom, size);  // camera zoom-out: vertical draw distance
+        // Widescreen + zoom-out draw-distance hooks are pure native C++
+        // function-entry hooks (zero ROM bytes modified).
+        mf_zoom_install_hooks(rom, size);
     };
     options.quit_requested = mf_quit_requested;
     // Item tracker: its own window, toggled from the launcher option or the
