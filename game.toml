@@ -367,7 +367,7 @@ note = "HudDrawOam: radar appended after the HUD sprites (return trap 0x08000040
 [[mod_function_hook]]
 addr = 0x08000ADC
 mode = "thumb"
-note = "ResetFreeOam: radar steps aside for a frame whose sprites need its tiles"
+note = "ResetFreeOam: radar steps aside when sprites need its tiles; zoom latches per-slot world OAM anchors"
 
 
 # Infection (mf_infection.cpp). Solo only and off unless the option is set;
@@ -440,11 +440,7 @@ mode = "thumb"
 note = "ParticleCheckOnScreen: native dynamic wide/zoom particle culling"
 
 # Native OAM anchor observers for zoomed/wide 8-bit Y & 9-bit X unwrapping (mf_zoom.cpp).
-[[mod_function_hook]]
-addr = 0x08000ADC
-mode = "thumb"
-note = "ResetFreeOam: latch per-slot world OAM anchors for PPU unwrap"
-
+# (ResetFreeOam at 0x08000ADC is declared above alongside radar.)
 [[mod_function_hook]]
 addr = 0x0800ECC8
 mode = "thumb"
