@@ -1,0 +1,284 @@
+// Unit tests for Roaming SA-X smart AI (sector BFS/interception, 2D raycast
+// vision, in-room platforming navigation, reachability spawn selection, and
+// strict Roaming-mode-only isolation).
+#include "../src/mf_sax.cpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+void mf_radar_set_source(int, MfRadarSource, bool) {}
+
+namespace {
+
+#define CHECK(expr) do { if (!(expr)) { \
+    std::fprintf(stderr, "%s:%d: CHECK FAILED: %s\n", __FILE__, __LINE__, #expr); \
+    std::exit(1); \
+} } while (0)
+
+struct TestGrid {
+    int w = 0, h = 0;
+    std::vector<uint8_t> cells;
+
+    TestGrid(int width, int height, uint8_t fill = mf_sax_ai::kClipAir)
+        : w(width), h(height), cells(static_cast<size_t>(width * height), fill) {}
+
+    void set(int x, int y, uint8_t v) {
+        if (x >= 0 && x < w && y >= 0 && y < h) cells[static_cast<size_t>(y * w + x)] = v;
+    }
+    void fill_rect(int x0, int y0, int x1, int y1, uint8_t v) {
+        for (int y = y0; y <= y1; ++y)
+            for (int x = x0; x <= x1; ++x)
+                set(x, y, v);
+    }
+    uint8_t at(int x, int y) const {
+        if (x < 0 || x >= w || y < 0) return mf_sax_ai::kClipSolid;
+        if (y >= h) return mf_sax_ai::kClipAir;
+        return cells[static_cast<size_t>(y * w + x)];
+    }
+    bool air(int x, int y) const { return at(x, y) == mf_sax_ai::kClipAir; }
+    bool solid(int x, int y) const { return at(x, y) == mf_sax_ai::kClipSolid; }
+    bool floor(int x, int y) const {
+        const uint8_t t = at(x, y);
+        return (t >= mf_sax_ai::kClipSolid && t <= mf_sax_ai::kClipLastSlope) ||
+               t == mf_sax_ai::kClipPlatform;
+    }
+};
+
+void test_sector_bfs_detour_and_intercept() {
+    // Build a U-shaped sector map where a vertical void wall separates (5,5)
+    // from Samus at (8,5), forcing a detour down to y=8 and back up.
+    bool map[32][32] = {};
+    for (int x = 5; x <= 9; ++x) map[8][x] = true;     // bottom bridge
+    for (int y = 4; y <= 8; ++y) map[y][5] = true;     // left shaft
+    for (int y = 4; y <= 8; ++y) map[y][9] = true;     // right shaft
+    map[5][8] = true;                                  // Samus room
+    map[5][7] = true;                                  // room to the left of Samus (disconnected from x=5)
+    map[5][9] = true;                                  // room to the right of Samus
+
+    auto is_room = [&](int x, int y) {
+        return x >= 0 && x < 32 && y >= 0 && y < 32 && map[y][x];
+    };
+    const mf_sax_ai::MapRect samus_room{8, 5, 1, 1};
+
+    // Hunter at (5,5): greedy Manhattan would fail (can't go right to (6,5)),
+    // BFS routes DOWN to (5,6) around the U-bend!
+    int nx = 0, ny = 0;
+    CHECK(mf_sax_ai::choose_sector_step(5, 5, 5, 4, 8, 5, 0, 0, samus_room,
+                                        100, 0, is_room, &nx, &ny));
+    CHECK(nx == 5 && ny == 6);
+
+    // Predictive interception: T-junction where Samus at (10,10) is heading RIGHT
+    // (+1,0) into (11,10). Hunter at (10,11) should route toward (11,10)/(11,11)
+    // to cut off her exit instead of stepping left toward (9,11).
+    bool tmap[32][32] = {};
+    for (int x = 8; x <= 13; ++x) tmap[10][x] = true;
+    for (int x = 8; x <= 13; ++x) tmap[11][x] = true;
+    auto is_t = [&](int x, int y) {
+        return x >= 0 && x < 32 && y >= 0 && y < 32 && tmap[y][x];
+    };
+    const mf_sax_ai::MapRect t_room{10, 10, 1, 1};
+    CHECK(mf_sax_ai::choose_sector_step(10, 11, 10, 12, 10, 10, 1, 0, t_room,
+                                        100, 0, is_t, &nx, &ny));
+    CHECK(nx == 11 && ny == 11);
+}
+
+void test_2d_vision_and_aiming() {
+    TestGrid g(24, 16);
+    g.fill_rect(0, 14, 23, 15, mf_sax_ai::kClipSolid);  // floor
+    auto solid = [&](int x, int y) { return g.solid(x, y); };
+
+    // 1) Non-45-degree sightline (2 blocks higher, 4 blocks right): vanilla
+    //    3-ray vision missed this completely; 2D raycast spots Samus cleanly!
+    const int sax_x = 6 * 64 + 32, sax_y = 14 * 64;
+    auto v = mf_sax_ai::evaluate_vision(sax_x, sax_y, true, false,
+                                        10 * 64 + 32, 12 * 64, false, solid);
+    CHECK(v.visible && v.samus_on_right && !v.samus_below);
+
+    // 2) Solid pillar blocks line of sight completely.
+    g.fill_rect(8, 9, 8, 13, mf_sax_ai::kClipSolid);
+    v = mf_sax_ai::evaluate_vision(sax_x, sax_y, true, false,
+                                   10 * 64 + 32, 12 * 64, false, solid);
+    CHECK(!v.visible && !v.can_shoot);
+
+    // 3) Stealth behind unalerted SA-X at 5 blocks still works; close proximity
+    //    at 1.5 blocks behind triggers detection!
+    v = mf_sax_ai::evaluate_vision(14 * 64, sax_y, true, false,
+                                   9 * 64, sax_y, false, solid);
+    CHECK(!v.visible);
+    v = mf_sax_ai::evaluate_vision(14 * 64, sax_y, true, false,
+                                   12 * 64 + 32, sax_y, false, solid);
+    CHECK(v.visible && !v.samus_on_right);
+
+    // 4) Clear horizontal shot sets DIAG_AIM_NONE and can_shoot = true.
+    v = mf_sax_ai::evaluate_vision(12 * 64, sax_y, true, true,
+                                   17 * 64, sax_y, false, solid);
+    CHECK(v.visible && v.can_shoot && v.aim == mf_sax_ai::kDiagNone);
+}
+
+void test_room_platforming_brain() {
+    // 1) Turnaround when Samus jumps over SA-X's head (3 blocks behind).
+    {
+        TestGrid g(24, 14);
+        g.fill_rect(0, 12, 23, 13, mf_sax_ai::kClipSolid);
+        auto nav = mf_sax_ai::plan_room_navigation(
+            g, 12 * 64 + 32, 12 * 64, true, 9 * 64 + 32, 12 * 64);
+        CHECK(nav.reachable && nav.action == mf_sax_ai::NavAction::kTurnAround);
+    }
+
+    // 2) Drop down into a pit when Samus is below instead of jumping across!
+    {
+        TestGrid g(24, 16);
+        g.fill_rect(0, 8, 9, 8, mf_sax_ai::kClipSolid);     // upper left ledge
+        g.fill_rect(12, 8, 23, 8, mf_sax_ai::kClipSolid);   // upper right ledge
+        g.fill_rect(0, 14, 23, 15, mf_sax_ai::kClipSolid);  // lower floor
+        // SA-X approaching ledge edge x=9 facing right, Samus below at (11, 14).
+        auto nav = mf_sax_ai::plan_room_navigation(
+            g, 9 * 64 + 40, 8 * 64, true, 11 * 64 + 32, 14 * 64);
+        CHECK(nav.reachable && nav.action == mf_sax_ai::NavAction::kDropDown);
+
+        // Same ledge, but Samus is ACROSS on the upper right ledge (15, 8) -> JUMP!
+        nav = mf_sax_ai::plan_room_navigation(
+            g, 9 * 64 + 40, 8 * 64, true, 15 * 64 + 32, 8 * 64);
+        CHECK(nav.reachable && nav.action == mf_sax_ai::NavAction::kJump);
+    }
+
+    // 3) Proactive upward ledge jump on open floor (no wall directly in front!).
+    {
+        TestGrid g(24, 14);
+        g.fill_rect(0, 12, 23, 13, mf_sax_ai::kClipSolid);  // main floor
+        g.fill_rect(12, 9, 18, 9, mf_sax_ai::kClipSolid);   // elevated platform 3 blocks up
+        auto nav = mf_sax_ai::plan_room_navigation(
+            g, 10 * 64 + 32, 12 * 64, true, 15 * 64 + 32, 9 * 64);
+        CHECK(nav.reachable && nav.action == mf_sax_ai::NavAction::kJump && nav.jump_arc == 2);
+    }
+
+    // 4) Morph Ball into a 1-block-tall floor tunnel leading to Samus!
+    {
+        TestGrid g(24, 14);
+        g.fill_rect(0, 12, 23, 13, mf_sax_ai::kClipSolid);  // floor
+        g.fill_rect(10, 6, 14, 10, mf_sax_ai::kClipSolid);  // low overhang leaving y=11 open
+        auto nav = mf_sax_ai::plan_room_navigation(
+            g, 9 * 64 + 40, 12 * 64, true, 17 * 64 + 32, 12 * 64);
+        CHECK(nav.reachable && nav.action == mf_sax_ai::NavAction::kMorph);
+    }
+
+    // 5) Wall climb selects exact jump arc (5-block wall -> arc 3 high jump!).
+    {
+        TestGrid g(24, 14);
+        g.fill_rect(0, 12, 23, 13, mf_sax_ai::kClipSolid);
+        g.fill_rect(11, 7, 16, 11, mf_sax_ai::kClipSolid);  // 5-block wall
+        auto nav = mf_sax_ai::plan_room_navigation(
+            g, 10 * 64 + 32, 12 * 64, true, 14 * 64 + 32, 7 * 64);
+        CHECK(nav.reachable && nav.action == mf_sax_ai::NavAction::kJump && nav.jump_arc == 3);
+    }
+}
+
+void test_reachable_spawn_selection() {
+    // Room split by an impassable solid wall at x=12: Samus is on the left
+    // (x=3), right side (x=15..20) is sealed off. Reachable spawn picker MUST
+    // pick a spot on the reachable left side (x <= 10), never the sealed pocket!
+    TestGrid g(24, 14);
+    g.fill_rect(0, 12, 23, 13, mf_sax_ai::kClipSolid);
+    g.fill_rect(12, 0, 12, 12, mf_sax_ai::kClipSolid);
+    int bx = 0, by = 0;
+    CHECK(mf_sax_ai::choose_reachable_spawn(g, 3, 11, 6, 12345u, &bx, &by));
+    CHECK(bx >= 9 && bx <= 10 && by == 11);
+}
+
+void test_roaming_isolation_and_super_missile_combo() {
+    // Build a minimal fake ROM with Thumb push prologues at the verified SA-X
+    // hook addresses and enough space for the SA-X GFX/PAL range.
+    std::vector<uint8_t> fake_rom(0x300000u, 0);
+    auto mark_thumb_push = [&](uint32_t addr) {
+        const size_t off = addr - 0x08000000u;
+        fake_rom[off] = 0x10;
+        fake_rom[off + 1] = 0xB5;  // push {r4, lr}
+    };
+    for (uint32_t addr : {kSpriteLoadRoomSprites, kSpriteUpdate,
+                          kSaXSeeAndLocateSamus, kSaXArc,
+                          kSaXArcDelayBeforeShootingBeamInit,
+                          kSaXArcShootingBeamInit,
+                          kEventPowerBombsDownloaded, kEventEngagedSaXArc,
+                          kFadeToTrack}) {
+        mark_thumb_push(addr);
+    }
+
+    // 1) When roaming=false, mf_sax_init leaves g_enabled=false and enables
+    //    ZERO hooks — normal gameplay is 100% untouched.
+    gba_mod_disable_all_function_hooks();
+    mf_sax_init(fake_rom.data(), fake_rom.size(), false, 1, false);
+    CHECK(!g_enabled);
+    CHECK(!gba_mod_function_hook_enabled("mf-sax-vision"));
+    CHECK(!gba_mod_function_hook_enabled("mf-sax-ai"));
+    CHECK(!gba_mod_function_hook_enabled("mf-sax-frozen-aim"));
+    CHECK(!gba_mod_function_hook_enabled("mf-sax-frozen-shoot"));
+
+    // 2) Enable Roaming SA-X mode and bind an active guest bus.
+    gba::GbaBus bus;
+    bus.set_rom(fake_rom.data(), fake_rom.size());
+    gbarecomp::set_active_bus(&bus);
+    mf_sax_init(fake_rom.data(), fake_rom.size(), true, 1, false);
+    CHECK(g_enabled);
+    CHECK(gba_mod_function_hook_enabled("mf-sax-vision"));
+    CHECK(gba_mod_function_hook_enabled("mf-sax-frozen-aim"));
+    CHECK(gba_mod_function_hook_enabled("mf-sax-frozen-shoot"));
+
+    ArmCpuState cpu{};
+    cpu.R[14] = 0x08019A01u;
+    cpu.R[15] = kSaXSeeAndLocateSamus;
+
+    // 3) Scripted story SA-X (roomSlot != kMarker) MUST be completely ignored
+    //    by every hook even when Roaming SA-X mode is enabled!
+    w8(gCurrentSprite + kRoomSlot, 0x03);
+    w8(gSaXVision + 0x02, 0xAA);
+    CHECK(on_sax_vision(kSaXSeeAndLocateSamus, 1, &cpu) == 0);
+    CHECK(r8(gSaXVision + 0x02) == 0xAA);
+    CHECK(on_sax_frozen_aim(kSaXArcDelayBeforeShootingBeamInit, 1, &cpu) == 0);
+    CHECK(on_sax_frozen_shoot(kSaXArcShootingBeamInit, 1, &cpu) == 0);
+    CHECK(on_sax_ai(kSaXArc, 1, &cpu) == 0);
+
+    // 4) Roaming SA-X (roomSlot == kMarker) freezing Samus on the RIGHT faces
+    //    RIGHT (fixing stock SaXArc's left-only bug) and spawns a right-facing
+    //    Super Missile (SSPRITE_SA_X_SUPER_MISSILE = 0x01, X_FLIP set).
+    w8(gCurrentSprite + kRoomSlot, kMarker);
+    w8(gCurrentSprite + kRamSlot, 0);
+    w16(gCurrentSprite + kStatus, kStatusExists | kStatusOnScreen | kStatusDetected);  // facing left initially
+    w16(gCurrentSprite + kX, 6 * 64);
+    w16(gCurrentSprite + kY, 12 * 64);
+    w8(gCurrentSprite + kWork2, mf_sax_ai::kDiagNone);
+    w16(kSamusX, 10 * 64);  // Samus is to the RIGHT!
+    w16(kSamusY, 12 * 64);
+
+    CHECK(on_sax_frozen_aim(kSaXArcDelayBeforeShootingBeamInit, 1, &cpu) == 1);
+    CHECK((r16(gCurrentSprite + kStatus) & kStatusFacingRight) != 0);
+    CHECK(r16(gSaXData + 0x08) == kKeyRight);
+    CHECK(r8(gSaXData + 0x04) == 1);  // missilesArmed
+    CHECK(r8(gCurrentSprite + kPose) == kPoseMissileDelay);
+
+    // Clear sprite slots, then fire the Super Missile!
+    std::memset(bus.iwram_ptr() + (gSpriteData - 0x03000000u), 0, kMaxSprites * kSpriteSize);
+    CHECK(on_sax_frozen_shoot(kSaXArcShootingBeamInit, 1, &cpu) == 1);
+    CHECK(r8(gCurrentSprite + kPose) == kPoseMissileShoot);
+    CHECK((r16(gSpriteData + kStatus) & (kStatusExists | kStatusXFlip)) ==
+          (kStatusExists | kStatusXFlip));
+    CHECK(r8(gSpriteData + kSpriteId) == kSSpriteSaXSuperMissile);
+    CHECK(r8(gSpriteData + kProperties) == kSecondarySprite);
+    CHECK(r16(gSpriteData + kX) > r16(gCurrentSprite + kX));
+
+    gba_mod_disable_all_function_hooks();
+    gbarecomp::set_active_bus(nullptr);
+}
+
+}  // namespace
+
+int main() {
+    test_sector_bfs_detour_and_intercept();
+    test_2d_vision_and_aiming();
+    test_room_platforming_brain();
+    test_reachable_spawn_selection();
+    test_roaming_isolation_and_super_missile_combo();
+    std::puts("mf_sax_tests PASS");
+    return 0;
+}

@@ -37,6 +37,7 @@
 #include "mf_sax.h"
 
 #include "mf_radar.h"
+#include "mf_sax_ai.h"
 #include "mf_sprite_rows.h"
 
 #include "gba_bus.h"
@@ -55,7 +56,10 @@ namespace {
 // --- Guest layout (Metroid Fusion USA, decomp 419e87c) -----------------------
 constexpr uint32_t kSpriteLoadRoomSprites = 0x0800F96C;
 constexpr uint32_t kSpriteUpdate = 0x0800E7E8;
+constexpr uint32_t kSaXSeeAndLocateSamus = 0x080157FC;
 constexpr uint32_t kSaXArc = 0x080199A8;
+constexpr uint32_t kSaXArcDelayBeforeShootingBeamInit = 0x08019808;
+constexpr uint32_t kSaXArcShootingBeamInit = 0x08019894;
 constexpr uint32_t kSaXArcCodeBegin = 0x08018F50;  // src/sprites_AI/sa_x_arc.c
 constexpr uint32_t kSaXArcCodeEnd = 0x08019C28;
 constexpr uint32_t kEventPowerBombsDownloaded = 0x08060CC0;
@@ -69,10 +73,12 @@ constexpr uint32_t gCurrentArea = 0x0300002C;
 constexpr uint32_t gCurrentRoom = 0x0300002D;
 constexpr uint32_t gCurrentRoomEntry = 0x030000A4;  // struct RoomEntry
 constexpr uint32_t gSaXSpawnPosition = 0x030000DC;  // {u16 x, u16 y}
+constexpr uint32_t gCurrentPowerBomb = 0x03000110;  // struct PowerBomb
 constexpr uint32_t gSpriteData = 0x03000140;        // [24] x 0x38
 constexpr uint32_t gSpritesetSpriteIds = 0x03000680;
 constexpr uint32_t gSpritesetSpriteGfxSlots = 0x0300068F;
 constexpr uint32_t gCurrentSprite = 0x030006BC;
+constexpr uint32_t gSaXVision = 0x030007A7;         // struct SaXVision
 constexpr uint32_t gEscapeStatus = 0x030008D7;
 constexpr uint32_t gIsLoadingFile = 0x03000B8B;
 // 0 until the first room since entering gameplay (file load, new game, game
@@ -86,6 +92,10 @@ constexpr uint32_t gNextOamSlot = 0x030011EE;
 constexpr uint32_t gMinimapData = 0x02034800;  // this sector's whole map
 constexpr uint32_t gDemoState = 0x03001242;
 constexpr uint32_t gSamusData = 0x03001244;
+constexpr uint32_t gSaXData = 0x03001458;           // struct SaXData
+constexpr uint32_t kSamusPose = gSamusData + 0x01;
+constexpr uint32_t kSamusSpeedboost = gSamusData + 0x06;
+constexpr uint32_t kSamusNewProj = gSamusData + 0x09;
 constexpr uint32_t kSamusX = gSamusData + 0x16;
 constexpr uint32_t kSamusY = gSamusData + 0x18;
 
@@ -97,20 +107,57 @@ constexpr uint32_t kRoomMapY = gCurrentRoomEntry + 0x0F;
 // struct SpriteData field offsets.
 constexpr int kSpriteSize = 0x38;
 constexpr int kMaxSprites = 24;
-constexpr int kStatus = 0x00, kY = 0x02, kX = 0x04, kSpriteId = 0x1D,
-              kRoomSlot = 0x1E, kGfxSlot = 0x1F, kBgPriority = 0x21,
-              kDrawOrder = 0x22, kRamSlot = 0x23, kPose = 0x24,
-              kSamusCollision = 0x25, kIgnoreSamusTimer = 0x26, kWork1 = 0x2E,
-              kProperties = 0x34, kNumberOfX = 0x36;
+constexpr int kStatus = 0x00, kY = 0x02, kX = 0x04, kHealth = 0x14,
+              kSpriteId = 0x1D, kRoomSlot = 0x1E, kGfxSlot = 0x1F,
+              kPaletteRow = 0x20, kBgPriority = 0x21, kDrawOrder = 0x22,
+              kRamSlot = 0x23, kPose = 0x24, kSamusCollision = 0x25,
+              kIgnoreSamusTimer = 0x26, kSpritesetSlotProps = 0x2A,
+              kWork0 = 0x2D, kWork1 = 0x2E, kWork2 = 0x2F, kWork3 = 0x30,
+              kWork4 = 0x31, kFreezeTimer = 0x32, kProperties = 0x34,
+              kFrozenPalOffset = 0x35, kNumberOfX = 0x36;
 constexpr uint8_t kSecondarySprite = 1u << 7;  // kProperties
 constexpr uint16_t kStatusExists = 1u << 0, kStatusOnScreen = 1u << 1,
-                   kStatusNotDrawn = 1u << 2, kStatusDetected = 1u << 10,
+                   kStatusNotDrawn = 1u << 2, kStatusXFlip = 1u << 5,
+                   kStatusFacingRight = 1u << 6, kStatusDetected = 1u << 10,
                    kStatusHidden = 1u << 13;
 constexpr uint8_t kSscHurtsSamus = 2;
+constexpr uint8_t kPoseWalking = 0x02;
 constexpr uint8_t kPoseFallingInit = 0x15;
+constexpr uint8_t kPoseRunningInit = 0x17;
+constexpr uint8_t kPoseRunning = 0x18;
 constexpr uint8_t kPoseWaitingInDoor = 0x19;        // PB branch of SaXArcInit
 constexpr uint8_t kPoseWaitingInDoorChase = 0x1B;   // engaged branch
 constexpr uint8_t kPoseOpeningDoorChase = 0x1C;
+constexpr uint8_t kPoseMissileDelay = 0x2E;
+constexpr uint8_t kPoseMissileShoot = 0x30;
+constexpr uint8_t kPoseMidAirInit = 0x37;
+constexpr uint8_t kPoseMidAir = 0x38;
+constexpr uint8_t kPoseTurnChaseInit = 0x39;
+constexpr uint8_t kPoseMorphInit = 0x3B;
+constexpr uint8_t kPoseRolling = 0x3E;
+constexpr uint8_t kPoseStoppedAtPillar = 0x4A;
+constexpr uint8_t kPoseIdleAfterWeapon = 0x4C;
+constexpr uint8_t kPoseTurnAfterWeaponInit = 0x4D;
+
+// gSaXData pose constants & direction bits.
+constexpr uint8_t kSaXPoseStanding = 2;
+constexpr uint8_t kSaXPoseShooting = 3;
+constexpr uint16_t kKeyRight = 0x0010u;
+constexpr uint16_t kKeyLeft = 0x0020u;
+
+// Secondary sprite IDs for SA-X arsenal.
+constexpr uint8_t kSSpriteSaXSuperMissile = 0x01;
+constexpr uint8_t kSSpriteSaXPowerBomb = 0x44;
+
+// Samus poses used for vision/combat awareness.
+constexpr uint8_t kSamusPoseMorphBall = 13;
+constexpr uint8_t kSamusPoseRolling = 14;
+constexpr uint8_t kSamusPoseMorphMidAir = 16;
+constexpr uint8_t kSamusPoseShinespark = 36;
+constexpr uint8_t kSamusPoseFrozen = 48;
+constexpr uint8_t kSamusPoseFrozenFalling = 49;
+constexpr uint8_t kSamusPoseFrozenMorph = 50;
+constexpr uint8_t kSamusPoseFrozenMorphFalling = 51;
 
 constexpr uint8_t kSaXArcId = 0xA0;
 constexpr uint8_t kUnusedSpriteId = 0x10;  // empty spriteset entry
@@ -219,7 +266,7 @@ constexpr int kMinSpawnBlocks = 6;              // from Samus
 
 // --- Persistent state (guest EWRAM, unused padding before gNeverReformBlocks) -
 constexpr uint32_t kStateAddr = 0x02035E40;
-constexpr uint32_t kMagic = 0x32584153;  // "SAX2"
+constexpr uint32_t kMagic = 0x33584153;  // "SAX3"
 
 enum Mode : uint8_t { kNone = 0, kLingering = 1, kChasing = 2 };
 enum Spawn : uint8_t { kNoSpawn = 0, kWander = 1, kWanderQuiet = 2, kFollow = 3 };
@@ -232,6 +279,11 @@ struct State {
     uint16_t follow_wait;  // frames a following SA-X stays in the doorway
     uint16_t spawn_x, spawn_y;
     uint16_t sax_x, sax_y, samus_x, samus_y;  // last observed positions
+    uint16_t last_seen_x, last_seen_y;        // last visual/audible Samus location
+    uint16_t lost_sight_timer;                // frames since last visual/audio contact
+    uint16_t stuck_timer;                     // frames without closing distance in chase
+    uint16_t pb_cooldown;                     // frames before another Power Bomb flush
+    uint16_t last_dist;                       // previous Manhattan distance to target
     uint8_t mode;
     uint8_t area, room;    // where the SA-X is
     uint8_t rooms_ahead;   // rooms left before it caught up
@@ -243,6 +295,9 @@ struct State {
     uint8_t kill;          // remove sprites that still use rows 0-1
     uint8_t hunting;       // hunt_* holds where it is on the map
     uint8_t hunt_area, hunt_x, hunt_y;
+    uint8_t prev_hunt_x, prev_hunt_y;         // previous hunter minimap tile
+    uint8_t prev_samus_mx, prev_samus_my;     // previous Samus minimap tile
+    int8_t samus_mdx, samus_mdy;              // inferred Samus sector heading (-1..1)
     uint16_t hunt_step;    // frames to its next step
 };
 #pragma pack(pop)
@@ -398,42 +453,97 @@ struct ClipMap {
         return t ? *t : 0xFF;
     }
     bool air(int x, int y) const { return at(x, y) == kClipAir; }
+    bool solid(int x, int y) const { return at(x, y) == kClipSolid; }
     bool floor(int x, int y) const {
         const uint8_t t = at(x, y);
         return (t >= kClipSolid && t <= kClipLastSlope) || t == kClipPlatform;
     }
+    bool slope(int x, int y) const {
+        const uint8_t t = at(x, y);
+        return t > kClipSolid && t <= kClipLastSlope;
+    }
 };
 
-// Picks a spot on solid floor with room for the SA-X to stand and walk, away
-// from Samus and preferably at her height (so it is on a path she can use).
-bool pick_spawn(State& s) {
-    ClipMap m;
+bool load_clip_map(ClipMap& m) {
     m.map = r32(gClipDecomp);
     m.collisions = r32(gClipCollisions);
     m.w = r16(gClipWidth);
     m.h = r16(gClipHeight);
-    if (!ptr(m.map, 2) || !rom(m.collisions, 1) || m.w < 8 || m.h < 6 || m.w * m.h > 0x3000)
-        return false;
+    return ptr(m.map, 2) && rom(m.collisions, 1) && m.w >= 8 && m.h >= 6 &&
+           m.w * m.h <= 0x3000;
+}
+
+// Picks a reachable spot on solid floor with room for the SA-X to stand and
+// walk, away from Samus and preferably at her height.
+bool pick_spawn(State& s) {
+    ClipMap m;
+    if (!load_clip_map(m)) return false;
     const int samus_bx = r16(kSamusX) / 64, samus_by = r16(kSamusY) / 64;
-    int best = -1, bx = 0, by = 0;
-    for (int x = 2; x < m.w - 2; ++x) {
-        for (int y = 3; y < m.h - 1; ++y) {
-            if (!m.floor(x, y + 1)) continue;
-            bool clear = true;
-            for (int dx = -1; dx <= 1 && clear; ++dx)
-                for (int dy = 0; dy < 3 && clear; ++dy)
-                    clear = m.air(x + dx, y - dy);
-            if (!clear) continue;
-            const int dxb = std::abs(x - samus_bx), dyb = std::abs(y - samus_by);
-            if (dxb < kMinSpawnBlocks && dyb < kMinSpawnBlocks) continue;
-            const int score = dxb * 4 - dyb * 6 + static_cast<int>(next_random(s) % 12);
-            if (score > best) { best = score; bx = x; by = y; }
-        }
-    }
-    if (best < 0) return false;
+    int bx = 0, by = 0;
+    if (!mf_sax_ai::choose_reachable_spawn(m, samus_bx, samus_by, kMinSpawnBlocks,
+                                           next_random(s), &bx, &by))
+        return false;
     s.spawn_x = static_cast<uint16_t>(bx * 64 + 32);
     s.spawn_y = static_cast<uint16_t>(by * 64 + 64);
     return true;
+}
+
+// Matches SpriteSpawnSecondary (refs/mf/src/sprite.c:1053) using direct guest
+// RAM writes so both static-recompiled and interpreter builds behave identically.
+bool spawn_secondary_sprite(uint8_t sprite_id, uint8_t part_number, uint8_t gfx_row,
+                            uint8_t ram_slot, uint16_t y_pos, uint16_t x_pos,
+                            uint16_t status_to_add) {
+    for (int i = 0; i < kMaxSprites; ++i) {
+        const uint32_t base = gSpriteData + i * kSpriteSize;
+        if (r16(base + kStatus) & kStatusExists) continue;
+        w16(base + kStatus, static_cast<uint16_t>(
+            (kStatusExists | kStatusOnScreen | kStatusNotDrawn) | status_to_add));
+        w8(base + kProperties, kSecondarySprite);
+        w8(base + kGfxSlot, gfx_row);
+        w8(base + kSpriteId, sprite_id);
+        w16(base + kY, y_pos);
+        w16(base + kX, x_pos);
+        w8(base + kRoomSlot, part_number);
+        w8(base + kBgPriority, 2);
+        w8(base + kDrawOrder, 4);
+        w8(base + kPose, 0);
+        w16(base + kHealth, 0);
+        w8(base + kWork0, 0);
+        w8(base + kPaletteRow, 0);
+        w8(base + kFrozenPalOffset, 0);
+        w8(base + kIgnoreSamusTimer, 1);
+        w8(base + kRamSlot, ram_slot);
+        w8(base + kSpritesetSlotProps, 0xFF);
+        w8(base + kFreezeTimer, 0);
+        w8(base + kNumberOfX, 1);
+        return true;
+    }
+    return false;
+}
+
+// Matches SaXSetPose for STANDING and SHOOTING (refs/mf/src/sa_x.c:361).
+void sax_set_standing_or_shooting(uint8_t sax_pose) {
+    if (r8(gSaXData + 0x02)) {
+        w16(gSaXData + 0x08, r16(gSaXData + 0x08) ^ (kKeyRight | kKeyLeft));
+        w8(gSaXData + 0x02, 0);
+    }
+    w16(gSaXData + 0x0E, 0);  // xVelocity
+    w16(gSaXData + 0x10, 0);  // yVelocity
+    w8(gSaXData + 0x12, 0);   // animationDurationCounter
+    w8(gSaXData + 0x13, 0);   // currentAnimationFrame
+    w8(gSaXData + 0x01, sax_pose);
+}
+
+bool samus_is_morphed(uint8_t pose) {
+    return pose == kSamusPoseMorphBall || pose == kSamusPoseRolling ||
+           pose == kSamusPoseMorphMidAir || pose == kSamusPoseFrozenMorph ||
+           pose == kSamusPoseFrozenMorphFalling;
+}
+
+bool samus_is_loud() {
+    const uint8_t pose = r8(kSamusPose);
+    return r8(kSamusNewProj) != 0 || r8(kSamusSpeedboost) != 0 ||
+           pose == kSamusPoseShinespark;
 }
 
 // Frees OBJ gfx rows 0-1 (and palette rows 8-9) for the SA-X and loads its
@@ -615,36 +725,71 @@ void place_hunter(State& s) {
     s.hunt_area = r8(gCurrentArea);
     s.hunt_x = static_cast<uint8_t>(px);
     s.hunt_y = static_cast<uint8_t>(py);
+    s.prev_hunt_x = s.hunt_x;
+    s.prev_hunt_y = s.hunt_y;
+    s.prev_samus_mx = static_cast<uint8_t>(sx);
+    s.prev_samus_my = static_cast<uint8_t>(sy);
+    s.samus_mdx = 0;
+    s.samus_mdy = 0;
     s.hunt_step = static_cast<uint16_t>(g_pace->step);
     if (g_debug) std::fprintf(stderr, "[sax] hunting from %d,%d (samus %d,%d)\n", px, py, sx, sy);
 }
 
-// One screen in any direction along the map, mostly towards Samus, but never
-// into the room she is in: she meets it when she walks into its room.
+// Track Samus's minimap movement vector so the sector hunter can predict and
+// intercept her exit path rather than blindly trailing behind her.
+void update_samus_heading(State& s) {
+    int sx, sy;
+    if (!samus_tile(&sx, &sy)) return;
+    if (s.prev_samus_mx >= kMapDim || s.prev_samus_my >= kMapDim) {
+        s.prev_samus_mx = static_cast<uint8_t>(sx);
+        s.prev_samus_my = static_cast<uint8_t>(sy);
+        return;
+    }
+    const int dx = sx - static_cast<int>(s.prev_samus_mx);
+    const int dy = sy - static_cast<int>(s.prev_samus_my);
+    if (dx != 0 || dy != 0) {
+        if (std::abs(dx) + std::abs(dy) <= 3) {
+            s.samus_mdx = static_cast<int8_t>(dx > 0 ? 1 : (dx < 0 ? -1 : 0));
+            s.samus_mdy = static_cast<int8_t>(dy > 0 ? 1 : (dy < 0 ? -1 : 0));
+        } else {
+            s.samus_mdx = 0;
+            s.samus_mdy = 0;
+        }
+        s.prev_samus_mx = static_cast<uint8_t>(sx);
+        s.prev_samus_my = static_cast<uint8_t>(sy);
+    }
+}
+
+// One screen along the sector map using 32x32 BFS shortest-path navigation and
+// predictive interception, never stepping into the room Samus is currently in.
 void step_hunter(State& s) {
     int sx, sy;
     if (!samus_tile(&sx, &sy)) return;
     const Rect here = room_rect();
-    static constexpr int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
-    int options[4], count = 0, best = -1, best_d = 1 << 20;
-    const uint32_t tie = next_random(s);
-    for (int i = 0; i < 4; ++i) {
-        const int k = static_cast<int>((i + tie) & 3);
-        const int x = s.hunt_x + kDirs[k][0], y = s.hunt_y + kDirs[k][1];
-        if (!is_room_tile(x, y) || here.contains(x, y)) continue;
-        options[count++] = k;
-        const int d = std::abs(x - sx) + std::abs(y - sy);
-        if (d < best_d) { best_d = d; best = k; }
+    const mf_sax_ai::MapRect samus_room{here.x, here.y, here.w, here.h};
+    int nx = s.hunt_x, ny = s.hunt_y;
+    if (!mf_sax_ai::choose_sector_step(
+            s.hunt_x, s.hunt_y, s.prev_hunt_x, s.prev_hunt_y,
+            sx, sy, s.samus_mdx, s.samus_mdy, samus_room,
+            static_cast<int>(g_pace->bias), next_random(s),
+            [](int x, int y) { return is_room_tile(x, y); }, &nx, &ny))
+        return;
+    if (nx != s.hunt_x || ny != s.hunt_y) {
+        s.prev_hunt_x = s.hunt_x;
+        s.prev_hunt_y = s.hunt_y;
+        s.hunt_x = static_cast<uint8_t>(nx);
+        s.hunt_y = static_cast<uint8_t>(ny);
+        if (g_debug)
+            std::fprintf(stderr, "[sax] hunter step -> %d,%d (samus %d,%d heading %d,%d)\n",
+                         nx, ny, sx, sy, s.samus_mdx, s.samus_mdy);
     }
-    if (!count) return;
-    const int k = next_random(s) % 100 < g_pace->bias ? best : options[next_random(s) % count];
-    s.hunt_x = static_cast<uint8_t>(s.hunt_x + kDirs[k][0]);
-    s.hunt_y = static_cast<uint8_t>(s.hunt_y + kDirs[k][1]);
 }
 
 // Once a frame while the SA-X is between encounters.
 void tick_hunter(State& s) {
-    if (!g_roaming || s.mode != kNone || s.timer || r8(gEscapeStatus)) return;
+    if (!g_roaming || r8(gEscapeStatus)) return;
+    update_samus_heading(s);
+    if (s.mode != kNone || s.timer) return;
     const uint8_t area = r8(gCurrentArea);
     if (!s.hunting || s.hunt_area != area) {
         place_hunter(s);
@@ -657,6 +802,19 @@ void tick_hunter(State& s) {
     s.hunt_step = static_cast<uint16_t>(g_pace->step);
     step_hunter(s);
 }
+
+// Host-side cache for in-room navigation BFS (recomputed deterministically from
+// guest ClipMap + positions, so save-state loads / rewind always stay consistent).
+struct NavCache {
+    uint32_t clip_map = 0;
+    uint8_t area = 0xFF, room = 0xFF;
+    int sax_bx = -1, sax_by = -1;
+    int tgt_bx = -1, tgt_by = -1;
+    bool facing_right = false;
+    uint16_t frame = 0xFFFF;
+    mf_sax_ai::NavDecision decision{};
+    bool valid = false;
+} g_nav_cache;
 
 // --- Hooks ------------------------------------------------------------------------
 int on_room_load(uint32_t, int, ArmCpuState*) {
@@ -683,6 +841,7 @@ int on_room_load(uint32_t, int, ArmCpuState*) {
     s.present = 0;
     s.spawn = kNoSpawn;
     s.kill = 0;
+    g_nav_cache = {};
     const bool escape = r8(gEscapeStatus) != 0;
     const bool same_room = area == s.prev_area && room == s.prev_room;
     uint8_t plan = kNoSpawn;
@@ -732,6 +891,11 @@ int on_room_load(uint32_t, int, ArmCpuState*) {
         s.kill = kill ? 1 : 0;
         s.area = area;
         s.room = room;
+        s.last_seen_x = r16(kSamusX);
+        s.last_seen_y = r16(kSamusY);
+        s.lost_sight_timer = 0;
+        s.stuck_timer = 0;
+        s.last_dist = 0xFFFF;
         if (plan == kFollow) {
             s.mode = kChasing;
             s.waiting = 1;
@@ -758,17 +922,125 @@ int on_room_load(uint32_t, int, ArmCpuState*) {
     return 0;
 }
 
+// True 2D raycast vision, close proximity awareness, sound detection, and clean
+// firing-lane aim selection for the roaming SA-X only. Scripted SA-X encounters
+// have roomSlot != kMarker and fall straight through to stock code.
+int on_sax_vision(uint32_t, int, ArmCpuState* cpu) {
+    if (!g_enabled || !cpu || r8(gCurrentSprite + kRoomSlot) != kMarker) return 0;
+    ClipMap m;
+    if (!load_clip_map(m)) return 0;
+    const uint16_t status = r16(gCurrentSprite + kStatus);
+    const bool facing_right = (status & kStatusFacingRight) != 0;
+    const bool alert = (status & kStatusDetected) != 0;
+    const int sax_x = r16(gCurrentSprite + kX);
+    const int sax_y = r16(gCurrentSprite + kY);
+    const int samus_x = r16(kSamusX);
+    const int samus_y = r16(kSamusY);
+    const bool morphed = samus_is_morphed(r8(kSamusPose));
+
+    const auto vis = mf_sax_ai::evaluate_vision(
+        sax_x, sax_y, facing_right, alert, samus_x, samus_y, morphed,
+        [&](int bx, int by) { return m.solid(bx, by); });
+
+    // Hearing: weapon fire, speed booster, or shinespark within 11 blocks reveals
+    // Samus's location even through walls.
+    const bool heard = samus_is_loud() &&
+                       std::abs(samus_x - sax_x) <= 11 * 64 &&
+                       std::abs(samus_y - sax_y) <= 10 * 64;
+
+    State s{};
+    if (load(s)) {
+        if (vis.visible || heard) {
+            s.last_seen_x = static_cast<uint16_t>(samus_x);
+            s.last_seen_y = static_cast<uint16_t>(samus_y);
+            s.lost_sight_timer = 0;
+        } else if (alert && s.lost_sight_timer < 6000) {
+            ++s.lost_sight_timer;
+        }
+        save(s);
+    }
+
+    // Populate gSaXVision:
+    // - While wandering (!alert), inYRange=1 on any visual contact so SA-X spots
+    //   Samus across the full sight cone and begins chasing immediately.
+    // - While chasing (alert), inYRange=1 only when a clean firing lane exists so
+    //   SA-X keeps running/platforming instead of shooting into solid walls.
+    w8(gSaXVision + 0x00, vis.aim);
+    w8(gSaXVision + 0x01, vis.samus_on_right ? 1 : 0);
+    w8(gSaXVision + 0x02, (alert ? vis.can_shoot : vis.visible) ? 1 : 0);
+    w8(gSaXVision + 0x03, vis.samus_below ? 1 : 0);
+    w8(gSaXVision + 0x04, vis.samus_on_right ? 1 : 0);
+    w8(gSaXVision + 0x05, vis.far_x ? 1 : 0);
+
+    cpu->R[15] = cpu->R[14] & ~1u;
+    return 1;
+}
+
+// Replaces SaXArcDelayBeforeShootingBeamInit for our roaming SA-X so freezing
+// Samus on EITHER side locks on with a real Super Missile (fixing stock SaXArc's
+// hardcoded left-only beam loop).
+int on_sax_frozen_aim(uint32_t, int, ArmCpuState* cpu) {
+    if (!g_enabled || !cpu || r8(gCurrentSprite + kRoomSlot) != kMarker) return 0;
+    const bool on_right = r16(kSamusX) >= r16(gCurrentSprite + kX);
+    uint16_t status = r16(gCurrentSprite + kStatus);
+    if (on_right) status |= kStatusFacingRight;
+    else status &= static_cast<uint16_t>(~kStatusFacingRight);
+    w16(gCurrentSprite + kStatus, status);
+    w16(gSaXData + 0x08, on_right ? kKeyRight : kKeyLeft);
+
+    const uint8_t aim = r8(gCurrentSprite + kWork2);
+    w8(gSaXData + 0x03, aim <= mf_sax_ai::kDiagDown ? aim : mf_sax_ai::kDiagNone);
+    w8(gSaXData + 0x04, 1);  // missilesArmed = TRUE
+    w8(gCurrentSprite + kPose, kPoseMissileDelay);
+    w8(gCurrentSprite + kWork1, 22);  // crisp Super Missile lock-on telegraph
+    sax_set_standing_or_shooting(kSaXPoseStanding);
+
+    cpu->R[15] = cpu->R[14] & ~1u;
+    return 1;
+}
+
+// Replaces SaXArcShootingBeamInit for our roaming SA-X: fires an authentic
+// directional SA-X Super Missile (left OR right, horizontal or diagonal).
+int on_sax_frozen_shoot(uint32_t, int, ArmCpuState* cpu) {
+    if (!g_enabled || !cpu || r8(gCurrentSprite + kRoomSlot) != kMarker) return 0;
+    const uint16_t status = r16(gCurrentSprite + kStatus);
+    const bool facing_right = (status & kStatusFacingRight) != 0;
+    const uint8_t aim = r8(gCurrentSprite + kWork2);
+    const uint16_t sx = r16(gCurrentSprite + kX);
+    const uint16_t sy = r16(gCurrentSprite + kY);
+    const uint8_t ram_slot = r8(gCurrentSprite + kRamSlot);
+
+    const uint16_t mx = facing_right ? static_cast<uint16_t>(sx + 68)
+                                     : static_cast<uint16_t>(sx - 68);
+    uint16_t my = static_cast<uint16_t>(sy - 80);  // BLOCK + QUARTER
+    if (aim == mf_sax_ai::kDiagUp) my = static_cast<uint16_t>(sy - 136);
+    else if (aim == mf_sax_ai::kDiagDown) my = static_cast<uint16_t>(sy - 48);
+
+    spawn_secondary_sprite(kSSpriteSaXSuperMissile,
+                           aim <= mf_sax_ai::kDiagDown ? aim : mf_sax_ai::kDiagNone,
+                           0, ram_slot, my, mx, facing_right ? kStatusXFlip : 0);
+
+    w8(gCurrentSprite + kPose, kPoseMissileShoot);
+    w8(gSaXData + 0x04, 1);  // missilesArmed = TRUE
+    sax_set_standing_or_shooting(kSaXPoseShooting);
+
+    cpu->R[15] = cpu->R[14] & ~1u;
+    return 1;
+}
+
 int on_sax_ai(uint32_t, int, ArmCpuState*) {
     if (!g_enabled || r8(gCurrentSprite + kRoomSlot) != kMarker) return 0;
     State s{};
     if (!load(s)) return 0;
-    const uint8_t pose = r8(gCurrentSprite + kPose);
+    uint8_t pose = r8(gCurrentSprite + kPose);
     uint16_t status = r16(gCurrentSprite + kStatus);
 
     if (s.kill) {
         kill_conflicting_sprites();
         s.kill = 0;
     }
+    if (s.pb_cooldown) --s.pb_cooldown;
+
     if ((s.spawn == kWander || s.spawn == kWanderQuiet) && pose == kPoseWaitingInDoor) {
         // SaXArcInit parked it hidden in the entry door; drop it in at its spot.
         w16(gCurrentSprite + kY, s.spawn_y);
@@ -777,6 +1049,7 @@ int on_sax_ai(uint32_t, int, ArmCpuState*) {
         w16(gCurrentSprite + kStatus, status);
         w8(gCurrentSprite + kSamusCollision, kSscHurtsSamus);
         w8(gCurrentSprite + kPose, kPoseFallingInit);
+        pose = kPoseFallingInit;
         if (s.spawn == kWander) {
             queue_fade_to_track(10, kMusicSaXAppearance, 8);
             s.music = 1;
@@ -801,14 +1074,178 @@ int on_sax_ai(uint32_t, int, ArmCpuState*) {
         s.waiting = 1;
     }
 
+    const uint16_t sax_x = r16(gCurrentSprite + kX);
+    const uint16_t sax_y = r16(gCurrentSprite + kY);
+    const uint16_t samus_x = r16(kSamusX);
+    const uint16_t samus_y = r16(kSamusY);
+    const bool facing_right = (status & kStatusFacingRight) != 0;
+
+    // 1) Crisp patrol pauses (0.5s scan instead of 2s freeze at walls / sounds).
+    if ((pose == kPoseStoppedAtPillar || pose == kPoseIdleAfterWeapon) &&
+        r8(gCurrentSprite + kWork1) > 30) {
+        w8(gCurrentSprite + kWork1, 30);
+    }
+
+    // 2) Enhanced sound reaction while wandering: whip around on loud movement
+    //    (speed booster, shinespark) as well as weapon fire behind SA-X.
+    if (pose == kPoseWalking && !(status & kStatusDetected) && samus_is_loud()) {
+        const bool samus_on_right = samus_x >= sax_x;
+        const bool in_earshot = std::abs(int(samus_x) - int(sax_x)) <= 11 * 64 &&
+                                std::abs(int(samus_y) - int(sax_y)) <= 8 * 64;
+        if (in_earshot && samus_on_right != facing_right) {
+            w8(gCurrentSprite + kPose, kPoseTurnAfterWeaponInit);
+            pose = kPoseTurnAfterWeaponInit;
+        }
+    }
+
+    // 3) Clean recovery after Super Missile shot (both left and right).
+    if (pose == kPoseMissileShoot && r8(gSaXData + 0x01) == kSaXPoseStanding) {
+        const bool samus_on_right = samus_x >= sax_x;
+        w8(gCurrentSprite + kPose,
+           (samus_on_right == facing_right) ? kPoseRunningInit : kPoseTurnChaseInit);
+        pose = r8(gCurrentSprite + kPose);
+    }
+
+    // 4) In-room 2D platforming & pursuit brain during active chase.
+    if (!s.waiting && (status & kStatusDetected)) {
+        ClipMap m;
+        if (load_clip_map(m)) {
+            // Track Samus directly while recently seen/heard, or pursue her last
+            // known position while searching (and re-acquire once reaching it).
+            uint16_t tx = samus_x, ty = samus_y;
+            if (s.lost_sight_timer >= 180 && s.last_seen_x && s.last_seen_y) {
+                const int d_last = std::abs(int(s.last_seen_x) - int(sax_x)) +
+                                   std::abs(int(s.last_seen_y) - int(sax_y));
+                if (d_last > 2 * 64) {
+                    tx = s.last_seen_x;
+                    ty = s.last_seen_y;
+                } else {
+                    // Reached last known spot — sweep toward Samus's current zone.
+                    s.last_seen_x = samus_x;
+                    s.last_seen_y = samus_y;
+                    s.lost_sight_timer = 0;
+                }
+            }
+
+            // Track stuck/progress timer for anti-camp Power Bomb flush.
+            const uint16_t cur_dist = static_cast<uint16_t>(std::min<int>(
+                0xFFFF, std::abs(int(samus_x) - int(sax_x)) +
+                        std::abs(int(samus_y) - int(sax_y))));
+            if (cur_dist + 16 < s.last_dist) {
+                s.last_dist = cur_dist;
+                s.stuck_timer = 0;
+            } else if (pose == kPoseRunning || pose == kPoseMidAir || pose == kPoseRolling) {
+                if (s.stuck_timer < 600) ++s.stuck_timer;
+            }
+
+            if (pose == kPoseRunning) {
+                const int sax_bx = std::clamp(int(sax_x) / 64, 0, m.w - 1);
+                const int sax_by = std::clamp((int(sax_y) - 1) / 64, 0, m.h - 1);
+                const int tgt_bx = std::clamp(int(tx) / 64, 0, m.w - 1);
+                const int tgt_by = std::clamp((int(ty) - 1) / 64, 0, m.h - 1);
+                const uint16_t fc = r16(gFrameCounter16);
+                const uint8_t cur_area = r8(gCurrentArea), cur_room = r8(gCurrentRoom);
+                const bool cache_hit = g_nav_cache.valid && g_nav_cache.clip_map == m.map &&
+                                       g_nav_cache.area == cur_area && g_nav_cache.room == cur_room &&
+                                       g_nav_cache.sax_bx == sax_bx && g_nav_cache.sax_by == sax_by &&
+                                       g_nav_cache.tgt_bx == tgt_bx && g_nav_cache.tgt_by == tgt_by &&
+                                       g_nav_cache.facing_right == facing_right &&
+                                       static_cast<uint16_t>(fc - g_nav_cache.frame) < 4u;
+                mf_sax_ai::NavDecision nav = cache_hit
+                    ? g_nav_cache.decision
+                    : mf_sax_ai::plan_room_navigation(m, sax_x, sax_y, facing_right, tx, ty);
+                if (!cache_hit) {
+                    g_nav_cache = {m.map, cur_area, cur_room, sax_bx, sax_by, tgt_bx, tgt_by,
+                                   facing_right, fc, nav, true};
+                }
+
+                // On slopes, let stock slope alignment run except for turnarounds.
+                const bool on_slope = m.slope(sax_bx, sax_by + 1) || m.slope(sax_bx, sax_by);
+                const bool samus_frozen = r8(kSamusPose) >= kSamusPoseFrozen &&
+                                          r8(kSamusPose) <= kSamusPoseFrozenMorphFalling;
+                if (!samus_frozen) {
+                    if (nav.action == mf_sax_ai::NavAction::kTurnAround) {
+                        w8(gCurrentSprite + kPose, kPoseTurnChaseInit);
+                        pose = kPoseTurnChaseInit;
+                    } else if (!on_slope && nav.action == mf_sax_ai::NavAction::kMorph) {
+                        w8(gCurrentSprite + kPose, kPoseMorphInit);
+                        pose = kPoseMorphInit;
+                    } else if (!on_slope && nav.action == mf_sax_ai::NavAction::kDropDown) {
+                        const int dir = facing_right ? 1 : -1;
+                        const int next_bx = std::clamp(sax_bx + dir, 0, m.w - 1);
+                        if (m.air(next_bx, sax_by) && !m.floor(next_bx, sax_by + 1)) {
+                            const uint16_t drop_x = static_cast<uint16_t>(
+                                next_bx * 64 + (facing_right ? 14 : 50));
+                            w16(gCurrentSprite + kX, drop_x);
+                            w8(gCurrentSprite + kPose, kPoseFallingInit);
+                            pose = kPoseFallingInit;
+                        }
+                    } else if (!on_slope && nav.action == mf_sax_ai::NavAction::kJump) {
+                        w8(gCurrentSprite + kWork2, nav.jump_arc);
+                        if (nav.jump_arc == 3 && r8(gCurrentSprite + kWork3) < 8)
+                            w8(gCurrentSprite + kWork3, 8);
+                        w8(gCurrentSprite + kPose, kPoseMidAirInit);
+                        pose = kPoseMidAirInit;
+                    }
+                }
+
+                // Anti-camp Power Bomb flush when Samus hides in an unreachable
+                // alcove/tunnel nearby and SA-X cannot reach her for 3.5 seconds.
+                const bool near_blocked =
+                    (!nav.reachable || s.stuck_timer >= 210) && s.stuck_timer >= 150 &&
+                    std::abs(int(samus_x) - int(sax_x)) <= 6 * 64 &&
+                    std::abs(int(samus_y) - int(sax_y)) <= 5 * 64 &&
+                    s.pb_cooldown == 0 && r8(gCurrentPowerBomb) == 0;
+                if (near_blocked) {
+                    if (spawn_secondary_sprite(kSSpriteSaXPowerBomb, 0, 0,
+                                               r8(gCurrentSprite + kRamSlot),
+                                               sax_y, sax_x, 0)) {
+                        s.pb_cooldown = 15 * 60;
+                        s.stuck_timer = 0;
+                        if (g_debug) std::fprintf(stderr, "[sax] anti-camp Power Bomb flush!\n");
+                    }
+                }
+            } else if (pose == kPoseMidAir && r8(gCurrentSprite + kWork0) == 0) {
+                // Gentle mid-air landing precision: if descending past target_x
+                // onto a ledge, trim overshoot slightly so SA-X lands cleanly.
+                if (r8(gCurrentSprite + kWork4) >= 16) {
+                    const int dx = int(tx) - int(sax_x);
+                    const bool overshot = (facing_right && dx < -24) || (!facing_right && dx > 24);
+                    if (overshot) {
+                        const int nudge = facing_right ? -4 : 4;
+                        const int nx = int(sax_x) + nudge;
+                        const int nbx = std::clamp(nx / 64, 0, m.w - 1);
+                        const int nby = std::clamp((int(sax_y) - 32) / 64, 0, m.h - 1);
+                        if (!m.solid(nbx, nby)) w16(gCurrentSprite + kX, static_cast<uint16_t>(nx));
+                    }
+                }
+            } else if (pose == kPoseRolling) {
+                // Keep Morph Ball rolling toward Samus inside tunnels rather than
+                // rolling away if she doubles back.
+                const int dx = int(tx) - int(sax_x);
+                const bool behind = (facing_right && dx < -48) || (!facing_right && dx > 48);
+                if (behind) {
+                    const int back_bx = std::clamp((int(sax_x) + (facing_right ? -32 : 32)) / 64,
+                                                   0, m.w - 1);
+                    const int by = std::clamp((int(sax_y) - 32) / 64, 0, m.h - 1);
+                    if (m.air(back_bx, by)) {
+                        status ^= kStatusFacingRight;
+                        w16(gCurrentSprite + kStatus, status);
+                        w16(gSaXData + 0x08, (status & kStatusFacingRight) ? kKeyRight : kKeyLeft);
+                    }
+                }
+            }
+        }
+    }
+
     if (s.waiting || (status & kStatusDetected)) {
         s.mode = kChasing;
         s.music = 1;
     }
     s.sax_x = r16(gCurrentSprite + kX);
     s.sax_y = r16(gCurrentSprite + kY);
-    s.samus_x = r16(kSamusX);
-    s.samus_y = r16(kSamusY);
+    s.samus_x = samus_x;
+    s.samus_y = samus_y;
     map_tile_of(s.sax_x, s.sax_y, &s.hunt_x, &s.hunt_y);
     s.hunt_area = r8(gCurrentArea);
     s.hunting = 1;
@@ -932,9 +1369,13 @@ void mf_sax_init(const std::uint8_t* rom_bytes, std::size_t size, bool roaming,
     g_calls.clear();
     g_in_call = false;
     g_skip_frame_hook = false;
+    g_nav_cache = {};
     if (!roaming) return;
     if (const char* d = std::getenv("MF_SAX_DEBUG")) g_debug = d[0] == '1';
-    const uint32_t entries[] = {kSpriteLoadRoomSprites, kSpriteUpdate, kSaXArc,
+    const uint32_t entries[] = {kSpriteLoadRoomSprites, kSpriteUpdate,
+                                kSaXSeeAndLocateSamus, kSaXArc,
+                                kSaXArcDelayBeforeShootingBeamInit,
+                                kSaXArcShootingBeamInit,
                                 kEventPowerBombsDownloaded, kEventEngagedSaXArc,
                                 kFadeToTrack};
     for (uint32_t addr : entries) {
@@ -947,12 +1388,16 @@ void mf_sax_init(const std::uint8_t* rom_bytes, std::size_t size, bool roaming,
     if (size < kSaXPal + kSaXRows * kPalRowBytes - 0x08000000u) return;
     gba_mod_register_function_entry_plugin("mf-sax-room-load", kSpriteLoadRoomSprites, 1, &on_room_load);
     gba_mod_register_function_entry_plugin("mf-sax-frame", kSpriteUpdate, 1, &on_sprite_update);
+    gba_mod_register_function_entry_plugin("mf-sax-vision", kSaXSeeAndLocateSamus, 1, &on_sax_vision);
     gba_mod_register_function_entry_plugin("mf-sax-ai", kSaXArc, 1, &on_sax_ai);
+    gba_mod_register_function_entry_plugin("mf-sax-frozen-aim", kSaXArcDelayBeforeShootingBeamInit, 1, &on_sax_frozen_aim);
+    gba_mod_register_function_entry_plugin("mf-sax-frozen-shoot", kSaXArcShootingBeamInit, 1, &on_sax_frozen_shoot);
     gba_mod_register_function_entry_plugin("mf-sax-event-pb", kEventPowerBombsDownloaded, 1, &on_event_power_bombs);
     gba_mod_register_function_entry_plugin("mf-sax-event-arc", kEventEngagedSaXArc, 1, &on_event_engaged_arc);
     gba_mod_register_function_entry_plugin("mf-sax-return", kReturnTrap, 1, &on_return_trap);
-    for (const char* id : {"mf-sax-room-load", "mf-sax-frame", "mf-sax-ai", "mf-sax-event-pb",
-                           "mf-sax-event-arc", "mf-sax-return"})
+    for (const char* id : {"mf-sax-room-load", "mf-sax-frame", "mf-sax-vision",
+                           "mf-sax-ai", "mf-sax-frozen-aim", "mf-sax-frozen-shoot",
+                           "mf-sax-event-pb", "mf-sax-event-arc", "mf-sax-return"})
         gba_mod_set_function_hook_enabled(id, 1);
     mf_radar_set_source(kMfRadarSaX, monitor ? &danger : nullptr);
     g_enabled = true;

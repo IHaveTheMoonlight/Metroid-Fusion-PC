@@ -277,6 +277,21 @@ mode = "thumb"
 note = "EventCheckOn_EngagedSaXArc: answered for the roaming SA-X only"
 
 [[mod_function_hook]]
+addr = 0x080157FC
+mode = "thumb"
+note = "SaXSeeAndLocateSamus: 2D raycast line-of-sight and tactical aiming for the roaming SA-X only"
+
+[[mod_function_hook]]
+addr = 0x08019808
+mode = "thumb"
+note = "SaXArcDelayBeforeShootingBeamInit: directional Super Missile lock-on for the roaming SA-X only"
+
+[[mod_function_hook]]
+addr = 0x08019894
+mode = "thumb"
+note = "SaXArcShootingBeamInit: directional Super Missile fire for the roaming SA-X only"
+
+[[mod_function_hook]]
 addr = 0x08020284
 mode = "thumb"
 note = "Gunship: fast save loading skips the beam-down wait right after spawning"
