@@ -36,6 +36,7 @@
 
 #include "mf_sax.h"
 
+#include "mf_difficulty.h"
 #include "mf_radar.h"
 #include "mf_sax_ai.h"
 #include "mf_sprite_rows.h"
@@ -69,6 +70,71 @@ constexpr uint32_t kFadeToTrack = 0x0800372C;  // unk_372c(timer, track, priorit
 // Return trap for host-initiated guest calls: an address inside the cartridge
 // header logo, which the game never executes.
 constexpr uint32_t kReturnTrap = 0x08000010;
+
+// --- Fighting it (the SA-X boss's rules) ---------------------------------------
+// The game's projectile code singles out PSPRITE_SA_X_BOSS: charged Wave Beam
+// shots (9 damage per beam) and Screw Attack / Speed Booster contact (10, and
+// Samus bounces off) are what damage it. Its weakness is only "can be frozen",
+// so uncharged shots and missiles bounce off (with the Ice Beam they freeze it).
+// The Ice Beam would make charged shots freeze it too, so for our SA-X a charged
+// shot reads as a beam weakness and keeps hurting it (see on_get_weakness). While the projectile hit checks and the
+// contact hit run, our SA-X briefly carries the boss's ID, so the game's own
+// code applies the boss's damage, debris and sounds; a second trap returns to
+// the caller and puts the ID back. (Randomizer seeds rewrite the per-beam hit
+// functions, but not the hit check that calls them.)
+constexpr uint32_t kProjectileCheckHittingSprite = 0x08082888;
+constexpr uint32_t kContactDamageHitSprite = 0x08083474;
+constexpr uint32_t kHitReturnTrap = 0x08000080;  // header logo, like kReturnTrap
+// SaXBoss (its AI): runs the knockback, kneeling and the start of the
+// transformation, the parts of the boss's AI that SaXArc does not have.
+constexpr uint32_t kSaXBoss = 0x0801B250;
+constexpr uint8_t kSaXBossId = 0xC0;
+constexpr uint32_t kPrimarySpriteStats = 0x082E4D4C;   // u16[7] per sprite: health first
+constexpr uint32_t kSpriteGfxPointers = 0x0879A5D8;    // sSpritesGraphicsPointers
+constexpr uint32_t kSpritePalPointers = 0x0879A8D4;    // sSpritesPalettePointers
+constexpr uint8_t kIceBeamCoreXId = 0xC2;              // the SA-X's own core-X
+constexpr uint32_t kCoreXIdleOam = 0x0832AF80;         // sBeamCoreXAbilityOam_Idle
+constexpr uint16_t kBossHealthFallback = 350;
+constexpr uint32_t gBossWork2 = 0x030007F3, gBossWork3 = 0x030007F4;
+constexpr uint32_t gWrittenToMosaicH = 0x0300120C;
+constexpr uint32_t gEquipment = 0x03001310;
+constexpr uint32_t kBeamStatus = gEquipment + 0x0A;
+constexpr uint8_t kBeamWave = 1u << 3;
+constexpr uint8_t kBeamIce = 1u << 4;
+// GetSpriteWeakness: the same in the cartridge and randomizer seeds.
+constexpr uint32_t kGetSpriteWeakness = 0x08083044;
+constexpr uint16_t kWeaknessBeam = 0x02;  // WEAKNESS_BEAM_BOMBS
+// gProjectileData: 16 x 0x20. The hit check wants status bits 0x11 set and
+// reads y, x and the hitbox below. Types 5-9 are the charged beams (each
+// uncharged type + 5).
+constexpr uint32_t gProjectileData = 0x03000960;
+constexpr int kProjectileCount = 16, kProjectileSize = 0x20;
+constexpr int kProjStatus = 0x00, kProjY = 0x08, kProjX = 0x0A, kProjType = 0x0F,
+              kProjHitboxTop = 0x16, kProjHitboxBottom = 0x18, kProjHitboxLeft = 0x1A,
+              kProjHitboxRight = 0x1C;
+constexpr uint8_t kProjCanHit = 0x11;
+constexpr uint8_t kProjChargedFirst = 5, kProjChargedLast = 9;
+// SaXBoss poses: knockback (0x4F/0x50), falling back down (0x43/0x44), the
+// jump it picks on landing (0x45-0x4A), kneeling (0x51/0x52) and the
+// transformation (0x53).
+constexpr uint8_t kBossPoseKnockbackInit = 0x4F, kBossPoseKnockback = 0x50,
+                  kBossPoseKnockbackFallInit = 0x43, kBossPoseKnockbackFall = 0x44,
+                  kBossPoseJumpFirst = 0x45, kBossPoseJumpLast = 0x4A,
+                  kBossPoseKneelInit = 0x51, kBossPoseKneel = 0x52,
+                  kBossPoseTransformInit = 0x53;
+// SaXBoss's kneel (pose 0x52) counts down work1, then starts the SA-X's melt
+// into its monster form and counts down work2. We stop it as work1 runs out
+// and hold the kneel (work1 0, work2 high) while it turns into its core-X the
+// way the monster does: SaXMonsterDying's mosaic, with the graphics swapped
+// while the mosaic is at its coarsest.
+// sSaXMonsterDyingMosaicValues, indexed by a counter that runs down from 44.
+constexpr uint8_t kMorphMosaic[45] = {
+    0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+    0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+    0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00};
+constexpr int kMorphStart = 44;  // first index used
+constexpr int kMorphSwap = 15;   // the coarsest mosaic: the core-X replaces it here
+constexpr int kKillsToRetire = 9;  // after this many it stops hunting the file
 
 constexpr uint32_t gCurrentArea = 0x0300002C;
 constexpr uint32_t gCurrentRoom = 0x0300002D;
@@ -117,7 +183,15 @@ constexpr int kStatus = 0x00, kY = 0x02, kX = 0x04, kHealth = 0x14,
               kWork0 = 0x2D, kWork1 = 0x2E, kWork2 = 0x2F, kWork3 = 0x30,
               kWork4 = 0x31, kFreezeTimer = 0x32, kProperties = 0x34,
               kFrozenPalOffset = 0x35, kNumberOfX = 0x36;
+constexpr int kHitboxTop = 0x0A, kHitboxBottom = 0x0C, kHitboxLeft = 0x0E,
+              kHitboxRight = 0x10, kAnimFrame = 0x16, kOamPointer = 0x18,
+              kAnimCounter = 0x1C, kDrawDistanceTop = 0x27, kDrawDistanceBottom = 0x28,
+              kDrawDistanceSides = 0x29, kIsft = 0x2C;
 constexpr uint8_t kSecondarySprite = 1u << 7;  // kProperties
+constexpr uint8_t kImmuneToProjectiles = 1u << 6;  // kProperties
+// Bit values as the game's code uses them (the decomp's SPRITE_STATUS_*).
+constexpr uint16_t kStatusMosaic = 1u << 5, kStatusXFlipBit = 1u << 6,
+                   kStatusIgnoreProjectiles = 1u << 15;
 constexpr uint16_t kStatusExists = 1u << 0, kStatusOnScreen = 1u << 1,
                    kStatusNotDrawn = 1u << 2, kStatusXFlip = 1u << 5,
                    kStatusFacingRight = 1u << 6, kStatusDetected = 1u << 10,
@@ -314,9 +388,28 @@ struct State {
     uint8_t turn_cooldown;                    // frames before another BFS turnaround
     uint8_t elev_dir;                         // 1=arriving up, 2=arriving down
     uint16_t hunt_step;    // frames to its next step
+    // Fighting it. Added after the fields above, so older save states read
+    // these as zero: full health, not fighting, no kills.
+    uint16_t hp;           // health it keeps while it follows you (0 = full)
+    uint8_t kills;         // this file's kills (the save file's copy wins)
+    uint8_t fight;         // Fight
+    uint16_t core_timer;   // frames into the mosaic, then since it became its core-X
+    uint8_t core_bob;      // index into kCoreFloatY
+    uint8_t core_left;     // the core-X flies left
+    uint8_t boss_saved;    // gBossWork2/3 are saved below while SaXBoss runs
+    uint8_t boss_work2, boss_work3;
 };
 #pragma pack(pop)
-static_assert(sizeof(State) <= 0x80, "state must fit the free EWRAM gap");
+// mf_infection.cpp's state starts at 0x02035EA0.
+static_assert(sizeof(State) <= 0x60, "state must fit the free EWRAM gap");
+
+enum Fight : uint8_t {
+    kFightNone = 0,
+    kFightKnockback = 1,  // SaXBoss runs it: knocked back and falling
+    kFightDying = 2,      // SaXBoss runs it: kneeling, then transforming
+    kFightMorph = 3,      // SaXBoss runs it held in the kneel: mosaic into the core-X
+    kFightCore = 4,       // its core-X flies away
+};
 
 bool g_enabled = false;
 bool g_roaming = false;  // random rooms (the "Roaming SA-X" option)
@@ -358,6 +451,7 @@ uint32_t r32(uint32_t a) {
 }
 void w8(uint32_t a, uint8_t v) { if (uint8_t* p = ptr(a)) *p = v; }
 void w16(uint32_t a, uint16_t v) { if (uint8_t* p = ptr(a, 2)) std::memcpy(p, &v, 2); }
+void w32(uint32_t a, uint32_t v) { if (uint8_t* p = ptr(a, 4)) std::memcpy(p, &v, 4); }
 
 bool load(State& s) {
     const uint8_t* p = ptr(kStateAddr, sizeof(State));
@@ -392,6 +486,47 @@ void lose(State& s) {
     s.rooms_ahead = 0;
     s.timer = g_debug ? 0 : random_between(s, g_pace->cool_min, g_pace->cool_max);
     s.hunting = 0;  // it starts again from far away
+    s.hp = 0;       // and at full health
+    s.fight = kFightNone;
+}
+
+// --- Fighting it ------------------------------------------------------------------
+bool g_fight_ok = false;   // the projectile / SaXBoss code is where we expect it
+bool g_core_ok = false;    // the core-X graphics and animation are too
+uint16_t g_boss_health = kBossHealthFallback;
+uint32_t g_core_gfx = 0, g_core_pal = 0;
+
+// The boss's health; Easy halves it, as the difficulty does for the boss.
+uint16_t full_health() {
+    uint16_t h = g_boss_health;
+    if (mf_difficulty_current() == kMfEasy) h = static_cast<uint16_t>(h / 2);
+    return h ? h : 1;
+}
+
+// Kills on this file: the save file's copy when there is one.
+int kills(State& s) {
+    const int stored = mf_file_sax_kills();
+    if (stored >= 0) s.kills = static_cast<uint8_t>(stored);
+    return s.kills;
+}
+bool retired(State& s) { return kills(s) >= kKillsToRetire; }
+
+// On the retail game it stays away until the story has shown it: the Main
+// Deck elevator cutscene where the SA-X first appears.
+constexpr uint32_t gEventCounter = 0x03000B87;
+constexpr uint8_t kEventSaXElevatorCutsceneEnds = 0x0D;  // EVENT_SA_X_ELEVATOR_CUTSCENE_ENDS
+bool g_story_gate = false;
+bool story_ready() { return !g_story_gate || r8(gEventCounter) >= kEventSaXElevatorCutsceneEnds; }
+
+// Not hunting this file: before that cutscene, or after nine kills.
+bool dormant(State& s) { return !story_ready() || retired(s); }
+
+void add_kill(State& s) {
+    const int k = std::min(kills(s) + 1, 15);
+    s.kills = static_cast<uint8_t>(k);
+    mf_file_set_sax_kills(k);
+    std::fprintf(stderr, "roaming SA-X: defeated (%d of %d)%s\n", k, kKillsToRetire,
+                 k >= kKillsToRetire ? "; it stops hunting this file" : "");
 }
 
 // --- Host-initiated guest calls -------------------------------------------------
@@ -861,7 +996,7 @@ void step_hunter(State& s) {
 
 // Once a frame while the SA-X is between encounters.
 void tick_hunter(State& s) {
-    if (!g_roaming || r8(gEscapeStatus)) return;
+    if (!g_roaming || r8(gEscapeStatus) || dormant(s)) return;
     update_samus_heading(s);
     if (s.mode != kNone || s.timer) return;
     const uint8_t area = r8(gCurrentArea);
@@ -890,13 +1025,239 @@ struct NavCache {
     bool valid = false;
 } g_nav_cache;
 
+// --- The fight, frame by frame ----------------------------------------------------
+// sIceBeamAbilityFloatingYMovement: the bob of the SA-X's core-X as it flees.
+constexpr int8_t kCoreFloatY[64] = {
+    0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2,
+    1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, -1, -1, -1, -1, -2, -2, -2, -2,
+    -3, -3, -3, -3, -3, -3, -3, -3, -2, -2, -2, -2, -1, -1, -1, -1, 0, 0, 0, 0};
+constexpr uint16_t kCoreHover = 40;   // it hangs there this long, blinking
+constexpr uint16_t kCoreFlee = 180;   // then flies off (BeamCoreXFlee's 3 seconds)
+
+bool is_boss_ai_pose(uint8_t pose) {
+    return pose == kBossPoseKnockbackInit || pose == kBossPoseKnockback ||
+           pose == kBossPoseKnockbackFallInit || pose == kBossPoseKnockbackFall ||
+           pose == kBossPoseKneelInit || pose == kBossPoseKneel;
+}
+
+// Back from SaXBoss: give gBossWork2/3 back (a boss in the room may use them)
+// and end the low-health mosaic, which SaXArc would not keep running.
+void end_boss_ai(State& s) {
+    if (s.boss_saved) {
+        w8(gBossWork2, s.boss_work2);
+        w8(gBossWork3, s.boss_work3);
+        s.boss_saved = 0;
+    }
+    if (r8(gSaXData + 0x06)) {
+        w8(gSaXData + 0x06, 0);
+        w16(gWrittenToMosaicH, 0);
+    }
+}
+
+void hide_sax_body() {
+    w8(gSaXData + 0x00, 0);  // SA_X_SCREEN_FLAG_NOT_PRESENT: no body, no gfx DMA
+    w8(gSaXData + 0x06, 0);
+    w16(gSaXSpawnPosition, 0xFFFF);
+    w16(gSaXSpawnPosition + 2, 0xFFFF);
+}
+
+// Done with it: the sprite goes, and the hunt starts over after a cooldown.
+void remove_sax(State& s) {
+    w16(gCurrentSprite + kStatus, 0);
+    hide_sax_body();
+    s.present = 0;
+    s.waiting = 0;
+    s.spawn = kNoSpawn;
+    lose(s);
+}
+
+// The transformation is over: like the SA-X boss, it turns into its blue
+// core-X, which flies away and cannot be absorbed.
+void start_core(State& s) {
+    const uint32_t me = gCurrentSprite;
+    hide_sax_body();
+    if (s.music) {
+        queue_fade_to_track(60, r16(kRoomMusicTrack), 0);
+        s.music = 0;
+    }
+    s.mode = kNone;
+    const uint8_t* gfx = g_core_ok ? rom(g_core_gfx, kSaXRows * kRowBytes) : nullptr;
+    const uint8_t* pal = g_core_ok ? rom(g_core_pal, kPalRowBytes) : nullptr;
+    uint8_t* vram = ptr(kObjGfxRows, kSaXRows * kRowBytes);
+    uint8_t* palram = ptr(kObjPalRows, kPalRowBytes);
+    if (!gfx || !pal || !vram || !palram) {
+        remove_sax(s);
+        return;
+    }
+    // Its rows hold the core-X now, so its shots go too.
+    const uint8_t ram_slot = r8(me + kRamSlot);
+    for (int i = 0; i < kMaxSprites; ++i) {
+        const uint32_t base = gSpriteData + i * kSpriteSize;
+        if ((r16(base + kStatus) & kStatusExists) && (r8(base + kProperties) & kSecondarySprite) &&
+            r8(base + kRamSlot) == ram_slot)
+            w16(base + kStatus, 0);
+    }
+    // The idle frames it uses (all but the last) are in the core-X sheet's
+    // first two rows, palette row 0: the SA-X's own rows 0-1 and row 8.
+    std::memcpy(vram, gfx, kSaXRows * kRowBytes);
+    std::memcpy(palram, pal, kPalRowBytes);
+
+    uint16_t status = r16(me + kStatus);
+    status &= static_cast<uint16_t>(~(kStatusNotDrawn | kStatusHidden | kStatusMosaic |
+                                      kStatusXFlipBit));
+    status |= kStatusIgnoreProjectiles;
+    w16(me + kStatus, status);
+    w16(me + kY, static_cast<uint16_t>(r16(me + kY) - 80));  // up to its chest
+    w32(me + kOamPointer, kCoreXIdleOam);
+    w16(me + kAnimFrame, 0);
+    w8(me + kAnimCounter, 0);
+    w8(me + kSamusCollision, 0);
+    w8(me + kIgnoreSamusTimer, 1);
+    w8(me + kPaletteRow, 0);
+    w8(me + kFreezeTimer, 0);
+    w8(me + kIsft, 0);
+    w8(me + kDrawOrder, 5);
+    w8(me + kDrawDistanceTop, 16);
+    w8(me + kDrawDistanceBottom, 16);
+    w8(me + kDrawDistanceSides, 16);
+    w16(me + kHitboxTop, static_cast<uint16_t>(-32));
+    w16(me + kHitboxBottom, 32);
+    w16(me + kHitboxLeft, static_cast<uint16_t>(-32));
+    w16(me + kHitboxRight, 32);
+    s.fight = kFightCore;
+    s.core_timer = 0;
+    s.core_bob = 0;
+    s.core_left = r16(kSamusX) > r16(me + kX) ? 1 : 0;  // away from Samus
+}
+
+void core_frame(State& s) {
+    const uint32_t me = gCurrentSprite;
+    hide_sax_body();
+    ++s.core_timer;
+    w8(me + kSamusCollision, 0);
+    w8(me + kIgnoreSamusTimer, 1);
+    uint16_t status = r16(me + kStatus);
+    if ((s.core_timer & 3) == 0) status ^= kStatusNotDrawn;  // blinking, like BeamCoreXFlee
+    // The rest of the mosaic, on the core-X.
+    if (s.core_timer <= kMorphSwap) {
+        w16(gWrittenToMosaicH, kMorphMosaic[kMorphSwap - s.core_timer]);
+        status = s.core_timer < kMorphSwap ? (status | kStatusMosaic)
+                                           : (status & static_cast<uint16_t>(~kStatusMosaic));
+    }
+    w16(me + kStatus, status);
+    int y = r16(me + kY) + kCoreFloatY[s.core_bob];
+    s.core_bob = static_cast<uint8_t>((s.core_bob + 1) % 64);
+    if (s.core_timer > kCoreHover) {
+        const int x = r16(me + kX) + (s.core_left ? -8 : 8);
+        w16(me + kX, static_cast<uint16_t>(std::clamp(x, 0, 0xFFFF)));
+        y -= 2;  // and up, out of reach
+    }
+    w16(me + kY, static_cast<uint16_t>(std::clamp(y, 0, 0xFFFF)));
+    // The last idle frame's tiles are outside the two rows: loop the first seven.
+    const uint8_t frame = static_cast<uint8_t>(r16(me + kAnimFrame));
+    if (frame >= 7 || (frame == 6 && r8(me + kAnimCounter) >= 6)) {
+        w16(me + kAnimFrame, 0);
+        w8(me + kAnimCounter, 0);
+    }
+    if (s.core_timer >= kCoreHover + kCoreFlee) remove_sax(s);
+}
+
+// One frame of the fight, before SaXArc runs. Returns 1 when it took the call
+// (SaXBoss runs instead, or the core-X is flying).
+int fight_frame(State& s, ArmCpuState* cpu, uint8_t& pose, uint16_t status) {
+    const uint32_t me = gCurrentSprite;
+    if (s.fight == kFightCore) {
+        core_frame(s);
+        save(s);
+        cpu->R[15] = cpu->R[14] & ~1u;
+        return 1;
+    }
+    if (!g_fight_ok) return 0;
+
+    // The boss's health for this encounter (SaXInit gave it the ARC SA-X's).
+    const uint16_t full = full_health();
+    uint16_t hp = r16(me + kHealth);
+    if (hp > full) {
+        hp = s.hp && s.hp <= full ? s.hp : full;
+        w16(me + kHealth, hp);
+    }
+
+    if (s.fight == kFightKnockback && pose >= kBossPoseJumpFirst && pose <= kBossPoseJumpLast) {
+        // Landed from the knockback: back to the chase instead of the boss's jump.
+        end_boss_ai(s);
+        w8(me + kProperties, static_cast<uint8_t>(r8(me + kProperties) & ~kImmuneToProjectiles));
+        w8(me + kPose, kPoseRunningInit);
+        pose = kPoseRunningInit;
+        s.fight = kFightNone;
+        s.hp = hp;
+        return 0;
+    }
+    if (s.fight == kFightDying &&
+        ((pose == kBossPoseKneel && r8(me + kWork1) == 1) || pose == kBossPoseTransformInit)) {
+        // The melt into the monster would start now: turn into the core-X instead.
+        s.fight = kFightMorph;
+        s.core_timer = 0;
+    }
+    if (s.fight == kFightMorph) {
+        const int index = kMorphStart - s.core_timer;
+        if (index <= kMorphSwap) {
+            end_boss_ai(s);
+            start_core(s);
+            if (s.fight == kFightCore)
+                w16(me + kStatus, static_cast<uint16_t>(r16(me + kStatus) | kStatusMosaic));
+            w16(gWrittenToMosaicH, kMorphMosaic[kMorphSwap]);
+            save(s);
+            cpu->R[15] = cpu->R[14] & ~1u;
+            return 1;
+        }
+        ++s.core_timer;
+        w16(gWrittenToMosaicH, kMorphMosaic[index]);
+        w16(me + kStatus, static_cast<uint16_t>(r16(me + kStatus) | kStatusMosaic));
+        w8(gSaXData + 0x06, 1);  // the body's own mosaic flag
+        // Held in the kneel, so SaXBoss keeps drawing it and never starts the melt.
+        w8(me + kPose, kBossPoseKneel);
+        pose = kBossPoseKneel;
+        w8(me + kWork1, 0);
+        w8(me + kWork2, 0x10);
+        save(s);
+        cpu->R[15] = kSaXBoss;
+        return 1;
+    }
+    const bool boss_pose = is_boss_ai_pose(pose);
+    if (s.fight == kFightKnockback && !boss_pose) {
+        // Frozen when hit, so no knockback came of it.
+        end_boss_ai(s);
+        s.fight = kFightNone;
+    }
+    if (pose == kBossPoseKneelInit && s.fight != kFightDying) {
+        s.fight = kFightDying;
+        s.hp = 0;
+        add_kill(s);
+    }
+    const bool hit = (r8(me + kIsft) & 0x7F) == 0x10 && hp < full && !(status & kStatusHidden);
+    if (boss_pose || hit || s.fight == kFightDying) {
+        if (s.fight == kFightNone) s.fight = kFightKnockback;
+        if (!s.boss_saved) {
+            s.boss_saved = 1;
+            s.boss_work2 = r8(gBossWork2);
+            s.boss_work3 = r8(gBossWork3);
+        }
+        if (hp) s.hp = hp;
+        save(s);
+        cpu->R[15] = kSaXBoss;  // returns to SpriteUpdate like SaXArc would
+        return 1;
+    }
+    if (hp) s.hp = hp;
+    return 0;
+}
+
 // --- Hooks ------------------------------------------------------------------------
 int on_room_load(uint32_t, int, ArmCpuState*) {
     if (!g_enabled) return 0;
     State s{};
     const bool valid = load(s);
     const uint8_t area = r8(gCurrentArea), room = r8(gCurrentRoom);
-    const bool was_present = valid && s.present;
+    bool was_present = valid && s.present;
 
     if (r8(gIsLoadingFile) || !r8(gFirstRoomLoaded) || r8(gDemoState)) {
         reset(s, g_debug ? 0 : g_pace->grace);
@@ -910,6 +1271,34 @@ int on_room_load(uint32_t, int, ArmCpuState*) {
         reset(s, g_debug ? 0 : g_pace->grace);
         s.prev_area = 0xFF;
         s.prev_room = 0xFF;
+    }
+
+    if (s.fight != kFightNone) {
+        // Beaten (kneeling, or its core-X): it does not follow or come back
+        // here. Knocked back but alive: it follows with the health it has.
+        if (s.fight != kFightKnockback) {
+            if (s.fight >= kFightMorph) w16(gWrittenToMosaicH, 0);  // mid-mosaic
+            lose(s);
+            was_present = false;
+        }
+        s.fight = kFightNone;
+        s.boss_saved = 0;
+    }
+    if (dormant(s)) {
+        // Not met yet in the story, or nine kills on this file: no SA-X.
+        s.mode = kNone;
+        s.present = 0;
+        s.spawn = kNoSpawn;
+        s.waiting = 0;
+        s.hunting = 0;
+        if (s.music) {
+            queue_fade_to_track(30, r16(kRoomMusicTrack), 0);
+            s.music = 0;
+        }
+        s.prev_area = area;
+        s.prev_room = room;
+        save(s);
+        return 0;
     }
 
     s.present = 0;
@@ -1148,8 +1537,8 @@ int on_sax_frozen_shoot(uint32_t, int, ArmCpuState* cpu) {
     return 1;
 }
 
-int on_sax_ai(uint32_t, int, ArmCpuState*) {
-    if (!g_enabled || r8(gCurrentSprite + kRoomSlot) != kMarker) return 0;
+int on_sax_ai(uint32_t, int, ArmCpuState* cpu) {
+    if (!g_enabled || !cpu || r8(gCurrentSprite + kRoomSlot) != kMarker) return 0;
     State s{};
     if (!load(s)) return 0;
     uint8_t pose = r8(gCurrentSprite + kPose);
@@ -1159,6 +1548,7 @@ int on_sax_ai(uint32_t, int, ArmCpuState*) {
         kill_conflicting_sprites();
         s.kill = 0;
     }
+    if (fight_frame(s, cpu, pose, status)) return 1;
     if (s.pb_cooldown) --s.pb_cooldown;
     if (s.turn_cooldown) --s.turn_cooldown;
 
@@ -1540,6 +1930,7 @@ int on_sprite_update(uint32_t, int, ArmCpuState* cpu) {
             if (s.timer) --s.timer;
             if (!s.timer) {
                 s.mode = kNone;
+                s.hp = 0;  // it rests, and comes back at full health
                 s.timer = random_between(s, g_pace->rest_min, g_pace->rest_max);
             }
         }
@@ -1569,6 +1960,108 @@ int on_return_trap(uint32_t, int, ArmCpuState* cpu) {
     return 1;
 }
 
+// The projectile hit checks and contact hits run with our SA-X carrying the
+// boss's sprite ID, so the game's own code deals the boss's damage. The call
+// is re-entered with a return trap that puts the ID back.
+struct HitCall {
+    bool active = false;
+    uint32_t lr = 0;
+    uint8_t slot = 0;
+    uint16_t health = 0;
+} g_hit;
+
+// Our SA-X's slot when it can be hurt now, else -1.
+int fightable_slot(int slot) {
+    if (slot < 0 || slot >= kMaxSprites) return -1;
+    const uint32_t base = gSpriteData + slot * kSpriteSize;
+    if (!(r16(base + kStatus) & kStatusExists) || r8(base + kRoomSlot) != kMarker ||
+        r8(base + kSpriteId) != kSaXArcId || (r8(base + kProperties) & kSecondarySprite))
+        return -1;
+    if (!(r8(kBeamStatus) & kBeamWave)) return -1;  // the boss is fought with the charged Wave Beam
+    State s{};
+    if (!load(s) || s.fight >= kFightDying) return -1;
+    return slot;
+}
+
+int run_as_boss(uint32_t addr, ArmCpuState* cpu, int slot) {
+    g_hit.active = true;
+    g_hit.lr = cpu->R[14];
+    g_hit.slot = static_cast<uint8_t>(slot);
+    g_hit.health = r16(gSpriteData + slot * kSpriteSize + kHealth);
+    w8(gSpriteData + slot * kSpriteSize + kSpriteId, kSaXBossId);
+    cpu->R[14] = kHitReturnTrap | 1u;
+    cpu->R[15] = addr;  // run it again; the hooks decline while active
+    return 1;
+}
+
+// ProjectileCheckHittingSprite: every projectile against every sprite.
+int on_check_hitting(uint32_t addr, int, ArmCpuState* cpu) {
+    if (!g_enabled || !g_fight_ok || !cpu || g_hit.active) return 0;
+    for (int i = 0; i < kMaxSprites; ++i) {
+        const uint32_t base = gSpriteData + i * kSpriteSize;
+        if ((r16(base + kStatus) & kStatusExists) && r8(base + kRoomSlot) == kMarker) {
+            const int slot = fightable_slot(i);
+            return slot < 0 ? 0 : run_as_boss(addr, cpu, slot);
+        }
+    }
+    return 0;
+}
+
+// ProjectileContactDamageHitSprite(slot, y, x): Screw Attack and the like.
+int on_contact_hit(uint32_t addr, int, ArmCpuState* cpu) {
+    if (!g_enabled || !g_fight_ok || !cpu || g_hit.active) return 0;
+    const int slot = fightable_slot(static_cast<int>(cpu->R[0] & 0xFFu));
+    return slot < 0 ? 0 : run_as_boss(addr, cpu, slot);
+}
+
+int on_hit_return(uint32_t, int, ArmCpuState* cpu) {
+    if (!g_hit.active || !cpu) return 0;
+    const uint32_t base = gSpriteData + g_hit.slot * kSpriteSize;
+    if (r8(base + kSpriteId) == kSaXBossId) w8(base + kSpriteId, kSaXArcId);
+    if (g_debug && r16(base + kHealth) != g_hit.health)
+        std::fprintf(stderr, "[sax] hit: health %u -> %u\n", g_hit.health, r16(base + kHealth));
+    cpu->R[15] = g_hit.lr & ~1u;
+    g_hit.active = false;
+    return 1;
+}
+
+// A charged beam shot (one of the five charged projectile types) overlapping
+// sprite `base`'s hitbox.
+bool charged_shot_touching(uint32_t base) {
+    const int sy = r16(base + kY), sx = r16(base + kX);
+    const int top = sy + static_cast<int16_t>(r16(base + kHitboxTop));
+    const int bottom = sy + static_cast<int16_t>(r16(base + kHitboxBottom));
+    const int left = sx + static_cast<int16_t>(r16(base + kHitboxLeft));
+    const int right = sx + static_cast<int16_t>(r16(base + kHitboxRight));
+    for (int i = 0; i < kProjectileCount; ++i) {
+        const uint32_t p = gProjectileData + i * kProjectileSize;
+        if ((r8(p + kProjStatus) & kProjCanHit) != kProjCanHit) continue;
+        const uint8_t type = r8(p + kProjType);
+        if (type < kProjChargedFirst || type > kProjChargedLast) continue;
+        const int py = r16(p + kProjY), px = r16(p + kProjX);
+        if (py + static_cast<int16_t>(r16(p + kProjHitboxBottom)) < top ||
+            py + static_cast<int16_t>(r16(p + kProjHitboxTop)) > bottom ||
+            px + static_cast<int16_t>(r16(p + kProjHitboxRight)) < left ||
+            px + static_cast<int16_t>(r16(p + kProjHitboxLeft)) > right)
+            continue;
+        return true;
+    }
+    return false;
+}
+
+// GetSpriteWeakness(slot). With the Ice Beam, the beam hit code freezes the
+// boss instead of reaching its charged-shot damage. For our SA-X, a charged
+// shot counts as an ordinary beam weakness, so the Ice Beam path deals the
+// shot's damage and does not freeze it; uncharged shots still freeze it.
+int on_get_weakness(uint32_t, int, ArmCpuState* cpu) {
+    if (!g_hit.active || !cpu || (cpu->R[0] & 0xFFu) != g_hit.slot) return 0;
+    if (!(r8(kBeamStatus) & kBeamIce)) return 0;
+    if (!charged_shot_touching(gSpriteData + g_hit.slot * kSpriteSize)) return 0;
+    cpu->R[0] = kWeaknessBeam;
+    cpu->R[15] = cpu->R[14] & ~1u;
+    return 1;
+}
+
 // --- Radar source -----------------------------------------------------------------
 // Our SA-X's sprite in this room, if any.
 int sax_sprite() {
@@ -1581,11 +2074,17 @@ int sax_sprite() {
 
 float danger_now(float held);
 float g_last_danger = 0;
-float danger() { return g_last_danger = danger_now(g_last_danger); }
+float danger() {
+    const float v = danger_now(g_last_danger);
+    g_last_danger = std::max(v, 0.0f);
+    return v;
+}
 
 float danger_now(float held) {
     State s{};
-    if (!load(s) || r8(gEscapeStatus)) return 0;
+    if (!load(s)) return 0;
+    if (dormant(s)) return -1;  // not met yet, or it gave up on this file: no monitor
+    if (r8(gEscapeStatus) || s.fight >= kFightDying) return 0;
     if (s.present) {
         const int i = sax_sprite();
         if (i >= 0) {
@@ -1610,11 +2109,66 @@ bool is_thumb_push(const std::uint8_t* rom_bytes, std::size_t size, uint32_t add
     return (rom_bytes[off + 1] & 0xFE) == 0xB4;  // push {..} / push {.., lr}
 }
 
+uint32_t rom_u32_at(const std::uint8_t* rom_bytes, std::size_t size, uint32_t addr) {
+    const std::size_t off = addr - 0x08000000u;
+    if (addr < 0x08000000u || off + 4 > size) return 0;
+    return rom_bytes[off] | rom_bytes[off + 1] << 8 | rom_bytes[off + 2] << 16 |
+           static_cast<uint32_t>(rom_bytes[off + 3]) << 24;
+}
+uint16_t rom_u16_at(const std::uint8_t* rom_bytes, std::size_t size, uint32_t addr) {
+    const std::size_t off = addr - 0x08000000u;
+    if (addr < 0x08000000u || off + 2 > size) return 0;
+    return static_cast<uint16_t>(rom_bytes[off] | rom_bytes[off + 1] << 8);
+}
+
+// Fighting it needs the boss's code where the USA game has it; its core-X
+// needs the sprite tables and the core-X idle animation.
+void init_fight(const std::uint8_t* rom_bytes, std::size_t size) {
+    g_hit = {};
+    g_fight_ok = g_core_ok = false;
+    g_boss_health = kBossHealthFallback;
+    for (uint32_t addr : {kProjectileCheckHittingSprite, kContactDamageHitSprite, kSaXBoss,
+                          kGetSpriteWeakness}) {
+        if (!is_thumb_push(rom_bytes, size, addr)) {
+            std::fprintf(stderr, "roaming SA-X: can't be fought in this ROM (0x%08X)\n",
+                         static_cast<unsigned>(addr));
+            return;
+        }
+    }
+    constexpr uint32_t kStatsSize = 7 * 2;
+    if (rom_u16_at(rom_bytes, size, kPrimarySpriteStats + kSaXArcId * kStatsSize) == 64000) {
+        const uint16_t h = rom_u16_at(rom_bytes, size, kPrimarySpriteStats + kSaXBossId * kStatsSize);
+        if (h) g_boss_health = h;
+    }
+    // sSpritesGraphicsPointers / sSpritesPalettePointers start at sprite 0x10.
+    const uint32_t arc_gfx = rom_u32_at(rom_bytes, size, kSpriteGfxPointers + (kSaXArcId - 0x10) * 4);
+    const uint32_t arc_pal = rom_u32_at(rom_bytes, size, kSpritePalPointers + (kSaXArcId - 0x10) * 4);
+    g_core_gfx = rom_u32_at(rom_bytes, size, kSpriteGfxPointers + (kIceBeamCoreXId - 0x10) * 4);
+    g_core_pal = rom_u32_at(rom_bytes, size, kSpritePalPointers + (kIceBeamCoreXId - 0x10) * 4);
+    // sBeamCoreXAbilityOam_Idle: eight {frame, timer 6} entries; frame 0 has 4 parts.
+    const uint32_t frame0 = rom_u32_at(rom_bytes, size, kCoreXIdleOam);
+    g_core_ok = arc_gfx == kSaXGfx && arc_pal == kSaXPal &&
+                g_core_gfx >= 0x08000000u && g_core_gfx - 0x08000000u + kSaXRows * kRowBytes <= size &&
+                g_core_pal >= 0x08000000u && g_core_pal - 0x08000000u + kPalRowBytes <= size &&
+                (rom_u16_at(rom_bytes, size, kCoreXIdleOam + 4) & 0xFF) == 6 &&
+                rom_u16_at(rom_bytes, size, frame0) == 4 &&
+                rom_u16_at(rom_bytes, size, frame0 + 6) == 0x8208;
+    gba_mod_register_function_entry_plugin("mf-sax-hit", kProjectileCheckHittingSprite, 1, &on_check_hitting);
+    gba_mod_register_function_entry_plugin("mf-sax-hit", kContactDamageHitSprite, 1, &on_contact_hit);
+    gba_mod_register_function_entry_plugin("mf-sax-hit", kHitReturnTrap, 1, &on_hit_return);
+    gba_mod_register_function_entry_plugin("mf-sax-hit", kGetSpriteWeakness, 1, &on_get_weakness);
+    gba_mod_set_function_hook_enabled("mf-sax-hit", 1);
+    g_fight_ok = true;
+    std::fprintf(stderr, "roaming SA-X: charged Wave Beam fights it (%u health)%s\n", g_boss_health,
+                 g_core_ok ? "" : "; no core-X graphics, it just disappears");
+}
+
 }  // namespace
 
 void mf_sax_init(const std::uint8_t* rom_bytes, std::size_t size, bool roaming,
-                 int frequency, bool monitor) {
+                 int frequency, bool monitor, bool story_gate) {
     g_enabled = false;
+    g_story_gate = story_gate;
     g_roaming = roaming;
     g_pace = &kPaces[std::clamp(frequency, 0, 3)];
     g_last_danger = 0;
@@ -1653,9 +2207,11 @@ void mf_sax_init(const std::uint8_t* rom_bytes, std::size_t size, bool roaming,
                            "mf-sax-frozen-shoot", "mf-sax-event-pb", "mf-sax-event-arc",
                            "mf-sax-return"})
         gba_mod_set_function_hook_enabled(id, 1);
+    init_fight(rom_bytes, size);
     mf_radar_set_source(kMfRadarSaX, monitor ? &danger : nullptr);
     g_enabled = true;
     static const char* const kNames[4] = {"rare", "normal", "frequent", "relentless"};
-    std::fprintf(stderr, "roaming SA-X: enabled (%s, heart monitor %s)\n",
-                 kNames[std::clamp(frequency, 0, 3)], monitor ? "on" : "off");
+    std::fprintf(stderr, "roaming SA-X: enabled (%s, heart monitor %s%s)\n",
+                 kNames[std::clamp(frequency, 0, 3)], monitor ? "on" : "off",
+                 story_gate ? ", after the elevator cutscene" : "");
 }

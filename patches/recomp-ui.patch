@@ -1,5 +1,5 @@
 diff --git a/src/common/backends/imgui/launcher_imgui.cpp b/src/common/backends/imgui/launcher_imgui.cpp
-index b041502..4b7a018 100644
+index b041502..ba9fdc2 100644
 --- a/src/common/backends/imgui/launcher_imgui.cpp
 +++ b/src/common/backends/imgui/launcher_imgui.cpp
 @@ -28,6 +28,17 @@
@@ -939,7 +939,7 @@ index b041502..4b7a018 100644
  
      // Pad-mode selector: only when the game supports pad modes AND the mode
      // is user-selectable (not locked to a single mode).
-@@ -3424,2318 +4071,3335 @@ void draw_controllers_row(LauncherModel* m, const LauncherTheme& th) {
+@@ -3424,2318 +4071,3351 @@ void draw_controllers_row(LauncherModel* m, const LauncherTheme& th) {
      }
  }
  
@@ -1168,7 +1168,59 @@ index b041502..4b7a018 100644
 -                begin_container("dash_l", ImVec2(px(400), 0), ImGuiChildFlags_AutoResizeY);
 -                game_p->draw(m, &th);
 -                end_container();
--            }
++// Custom Sprites window state shared by its tabs.
++static char g_sprite_pack_msg[192] = {};
++static bool g_sprite_reload = true;   // re-read palettes and poses
++
++static ImU32 bgr555_col(uint16_t w, float alpha = 1.0f) {
++    const int r = (w & 31), g = (w >> 5) & 31, b = (w >> 10) & 31;
++    return IM_COL32((r << 3) | (r >> 2), (g << 3) | (g >> 2), (b << 3) | (b >> 2),
++                    (int)(255 * alpha));
++}
++
++// "Suit colours" tab: pick a suit, recolour its 15 palette entries, and see
++// Samus facing forward, facing right and as the Morph Ball with the edited
++// colours.
++static void draw_suit_palette_editor(LauncherModel* m, const LauncherTheme& th) {
++    const RecompLauncherCSprites* sp = m->sprites;
++    constexpr int kMaxBanks = 8, kPoses = 3;
++    static uint16_t edit[kMaxBanks][16], saved[kMaxBanks][16];
++    static int suit = 0, hover = -1, pick = -1;
++    static char msg[192] = {};
++    static bool msg_ok = true;
++    static std::vector<unsigned char> pose_px[kPoses];
++    static int pose_w[kPoses] = {}, pose_h[kPoses] = {}, pose_k[kPoses] = {};
++    static std::string pose_rom;
++    const int banks = std::min(sp->palette_count, kMaxBanks);
++    const char* rom = launcher_model_effective_rom_path(m);
++    if (g_sprite_reload) {
++        for (int b = 0; b < banks; ++b) {
++            sp->palette_get(sp->ctx, b, edit[b]);
++            std::memcpy(saved[b], edit[b], sizeof(saved[b]));
++        }
++        pose_rom = "\x01";   // force the poses to redraw
++        msg[0] = 0;
++        g_sprite_reload = false;
++    }
++    if (suit >= banks) suit = 0;
++    const std::string rom_now = rom ? rom : "";
++    if (pose_rom != rom_now) {
++        pose_rom = rom_now;
++        for (int i = 0; i < kPoses; ++i) {
++            // Room for a 4x full-body frame.
++            pose_px[i].assign(384 * 384, 0);
++            pose_w[i] = pose_h[i] = 0;
++            pose_k[i] = 1;
++            bool ok = false;
++            if (i < sp->pose_count && !rom_now.empty()) {
++                if (sp->pose_pixels_scaled)
++                    ok = sp->pose_pixels_scaled(sp->ctx, rom_now.c_str(), i, pose_px[i].data(),
++                                                pose_px[i].size(), &pose_w[i], &pose_h[i],
++                                                &pose_k[i]) != 0;
++                else if (sp->pose_pixels)
++                    ok = sp->pose_pixels(sp->ctx, rom_now.c_str(), i, pose_px[i].data(),
++                                         pose_px[i].size(), &pose_w[i], &pose_h[i]) != 0;
+             }
 -            if (game_p && ctrl_p) ImGui::SameLine(0, gap);
 -            if (ctrl_p) {
 -                if (many_players) {
@@ -1214,51 +1266,10 @@ index b041502..4b7a018 100644
 -                    if (save_p) {
 -                        ImGui::Dummy(ImVec2(0, gap));
 -                        save_p->draw(m, &th);
-+// Custom Sprites window state shared by its tabs.
-+static char g_sprite_pack_msg[192] = {};
-+static bool g_sprite_reload = true;   // re-read palettes and poses
-+
-+static ImU32 bgr555_col(uint16_t w, float alpha = 1.0f) {
-+    const int r = (w & 31), g = (w >> 5) & 31, b = (w >> 10) & 31;
-+    return IM_COL32((r << 3) | (r >> 2), (g << 3) | (g >> 2), (b << 3) | (b >> 2),
-+                    (int)(255 * alpha));
-+}
-+
-+// "Suit colours" tab: pick a suit, recolour its 15 palette entries, and see
-+// Samus facing forward, facing right and as the Morph Ball with the edited
-+// colours.
-+static void draw_suit_palette_editor(LauncherModel* m, const LauncherTheme& th) {
-+    const RecompLauncherCSprites* sp = m->sprites;
-+    constexpr int kMaxBanks = 8, kPoses = 3;
-+    static uint16_t edit[kMaxBanks][16], saved[kMaxBanks][16];
-+    static int suit = 0, hover = -1, pick = -1;
-+    static char msg[192] = {};
-+    static bool msg_ok = true;
-+    static std::vector<unsigned char> pose_px[kPoses];
-+    static int pose_w[kPoses] = {}, pose_h[kPoses] = {};
-+    static std::string pose_rom;
-+    const int banks = std::min(sp->palette_count, kMaxBanks);
-+    const char* rom = launcher_model_effective_rom_path(m);
-+    if (g_sprite_reload) {
-+        for (int b = 0; b < banks; ++b) {
-+            sp->palette_get(sp->ctx, b, edit[b]);
-+            std::memcpy(saved[b], edit[b], sizeof(saved[b]));
-+        }
-+        pose_rom = "\x01";   // force the poses to redraw
-+        msg[0] = 0;
-+        g_sprite_reload = false;
-+    }
-+    if (suit >= banks) suit = 0;
-+    const std::string rom_now = rom ? rom : "";
-+    if (pose_rom != rom_now) {
-+        pose_rom = rom_now;
-+        for (int i = 0; i < kPoses; ++i) {
-+            pose_px[i].assign(96 * 96, 0);
-+            pose_w[i] = pose_h[i] = 0;
-+            if (i >= sp->pose_count || !sp->pose_pixels || rom_now.empty() ||
-+                !sp->pose_pixels(sp->ctx, rom_now.c_str(), i, pose_px[i].data(),
-+                                 pose_px[i].size(), &pose_w[i], &pose_h[i]))
++            if (!ok || pose_k[i] < 1 || pose_k[i] > 4) {
 +                pose_w[i] = pose_h[i] = 0;
++                pose_k[i] = 1;
++            }
 +        }
 +    }
 +
@@ -1298,7 +1309,8 @@ index b041502..4b7a018 100644
 +    float box_x = top.x;
 +    for (int i = 0; i < poses; ++i) {
 +        // A short sprite (the Morph Ball) gets a narrower box.
-+        const float box_w = (pose_h[i] > 0 && pose_h[i] <= 24 ? 36.0f : 56.0f) * s;
++        const float ps = s / pose_k[i];   // screen px per picture px
++        const float box_w = (pose_h[i] > 0 && pose_h[i] <= 24 * pose_k[i] ? 36.0f : 56.0f) * s;
 +        const ImVec2 o(box_x, top.y);
 +        box_x += box_w + px(10);
 +        dl->AddRectFilled(o, ImVec2(o.x + box_w, o.y + box_h), IM_COL32(16, 18, 30, 255), px(4));
@@ -1306,8 +1318,8 @@ index b041502..4b7a018 100644
 +        const int w = pose_w[i], h = pose_h[i];
 +        if (w > 0 && h > 0) {
 +            // bottom-centred, like Samus standing on the box floor
-+            const float ox = std::floor(o.x + (box_w - w * s) * 0.5f);
-+            const float oy = std::floor(o.y + box_h - px(6) - h * s);
++            const float ox = std::floor(o.x + (box_w - w * ps) * 0.5f);
++            const float oy = std::floor(o.y + box_h - px(6) - h * ps);
 +            for (int y = 0; y < h; ++y) {
 +                int x = 0;
 +                while (x < w) {
@@ -1317,8 +1329,11 @@ index b041502..4b7a018 100644
 +                    if (c) {
 +                        ImU32 cu = bgr555_col(edit[suit][c & 15]);
 +                        if (c == hover && blink) cu = IM_COL32(255, 255, 255, 255);
-+                        dl->AddRectFilled(ImVec2(ox + x * s, oy + y * s),
-+                                          ImVec2(ox + (x + run) * s, oy + (y + 1) * s), cu);
++                        // Snap to whole screen pixels so a 2x frame at a
++                        // fractional ps leaves no seams.
++                        dl->AddRectFilled(ImVec2(std::floor(ox + x * ps), std::floor(oy + y * ps)),
++                                          ImVec2(std::floor(ox + (x + run) * ps),
++                                                 std::floor(oy + (y + 1) * ps)), cu);
                      }
 -                    end_container();
 +                    x += run;
@@ -6386,7 +6401,7 @@ index b041502..4b7a018 100644
                  }
                  const float chip_w = px(112.0f);
                  const float chip_gap = px(6.0f);
-@@ -5980,7 +7644,7 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
+@@ -5980,7 +7660,7 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
          // controller changes every label on the page. Refreshing is a pure
          // read of whatever is on disk, so it is correct for every console and
          // there is no longer a case to special-case.
@@ -6395,7 +6410,7 @@ index b041502..4b7a018 100644
  
          // A pad-bind console (Genesis) offers a KEY chip AND a GAMEPAD chip per
          // row — the legacy launcher's "Set key" / "Set pad" pair. Otherwise the
-@@ -6000,13 +7664,20 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
+@@ -6000,13 +7680,20 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
          // Heading uses accent2 so each console's title tints in ITS logo colour
          // (N64 blue; single-accent consoles set accent2 == accent).
          ImGui::PushStyleColor(ImGuiCol_Text, col(th.accent2));
@@ -6418,7 +6433,7 @@ index b041502..4b7a018 100644
  
          // Label column width is sized to the WIDEST label this system's spec
          // actually uses (e.g. PSX's "Triangle") instead of a constant tuned
-@@ -6075,6 +7746,11 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
+@@ -6075,6 +7762,11 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
                  const int b = vertical
                      ? order[(cell % order_cols) * order_rows + (cell / order_cols)]
                      : cell;
@@ -6430,7 +6445,7 @@ index b041502..4b7a018 100644
                  ImGui::TableNextColumn();
                  ImGui::PushID(b);
                  bind_row_label(spec.buttons[b].label, col(th.text_muted),
-@@ -6300,6 +7976,11 @@ bool np_connected(LauncherModel* m) {
+@@ -6300,6 +7992,11 @@ bool np_connected(LauncherModel* m) {
      return np && np->connected && np->connected(np->ctx);
  }
  
@@ -6442,7 +6457,7 @@ index b041502..4b7a018 100644
  bool np_valid_port(const char* text) {
      if (!text || !text[0]) return false;
      unsigned value = 0;
-@@ -6311,7 +7992,12 @@ bool np_valid_port(const char* text) {
+@@ -6311,7 +8008,12 @@ bool np_valid_port(const char* text) {
      return value != 0;
  }
  
@@ -6456,7 +6471,7 @@ index b041502..4b7a018 100644
      if (launcher_udp_prepare_guest_bind(out, cap) != 0) {
          if (status && status_cap)
              std::snprintf(status, status_cap, "No free UDP port near 7778. Try again.");
-@@ -6569,9 +8255,9 @@ static bool np_name_refused(LauncherModel* m, const char* name) {
+@@ -6569,9 +8271,9 @@ static bool np_name_refused(LauncherModel* m, const char* name) {
  /* Signing in is optional, and this draws the whole of it.
   *
   * A build with no account callbacks, a lobby server whose operator never set
@@ -6468,7 +6483,7 @@ index b041502..4b7a018 100644
   * a lesser state here -- it is the original one.
   *
   * Returns true when the player is signed in, which is what decides whether the
-@@ -6580,7 +8266,7 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
+@@ -6580,7 +8282,7 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
      const auto* np = np_cb(m);
      if (!np || !np->account_state || !np->account_available) return false;
      /* The server answers 503 to a login start when its operator has not
@@ -6477,7 +6492,7 @@ index b041502..4b7a018 100644
       * offering none. */
      if (!np->account_available(np->ctx)) return false;
  
-@@ -6596,7 +8282,7 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
+@@ -6596,7 +8298,7 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
          ImGui::SameLine(0, px(6));
          ImGui::TextColored(col(th.good), "%s", disp);
          if (uname && uname[0]) {
@@ -6486,7 +6501,7 @@ index b041502..4b7a018 100644
               * tells two players with the same name apart. */
              ImGui::SameLine(0, px(6));
              ImGui::TextColored(col(th.text_muted), "@%s", uname);
-@@ -6606,7 +8292,7 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
+@@ -6606,7 +8308,7 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
              m->netplay_name_error[0] = '\0';
          }
      } else if (st == RECOMP_LAUNCHER_ACCOUNT_WAITING) {
@@ -6495,7 +6510,7 @@ index b041502..4b7a018 100644
          ImGui::PushTextWrapPos(px(360));
          ImGui::TextColored(col(th.text_muted),
                             "Finish signing in on the page that opened in your "
-@@ -6615,10 +8301,10 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
+@@ -6615,10 +8317,10 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
      } else {
          ImGui::PushTextWrapPos(px(360));
          ImGui::TextColored(col(th.text_muted),
@@ -6508,7 +6523,7 @@ index b041502..4b7a018 100644
              np->account_login_begin) {
              if (np->account_login_begin(np->ctx) != 0) {
                  const char* e = np->account_error ? np->account_error(np->ctx) : nullptr;
-@@ -6825,22 +8511,10 @@ static int np_lobby_max_peer_rtt_ms(LauncherModel* m,
+@@ -6825,22 +8527,10 @@ static int np_lobby_max_peer_rtt_ms(LauncherModel* m,
      return max_rtt;
  }
  
@@ -6532,7 +6547,7 @@ index b041502..4b7a018 100644
      m->netplay_host_max_players = n;
      return n;
  }
-@@ -6938,7 +8612,7 @@ void draw_netplay_automatch_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -6938,7 +8628,7 @@ void draw_netplay_automatch_modal(LauncherModel* m, const LauncherTheme& th) {
          if (have) {
              np_draw_country_flag(th, f.country);
              ImGui::TextUnformatted(f.handle[0] ? f.handle : "Opponent");
@@ -6541,7 +6556,7 @@ index b041502..4b7a018 100644
               * disambiguator, which is the whole reason it is carried. */
              if (f.username[0])
                  ImGui::TextColored(col(th.text_muted), "@%s", f.username);
-@@ -7195,14 +8869,14 @@ void draw_netplay_direct_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7195,14 +8885,14 @@ void draw_netplay_direct_modal(LauncherModel* m, const LauncherTheme& th) {
                  std::snprintf(lobby_id, sizeof(lobby_id), "lan:%s:%s",
                                m->netplay_direct_ip[0] ? m->netplay_direct_ip : "127.0.0.1",
                                m->netplay_direct_port[0] ? m->netplay_direct_port : "7777");
@@ -6558,7 +6573,7 @@ index b041502..4b7a018 100644
                      m->netplay_status[0] = '\0';
                      m->netplay_direct_modal_open = false;
                      ImGui::CloseCurrentPopup();
-@@ -7286,6 +8960,7 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7286,6 +8976,7 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
          }
          ImGui::Spacing();
          const RecompLauncherCNetplayCallbacks* np_cb_host = np_cb(m);
@@ -6566,7 +6581,7 @@ index b041502..4b7a018 100644
          const bool link_supported =
              np_cb_host && np_cb_host->link_lobby_supported &&
              np_cb_host->link_lobby_supported(np_cb_host->ctx);
-@@ -7327,9 +9002,7 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7327,9 +9018,7 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
              ImGui::Spacing();
          }
          {
@@ -6577,7 +6592,7 @@ index b041502..4b7a018 100644
              const bool game_locked = sync_max <= 2 || link_supported;
              const int max_players = np_clamp_host_max_players(m);
              ImGui::TextColored(col(th.text_muted), "Max Players");
-@@ -7393,7 +9066,10 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7393,7 +9082,10 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
          /* Advertised IP/Port: which NIC + port peers should use for LAN RTT /
           * Direct IP. Online still STUNs for a public endpoint; this pick is the
           * preferred LAN advertise / bind address. */
@@ -6589,7 +6604,7 @@ index b041502..4b7a018 100644
              ImGui::TableSetupColumn("ip", ImGuiTableColumnFlags_WidthFixed, px(300));
              ImGui::TableSetupColumn("port", ImGuiTableColumnFlags_WidthFixed, px(120));
              ImGui::TableNextRow();
-@@ -7448,11 +9124,13 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7448,11 +9140,13 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
                  np_save_network_settings(m);
              ImGui::EndTable();
          }
@@ -6608,7 +6623,7 @@ index b041502..4b7a018 100644
          ImGui::Spacing();
          if (ImGui::Button("Cancel", ImVec2(px(120), 0))) {
              host_create_status[0] = '\0';
-@@ -7461,10 +9139,10 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7461,10 +9155,10 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
          }
          ImGui::SameLine();
          const bool can_create =
@@ -6623,7 +6638,7 @@ index b041502..4b7a018 100644
              launcher_model_netplay_disc_ok(m);
          ImGui::BeginDisabled(!can_create);
          if (ImGui::Button("Create Lobby", ImVec2(px(150), 0))) {
-@@ -7488,7 +9166,7 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7488,7 +9182,7 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
                  /* Online create needs the lobby WebSocket. LAN/Direct IP only
                   * publishes the local registry — do not connect or advertise
                   * there, or the same room would appear twice in the list. */
@@ -6632,7 +6647,7 @@ index b041502..4b7a018 100644
                      np_connect_and_list(m);
                  /* Selected NIC:port is the advertised / preferred bind address
                   * for both LAN-only and online (online may bump the port). */
-@@ -7502,7 +9180,9 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7502,7 +9196,9 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
                   * the preferred port is busy. */
                  const int want_port = launcher_endpoint_port(endpoint);
                  bool port_ok = true;
@@ -6643,7 +6658,7 @@ index b041502..4b7a018 100644
                      if (!launcher_udp_port_available(want_port)) {
                          std::snprintf(host_create_status, sizeof(host_create_status),
                                        "Port %s is already in use. Choose a "
-@@ -7549,21 +9229,24 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7549,21 +9245,24 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
                                            : "No free UDP port near %s. Try again.",
                                        port_label);
                      } else if (rc != 0) {
@@ -6678,7 +6693,7 @@ index b041502..4b7a018 100644
                          m->netplay_lobby_max_slots = max_slots;
                          host_create_status[0] = '\0';
                          /* LAN/Direct IP is a local room (file registry). Online
-@@ -7592,6 +9275,10 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7592,6 +9291,10 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
  }
  
  void draw_netplay_password_modal(LauncherModel* m, const LauncherTheme& th) {
@@ -6689,7 +6704,7 @@ index b041502..4b7a018 100644
      if (m->netplay_password_modal_open) ImGui::OpenPopup("Join Lobby");
      ImVec2 center = ImGui::GetMainViewport()->GetCenter();
      ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-@@ -7613,7 +9300,7 @@ void draw_netplay_password_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7613,7 +9316,7 @@ void draw_netplay_password_modal(LauncherModel* m, const LauncherTheme& th) {
              if (np && np->list_get && np->join &&
                  np->list_get(np->ctx, m->netplay_selected_lobby, &row)) {
                  char guest_bind[64];
@@ -6698,7 +6713,7 @@ index b041502..4b7a018 100644
                                            m->netplay_status, sizeof(m->netplay_status))) {
                  int rc = np->join(np->ctx, row.lobby_id, m->netplay_password, guest_bind);
                  if (rc == 0) {
-@@ -7628,7 +9315,7 @@ void draw_netplay_password_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7628,7 +9331,7 @@ void draw_netplay_password_modal(LauncherModel* m, const LauncherTheme& th) {
                          m->netplay_host_endpoint[0] = '\0';
                      }
                      m->netplay_lobby_max_slots =
@@ -6707,7 +6722,7 @@ index b041502..4b7a018 100644
                      m->netplay_password_modal_open = false;
                      m->netplay_status[0] = '\0';
                      ImGui::CloseCurrentPopup();
-@@ -8285,7 +9972,7 @@ static void np_lobby_snapshot(LauncherModel* m,
+@@ -8285,7 +9988,7 @@ static void np_lobby_snapshot(LauncherModel* m,
      if (max_slots < 2)
          max_slots = m->netplay_lobby_max_slots > 0
                          ? m->netplay_lobby_max_slots
@@ -6716,7 +6731,7 @@ index b041502..4b7a018 100644
      if (max_slots < 2) max_slots = 2;
      if (max_slots > RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS)
          max_slots = RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS;
-@@ -9274,3786 +10961,7954 @@ static void draw_lobby_seats(LauncherModel* m, const LauncherTheme& th,
+@@ -9274,3786 +10977,7954 @@ static void draw_lobby_seats(LauncherModel* m, const LauncherTheme& th,
                      "Note: Save states are not cross compatible with SCPH1001 "
                      "and OpenBIOS sessions");
              } else {
@@ -18065,7 +18080,7 @@ index b041502..4b7a018 100644
      ImGui::PopStyleColor();
  
      /* The lobby room is a full-screen view keyed to seat state: seated in a
-@@ -13077,13 +18932,41 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13077,13 +18948,41 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
          }
      }
  
@@ -18112,7 +18127,7 @@ index b041502..4b7a018 100644
      // Header brand mark. Drawn only when the profile ships one: a profile can
      // opt out (empty brand, e.g. N64 which leads with its wordmark), in which
      // case g_brand never loads and the title block starts flush-left with no
-@@ -13091,7 +18974,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13091,7 +18990,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
      // console that ships its OWN (typically wide) wordmark (SystemProfile.brand
      // — the NES pill, the Genesis logo) draws it larger, sized to a target
      // HEIGHT with proportional width so the logo reads clearly.
@@ -18121,7 +18136,7 @@ index b041502..4b7a018 100644
          const SystemProfile* hprof = (const SystemProfile*)m->profile;
          const bool own_brand = hprof && hprof->brand && hprof->brand[0];
          float brand_w = 44.0f, brand_h = 33.0f;
-@@ -13100,10 +18983,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13100,10 +18999,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
              brand_w = brand_h * (float)g_brand.w / (float)g_brand.h;   // preserve aspect
              if (brand_w > 130.0f) brand_w = 130.0f;                    // sane upper bound
          }
@@ -18133,7 +18148,7 @@ index b041502..4b7a018 100644
          float fit_h = px(brand_h);
          if (g_brand.h > 0) {
              float s = (px(brand_w) / g_brand.w < px(brand_h) / g_brand.h)
-@@ -13115,18 +18995,83 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13115,18 +19011,83 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
          ImGui::SetCursorPosY(hdr_top);
      }
      ImGui::BeginGroup();
@@ -18229,7 +18244,7 @@ index b041502..4b7a018 100644
          }
      ImGui::EndGroup();
      {   // right-aligned top-level navigation
-@@ -13139,8 +19084,34 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13139,8 +19100,34 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
              const int count = 1 + (m->mods ? 1 : 0) +
                                (m->has_assist_tools ? 1 : 0) +
                                ((m->credits_text && m->credits_text[0]) ? 1 : 0);
@@ -18265,7 +18280,7 @@ index b041502..4b7a018 100644
              ImGui::SetCursorPos(ImVec2(right - total, y));
              if (ImGui::Button(ui_text("Settings"), ImVec2(w, px(34))))
                  launcher_model_set_view(m, LNG_VIEW_SETTINGS);
-@@ -13151,7 +19122,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13151,7 +19138,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
              }
              if (m->has_assist_tools) {
                  ImGui::SameLine(0, gap);
@@ -18274,7 +18289,7 @@ index b041502..4b7a018 100644
                      launcher_model_set_view(m, LNG_VIEW_ASSIST_TOOLS);
              }
              if (m->credits_text && m->credits_text[0]) {
-@@ -13211,17 +19182,27 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13211,17 +19198,27 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
          ImVec2 u = ImGui::GetCursorScreenPos();
          float fw = ImGui::GetContentRegionAvail().x;
          ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -18303,7 +18318,7 @@ index b041502..4b7a018 100644
      float body_h = ImGui::GetContentRegionAvail().y - footer_h;
      if (body_h < px(80.0f)) body_h = px(80.0f);
      begin_container("body", ImVec2(0, body_h));
-@@ -13240,22 +19221,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13240,22 +19237,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
      end_container();
  
      draw_footer(m, th, footer_h);
@@ -18327,7 +18342,7 @@ index b041502..4b7a018 100644
      ImGui::End();
      (void)logical_h;
  }
-@@ -13350,7 +19316,7 @@ bool try_capture(LauncherModel* m, const SDL_Event& ev) {
+@@ -13350,7 +19332,7 @@ bool try_capture(LauncherModel* m, const SDL_Event& ev) {
      // axis push (past a dead threshold) commits. PSX only accepts events from
      // the player's selected Input source device.
      if (m->capturing && m->capture_pad) {
@@ -18336,7 +18351,7 @@ index b041502..4b7a018 100644
              if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
                  const int button = (int)LNG_EVGBTN(ev);
                  uint32_t mask = launcher_input_gamepad_button_mask(
-@@ -13564,7 +19530,7 @@ bool try_capture(LauncherModel* m, const SDL_Event& ev) {
+@@ -13564,7 +19546,7 @@ bool try_capture(LauncherModel* m, const SDL_Event& ev) {
          // the legacy setter — capture_slot is always 0 for them.
          const SystemProfile* prof = (const SystemProfile*)m->profile;
          const bool alt_slots = prof && prof->controller.binds_per_input >= 2;
@@ -18345,7 +18360,7 @@ index b041502..4b7a018 100644
              launcher_model_set_captured_key(m, (int)LNG_EVSCAN(ev));
          else if (alt_slots && prof->id && !strcmp(prof->id, "n64"))
              launcher_binds_set_field(m, m->cfg_player + 1, m->capture_btn, m->capture_slot,
-@@ -13651,6 +19617,8 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13651,6 +19633,8 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
       * KEY would have to be physically held, and the window would not have
       * focus to receive it. */
      s_pad_nav_armed = false;
@@ -18354,7 +18369,7 @@ index b041502..4b7a018 100644
  #if defined(__ANDROID__)
      io.ConfigFlags |= ImGuiConfigFlags_IsTouchScreen;
  #endif
-@@ -13677,6 +19645,12 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13677,6 +19661,12 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
  #endif
      g_th = th;
      LNG_ImplSDL_InitForOpenGL(p->window, p->gl);
@@ -18367,7 +18382,7 @@ index b041502..4b7a018 100644
  #ifdef LNG_GLES2
      ImGui_ImplOpenGL3_Init("#version 100");   // GLES 2 GLSL (host ANGLE backend)
  #else
-@@ -13689,6 +19663,22 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13689,6 +19679,22 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
      g_boxart = launcher_texture_load(
          asset(m->boxart_path && m->boxart_path[0] ? m->boxart_path
                                                    : "assets/img/boxart.tga").c_str());
@@ -18390,7 +18405,7 @@ index b041502..4b7a018 100644
      // Controller art comes from the active SystemProfile's ControllerSpec —
      // never hardcoded console filenames in this common backend. Conventions:
      // a 32-bit TGA carries real alpha -> the plain alpha-respecting loader;
-@@ -13737,7 +19727,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13737,7 +19743,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
          if (bprof && bprof->wordmark_image && bprof->wordmark_image[0])
              g_wordmark = launcher_texture_load(
                  asset((std::string("assets/img/") + bprof->wordmark_image).c_str()).c_str());
@@ -18406,7 +18421,7 @@ index b041502..4b7a018 100644
      // Transfer Pak cartridge art (only a console with accessory ports needs
      // it): real GB cart PNGs keyed by cart_kind, empty shell at index 0 (see
      // g_cart / draw_tpak_cart).
-@@ -13773,6 +19770,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13773,6 +19786,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
      launcher_boot_timing_mark("rui:textures_loaded");
  
      std::string font_path = asset("assets/fonts/LatoLatin-Regular.ttf");
@@ -18421,7 +18436,7 @@ index b041502..4b7a018 100644
      // Optional Japanese subset, merged over the Latin base when present (PMS-J).
      // Games that don't ship it stay Latin-only (fopen in apply_scale fails
      // silently), so this path is inert for every other console.
-@@ -13782,6 +19787,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13782,6 +19803,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
      std::string emoji_font_path =
          asset("assets/fonts/OpenMoji-black-glyf.ttf");
      float applied_scale = 0.0f;
@@ -18429,7 +18444,7 @@ index b041502..4b7a018 100644
      launcher_debug_init();
      /* The ignore/block list, from beside the executable. Loaded once here
       * rather than lazily on the netplay page: the file is the authority for
-@@ -13838,7 +19844,18 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13838,7 +19860,18 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
                   * motion and would arm this on the very first frame, which is
                   * precisely the case this exists to catch. A button press is
                   * unambiguous; an axis value is not. */
@@ -18448,7 +18463,7 @@ index b041502..4b7a018 100644
                  break;
              default:
                  break;
-@@ -13849,11 +19866,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13849,11 +19882,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
          launcher_platform_refresh_metrics(p);
          /* Also when a never-seen emoji was registered last frame: the atlas
           * is static, so it is rebuilt once here, before NewFrame. */
@@ -18464,7 +18479,7 @@ index b041502..4b7a018 100644
              if (!first_present_marked)
                  launcher_boot_timing_mark("rui:fonts_built");
          }
-@@ -13960,6 +19980,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13960,6 +19996,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
      launcher_input_shutdown();
      launcher_boot_timing_mark("rui:input_closed");
      launcher_texture_free(&g_boxart);
@@ -18472,7 +18487,7 @@ index b041502..4b7a018 100644
      launcher_texture_free(&g_pad);
      launcher_texture_free(&g_pad_analog);
      launcher_texture_free(&g_pad_digital);
-@@ -13970,6 +19991,8 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13970,6 +20007,8 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
      launcher_texture_free(&g_verdict_none);
      launcher_texture_free(&g_memcard);
      launcher_texture_free(&g_wordmark);
@@ -18483,10 +18498,10 @@ index b041502..4b7a018 100644
      ImGui_ImplOpenGL3_Shutdown();
 diff --git a/src/common/backends/imgui/launcher_status_pages.inc b/src/common/backends/imgui/launcher_status_pages.inc
 new file mode 100644
-index 0000000..a19a35a
+index 0000000..e2792dd
 --- /dev/null
 +++ b/src/common/backends/imgui/launcher_status_pages.inc
-@@ -0,0 +1,1747 @@
+@@ -0,0 +1,1822 @@
 +// launcher_status_pages.inc -- the Q.O.L/Extras, Controller, Music/SFX and
 +// Sprites pages in the status-screen style. Included by launcher_imgui.cpp
 +// after the shared status-screen pieces (st_*) and before the dashboard,
@@ -19788,10 +19803,16 @@ index 0000000..a19a35a
 +    constexpr int kMaxBanks = 8, kPoses = 3;
 +    static uint16_t edit[kMaxBanks][16], saved[kMaxBanks][16], cart[kMaxBanks][16];
 +    static int suit = 0, hover = -1, pick = -1, copy_from = 1, s_seen = -10;
++    // Whose sprite the page edits (Samus, or e.g. the SA-X enemy).
++    static int target = 0;
++    const bool has_targets = sp->target_count > 1 && sp->target_name && sp->set_target;
++    if (!has_targets || target >= sp->target_count) target = 0;
++    // A target row joins the SPRITE PACK list, so the SUIT list shows 3 rows.
++    const int max_suit_rows = has_targets ? 3 : 4;
 +    static char msg[192] = {};
 +    static bool msg_ok = true;
 +    static std::vector<unsigned char> pose_px[kPoses];
-+    static int pose_w[kPoses] = {}, pose_h[kPoses] = {};
++    static int pose_w[kPoses] = {}, pose_h[kPoses] = {}, pose_k[kPoses] = {1, 1, 1};
 +    static std::string pose_rom;
 +    static StList s_suits, s_pack;
 +    // The pad stays in the SUIT and SPRITE PACK lists until A on a suit opens
@@ -19824,7 +19845,7 @@ index 0000000..a19a35a
 +         ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
 +        pal_mode = false;
 +        back_used = true;
-+        const int vis = std::min(std::max(banks, 1), 4);
++        const int vis = std::min(std::max(banks, 1), max_suit_rows);
 +        if (suit < s_suits.first) s_suits.first = suit;
 +        if (suit >= s_suits.first + vis) s_suits.first = suit - vis + 1;
 +        s_suits.focus = suit;
@@ -19844,17 +19865,43 @@ index 0000000..a19a35a
 +        g_sprite_reload = false;
 +    }
 +    if (suit >= std::max(1, banks)) suit = 0;
-+    if (banks > 1 && (copy_from == suit || copy_from >= banks)) copy_from = (suit + 1) % banks;
++    // "Copy from" choices: 0..banks-1 are the other suits' colours as edited
++    // (listed only when they differ from the cartridge), banks..2*banks-1 are
++    // each suit's cartridge colours. The originals are always offered, so the
++    // Fusion Suit's own colours stay reachable even when a sprite pack (such
++    // as an SA-X replacement) recolours every suit.
++    auto copy_ok = [banks](int c) {
++        if (c < 0 || c >= 2 * banks) return false;
++        if (c >= banks) return true;
++        return c != suit && std::memcmp(edit[c] + 1, cart[c] + 1, 15 * sizeof(uint16_t)) != 0;
++    };
++    if (banks > 0 && !copy_ok(copy_from)) {
++        int c = 0;
++        while (c < 2 * banks && !copy_ok(c)) ++c;
++        copy_from = c;
++    }
 +    const std::string rom_now = rom ? rom : "";
 +    if (pose_rom != rom_now) {
 +        pose_rom = rom_now;
 +        for (int i = 0; i < kPoses; ++i) {
-+            pose_px[i].assign(96 * 96, 0);
++            // Room for a 4x full-body frame (pose_pixels_scaled).
++            pose_px[i].assign(384 * 384, 0);
 +            pose_w[i] = pose_h[i] = 0;
-+            if (i >= sp->pose_count || !sp->pose_pixels || rom_now.empty() ||
-+                !sp->pose_pixels(sp->ctx, rom_now.c_str(), i, pose_px[i].data(), pose_px[i].size(),
-+                                 &pose_w[i], &pose_h[i]))
++            pose_k[i] = 1;
++            bool ok = false;
++            if (i < sp->pose_count && !rom_now.empty()) {
++                if (sp->pose_pixels_scaled)
++                    ok = sp->pose_pixels_scaled(sp->ctx, rom_now.c_str(), i, pose_px[i].data(),
++                                                pose_px[i].size(), &pose_w[i], &pose_h[i],
++                                                &pose_k[i]) != 0;
++                else if (sp->pose_pixels)
++                    ok = sp->pose_pixels(sp->ctx, rom_now.c_str(), i, pose_px[i].data(),
++                                         pose_px[i].size(), &pose_w[i], &pose_h[i]) != 0;
++            }
++            if (!ok || pose_k[i] < 1 || pose_k[i] > 4) {
 +                pose_w[i] = pose_h[i] = 0;
++                pose_k[i] = 1;
++            }
 +        }
 +    }
 +    bool dirty = false;
@@ -19904,7 +19951,7 @@ index 0000000..a19a35a
 +            o.push_back(r);
 +        }
 +        float y = -1.0f;
-+        const int vis = std::min(banks, 4);
++        const int vis = std::min(banks, max_suit_rows);
 +        bool top_up = false;   // Up on the first suit stays put
 +        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, pal_mode);
 +        const int h = st_opt_list(m, s, "suits", ui_text("SUIT"), lx, ly, lw, o, vis, s_suits,
@@ -19918,31 +19965,59 @@ index 0000000..a19a35a
 +    // ---- SPRITE PACK ----
 +    {
 +        std::vector<StOpt> o;
-+        o.push_back(st_action_opt("Install pack...", nullptr, [m] {
-+            ui_pick_file(m, "Select Samus sprite pack", {"*.mfs"}, "Samus skin pack (.mfs)",
-+                         [m](const char* path) {
++        const bool samus = target == 0;
++        if (has_targets) {
++            const char* tn = sp->target_name(sp->ctx, target);
++            o.push_back(st_choice("Sprite for", tn ? tn : "", [sp](int d) {
++                const int n = sp->target_count;
++                target = ((target + d) % n + n) % n;
++                sp->set_target(sp->ctx, target);
++                g_sprite_reload = true;
++                g_sprite_pack_msg[0] = 0;
++                msg[0] = 0;
++                suit = 0;
++                s_suits = StList{};
++                s_suits.quiet = true;
++                status_t = -10.0;
++            }, "Choose whose sprite to change: Samus, or the SA-X enemy. The SA-X looks "
++               "like the cartridge Samus in SA-X colours, whatever Samus pack you use, "
++               "until you install a full-body pack for it."));
++        }
++        o.push_back(st_action_opt("Install pack...", nullptr, [m, samus] {
++            ui_pick_file(m, samus ? "Select Samus sprite pack" : "Select SA-X sprite pack",
++                         {"*.mfs"}, "Sprite pack (.mfs)",
++                         [m, samus](const char* path) {
 +                             if (!path) return;
 +                             const int ok = m->sprites->install_pack(m->sprites->ctx, path);
 +                             g_sprite_reload = true;
 +                             std::snprintf(g_sprite_pack_msg, sizeof(g_sprite_pack_msg), "%s",
-+                                           ok ? "Pack installed (backup saved as samus.mfs.bak)."
-+                                              : "Could not install that pack. Use an MFS1, MFS2 "
-+                                                "or MFS3 file.");
++                                           ok ? (samus ? "Pack installed (backup saved as samus.mfs.bak)."
++                                                       : "Pack installed (backup saved as sax.mfs.bak).")
++                                              : samus ? "Could not install that pack. Use an MFS1, "
++                                                        "MFS2, MFS3 or MFS4 file."
++                                                      : "Could not install that pack. The SA-X needs "
++                                                        "a full-body (MFS3 or MFS4) pack.");
 +                         });
-+        }, "Install a Samus sprite pack (.mfs)."));
-+        o.push_back(st_action_opt("Build from sheet...", nullptr, [&open_pack] { open_pack = true; },
-+                                  "Build a pack from a tile sheet and palettes."));
-+        StOpt rm = st_action_opt("Remove pack", nullptr, [m] {
++        }, samus ? "Install a Samus sprite pack (.mfs)."
++                 : "Install a full-body sprite pack (.mfs) for the SA-X enemy."));
++        StOpt build = st_action_opt("Build from sheet...", nullptr, [&open_pack] { open_pack = true; },
++                                    "Build a pack from a tile sheet and palettes.");
++        build.disabled = !samus;
++        o.push_back(build);
++        StOpt rm = st_action_opt("Remove pack", nullptr, [m, samus] {
 +            m->sprites->clear_pack(m->sprites->ctx);
 +            g_sprite_reload = true;
 +            std::snprintf(g_sprite_pack_msg, sizeof(g_sprite_pack_msg), "%s",
-+                          "Pack removed (backup saved as samus.mfs.bak).");
++                          samus ? "Pack removed (backup saved as samus.mfs.bak)."
++                                : "The SA-X is back to the cartridge Samus sprite (backup "
++                                  "saved as sax.mfs.bak).");
 +        }, nullptr);
 +        rm.disabled = !installed;
 +        o.push_back(rm);
 +        float y = -1.0f;
 +        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, pal_mode);
-+        st_opt_list(m, s, "pack", ui_text("SPRITE PACK"), lx, pack_y, lw, o, 3, s_pack, nullptr, &y);
++        st_opt_list(m, s, "pack", ui_text("SPRITE PACK"), lx, pack_y, lw, o,
++                    static_cast<int>(o.size()), s_pack, nullptr, &y);
 +        // Down on the last row stays put (Start still presses PLAY)
 +        if (!pal_mode && ImGui::IsItemFocused() && st_keys_free(m))
 +            st_claim_down(ImGui::GetItemID());
@@ -19954,9 +20029,13 @@ index 0000000..a19a35a
 +    const float px0 = 238.0f, py0 = 87.0f, pw = 164.0f, ph = 182.0f;
 +    st_pod(s, px0, py0, pw, ph);
 +    const bool blink = std::fmod(ImGui::GetTime(), 0.6) < 0.3;
-+    auto draw_pose = [&](int i, float cx, float floor_y, float k) {
++    // Sizes in GBA pixels (a full-body pack's picture is pose_k times finer).
++    auto gw = [&](int i) { return (pose_w[i] + pose_k[i] - 1) / pose_k[i]; };
++    auto gh = [&](int i) { return (pose_h[i] + pose_k[i] - 1) / pose_k[i]; };
++    auto draw_pose = [&](int i, float cx, float floor_y, float kg) {
 +        const int w = pose_w[i], h = pose_h[i];
 +        if (w <= 0 || h <= 0) return;
++        const float k = kg / pose_k[i];   // layout units per picture pixel
 +        const float ox = std::floor(cx - w * k * 0.5f), oy = floor_y - h * k;
 +        s.R(ox + 2, floor_y, w * k - 4, 2, IM_COL32(24, 0, 40, 150));
 +        for (int y = 0; y < h; ++y) {
@@ -19975,8 +20054,8 @@ index 0000000..a19a35a
 +        }
 +    };
 +    {
-+        const int w0 = std::max(1, pose_w[0]), w1 = std::max(1, pose_w[1]);
-+        const int hmax = std::max(1, std::max(pose_h[0], pose_h[1]));
++        const int w0 = std::max(1, gw(0)), w1 = std::max(1, gw(1));
++        const int hmax = std::max(1, std::max(gh(0), gh(1)));
 +        float k = std::floor(std::min((pw - 20.0f) / (w0 + w1 + 6.0f), 100.0f / hmax));
 +        k = std::clamp(k, 1.0f, 3.0f);
 +        const float floor_y = py0 + 112.0f;
@@ -19985,7 +20064,7 @@ index 0000000..a19a35a
 +            draw_pose(1, px0 + pw * 0.70f, floor_y, k);
 +        } else {
 +            const char* t1 = "Choose a ROM";
-+            const char* t2 = "to see Samus.";
++            const char* t2 = target == 0 ? "to see Samus." : "to see the SA-X.";
 +            s.T(px0 + std::floor((pw - s.TW(t1)) * 0.5f), py0 + 40, t1, kStWhite, kStPurple);
 +            s.T(px0 + std::floor((pw - s.TW(t2)) * 0.5f), py0 + 56, t2, kStWhite, kStPurple);
 +        }
@@ -19995,9 +20074,9 @@ index 0000000..a19a35a
 +        s.R(sx, sy, sw, shh, IM_COL32(33, 33, 74, 228));
 +        float tx0 = sx + 6;
 +        if (pose_w[2] > 0) {
-+            const float kb = std::clamp(std::floor(40.0f / std::max(pose_h[2], 1)), 1.0f, 2.0f);
-+            draw_pose(2, sx + 6 + pose_w[2] * kb * 0.5f, sy + shh - 6, kb);
-+            tx0 = sx + 12 + pose_w[2] * kb;
++            const float kb = std::clamp(std::floor(40.0f / std::max(gh(2), 1)), 1.0f, 2.0f);
++            draw_pose(2, sx + 6 + gw(2) * kb * 0.5f, sy + shh - 6, kb);
++            tx0 = sx + 12 + gw(2) * kb;
 +        }
 +        const float tw0 = sx + sw - 4 - tx0;
 +        if (banks > 0) {
@@ -20090,10 +20169,22 @@ index 0000000..a19a35a
 +        }
 +        const float r0 = ly + 16.0f + 4.0f + 54.0f + 3.0f;
 +        const float rrx = rx + 3, rrw = rw - 6;
-+        StOpt cp = st_choice("Copy from", suit_name(copy_from).c_str(), [banks](int d) {
-+            if (banks < 2) return;
++        std::string copy_label;
++        if (copy_from < banks) {
++            copy_label = suit_name(copy_from);
++        } else {
++            std::string base = suit_name(copy_from - banks);
++            const std::string tail = " Suit";
++            if (base.size() > tail.size() &&
++                base.compare(base.size() - tail.size(), tail.size(), tail) == 0)
++                base.resize(base.size() - tail.size());
++            copy_label = std::string(ui_text("Orig.")) + " " + base;   // fits the row
++        }
++        StOpt cp = st_choice("Copy from", copy_label.c_str(), [banks, copy_ok](int d) {
++            if (banks < 1) return;
++            const int n = 2 * banks;
 +            int c = copy_from;
-+            do { c = ((c + (d ? d : 1)) % banks + banks) % banks; } while (c == suit);
++            do { c = ((c + (d ? d : 1)) % n + n) % n; } while (!copy_ok(c));
 +            copy_from = c;
 +        }, nullptr);
 +        bool hi = false;
@@ -20105,15 +20196,14 @@ index 0000000..a19a35a
 +            const StOptGeo g = st_opt_draw(s, rrx, r0, rrw, cp, hi);
 +            const int dir = (foc && st_keys_free(m)) ? st_claim_lr(iid) : 0;
 +            if (dir) cp.step(dir);
-+            if (clk && st_input_ready() && banks > 1) {
++            if (clk && st_input_ready() && banks > 0) {
 +                const float mx = (ImGui::GetIO().MousePos.x - s.o.x) / s.S;
 +                if (!ImGui::GetIO().NavVisible && mx >= g.a0 && mx < g.a1) cp.step(-1);
 +                else if (!ImGui::GetIO().NavVisible && mx >= g.a1 + 2.0f) cp.step(1);
 +                else {
-+                    // the other suit's edited colours when it has some, else the cartridge's
-+                    const bool own = std::memcmp(edit[copy_from] + 1, cart[copy_from] + 1, 15 * sizeof(uint16_t)) != 0;
-+                    std::memcpy(edit[suit] + 1, (own ? edit[copy_from] : cart[copy_from]) + 1,
-+                                15 * sizeof(uint16_t));
++                    // another suit's edited colours, or a suit's cartridge colours
++                    const uint16_t* src = copy_from < banks ? edit[copy_from] : cart[copy_from - banks];
++                    std::memcpy(edit[suit] + 1, src + 1, 15 * sizeof(uint16_t));
 +                }
 +            }
 +            if (hi) { cur_x = rx; cur_y = r0; }
@@ -22682,7 +22772,7 @@ index 16a1a2b..30da23f 100644
      // One battery save per cartridge: the runtime presents EEPROM/flash/SRAM
      // uniformly as a single .sav next to the ROM (or game.toml [save].path).
 diff --git a/src/recomp_launcher.h b/src/recomp_launcher.h
-index e936e9e..aa7ff12 100644
+index e936e9e..ee47d14 100644
 --- a/src/recomp_launcher.h
 +++ b/src/recomp_launcher.h
 @@ -101,8 +101,19 @@ typedef struct RecompLauncherCNetplayLobby {
@@ -22750,7 +22840,7 @@ index e936e9e..aa7ff12 100644
  /* Present since the account callbacks were added. A host guards its wiring
   * with `#ifdef RECOMP_LAUNCHER_HAS_ACCOUNT` so it builds against an older
   * recomp-ui too -- the runner and the UI then land in either order. */
-@@ -1453,6 +1486,153 @@ typedef struct RecompLauncherCDisc {
+@@ -1453,6 +1486,164 @@ typedef struct RecompLauncherCDisc {
      const char* path;
  } RecompLauncherCDisc;
  
@@ -22898,13 +22988,24 @@ index e936e9e..aa7ff12 100644
 +    const char* (*pose_name)(void* ctx, int pose);
 +    int  (*pose_pixels)(void* ctx, const char* rom, int pose,
 +                        unsigned char* out, size_t cap, int* w, int* h);
++    /* Optional: like pose_pixels, but a hi-res (full-body) pack's frame may
++     * come back at its own scale; `*scale` pixels span one GBA pixel. */
++    int  (*pose_pixels_scaled)(void* ctx, const char* rom, int pose,
++                               unsigned char* out, size_t cap, int* w, int* h,
++                               int* scale);
++    /* Optional: more than one character with its own pack (e.g. an enemy
++     * that copies the player). `set_target` points every callback above,
++     * `palette_count` included, at that character; target 0 is the default. */
++    int  target_count;
++    const char* (*target_name)(void* ctx, int target);
++    void (*set_target)(void* ctx, int target);
 +} RecompLauncherCSprites;
 +#define RECOMP_LAUNCHER_HAS_CUSTOM_SPRITES 1
 +
  typedef struct RecompLauncherCGameInfo {
      const char*    name;
      const char*    region;
-@@ -2021,7 +2201,53 @@ typedef struct RecompLauncherCGameInfo {
+@@ -2021,7 +2212,53 @@ typedef struct RecompLauncherCGameInfo {
      // is the native/default view; omit adaptive for games where it is unsafe.
      const char* const* netplay_view_labels;
      int num_netplay_view_labels;

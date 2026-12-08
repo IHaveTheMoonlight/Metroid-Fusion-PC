@@ -28,6 +28,13 @@ void mf_difficulty_init(const std::uint8_t* rom, std::size_t size, int new_file_
 // The difficulty the running game plays on.
 int mf_difficulty_current();
 
+// Roaming SA-X kills kept with the save file, in the same padding byte as its
+// difficulty (0xA0 + difficulty + 4 * kills; files without kills read the
+// same as before). -1 when the file layout is not recognized. Setting writes
+// the slot's copy in memory; the game's next save stores it.
+int mf_file_sax_kills();
+void mf_file_set_sax_kills(int kills);
+
 // In-game menu: General > Difficulty (shows the loaded file's; read-only).
 const void* mf_difficulty_menu_items(std::size_t* count);
 int mf_difficulty_ui_get(const char* key, int* value_out);

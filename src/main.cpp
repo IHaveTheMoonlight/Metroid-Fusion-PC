@@ -32,8 +32,10 @@ void game_write_launcher_setting(const char*, const char*, const char*);
 int main(int argc, char** argv) {
     std::error_code skin_path_error;
     const auto executable = std::filesystem::absolute(argv[0], skin_path_error);
-    if (!skin_path_error)
+    if (!skin_path_error) {
         mf_load_local_skin(executable.parent_path() / "samus.mfs");
+        mf_load_local_sax_skin(executable.parent_path() / "sax.mfs");
+    }
     gbarecomp::RunOptions options;
     options.builtin_game_name = "Metroid Fusion";
     options.builtin_rom_sha1 = "ca33f4348c2c05dd330d37b97e2c5a69531dfe87";
@@ -187,8 +189,10 @@ int main(int argc, char** argv) {
     {
         std::error_code error;
         const auto exe = std::filesystem::absolute(argv[0], error);
-        if (!error)
+        if (!error) {
             mf_load_local_skin(exe.parent_path() / "samus.mfs");
+            mf_load_local_sax_skin(exe.parent_path() / "sax.mfs");
+        }
     }
     // HD tile pack / tile dump (config.ini hd_pack, hd_dump).
     {

@@ -14,7 +14,8 @@
 
 enum MfRadarSourceId { kMfRadarSaX = 0, kMfRadarInfection = 1, kMfRadarSourceCount = 2 };
 
-// 0 (calm, green) .. 1 (critical, red).
+// 0 (calm, green) .. 1 (critical, red); negative hides the radar for that
+// source (it is drawn only while some source reports 0 or more).
 using MfRadarSource = float (*)();
 
 // Resets the radar and drops every source; call before the modes' init.

@@ -10,6 +10,13 @@
 
 void mf_radar_set_source(int, MfRadarSource, bool) {}
 
+// The difficulty module: the file's difficulty and its SA-X kill count.
+int g_test_difficulty = kMfNormal;
+int g_test_file_kills = -1;  // -1: no save file (the module is not active)
+int mf_difficulty_current() { return g_test_difficulty; }
+int mf_file_sax_kills() { return g_test_file_kills; }
+void mf_file_set_sax_kills(int kills) { g_test_file_kills = kills; }
+
 namespace {
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -381,6 +388,59 @@ void test_long_corridor_and_tall_shaft_bfs() {
 
 }  // namespace
 
+void test_fight_health_and_kills() {
+    g_boss_health = 350;
+    g_test_difficulty = kMfNormal;
+    CHECK(full_health() == 350);
+    g_test_difficulty = kMfEasy;
+    CHECK(full_health() == 175);
+    g_test_difficulty = kMfNormal;
+
+    // Without a save file the state's own count is used.
+    State s{};
+    g_test_file_kills = -1;
+    s.kills = 3;
+    CHECK(kills(s) == 3);
+    CHECK(!retired(s));
+
+    // The save file's count wins, and kills are written back to it.
+    g_test_file_kills = 7;
+    CHECK(kills(s) == 7);
+    add_kill(s);
+    CHECK(g_test_file_kills == 8 && s.kills == 8);
+    CHECK(!retired(s));
+    add_kill(s);
+    CHECK(g_test_file_kills == kKillsToRetire);
+    CHECK(retired(s));
+    // The count saturates at what the save byte can hold.
+    g_test_file_kills = 15;
+    add_kill(s);
+    CHECK(g_test_file_kills == 15);
+
+    // The retail game keeps it dormant until the SA-X elevator cutscene.
+    gba::GbaBus bus;
+    gbarecomp::set_active_bus(&bus);
+    g_test_file_kills = 0;
+    g_story_gate = true;
+    w8(gEventCounter, kEventSaXElevatorCutsceneEnds - 1);
+    CHECK(!story_ready() && dormant(s));
+    w8(gEventCounter, kEventSaXElevatorCutsceneEnds);
+    CHECK(story_ready() && !dormant(s));
+    g_story_gate = false;  // randomizers and hacks: no story gate
+    w8(gEventCounter, 0);
+    CHECK(story_ready() && !dormant(s));
+    g_test_file_kills = kKillsToRetire;
+    CHECK(dormant(s));
+    gbarecomp::set_active_bus(nullptr);
+
+    // Losing it heals it.
+    s.hp = 100;
+    s.fight = kFightKnockback;
+    lose(s);
+    CHECK(s.hp == 0 && s.fight == kFightNone);
+    g_test_file_kills = -1;
+}
+
 int main() {
     test_sector_bfs_detour_and_intercept();
     test_2d_vision_and_aiming();
@@ -388,6 +448,7 @@ int main() {
     test_reachable_spawn_selection();
     test_roaming_isolation_and_super_missile_combo();
     test_long_corridor_and_tall_shaft_bfs();
+    test_fight_health_and_kills();
     std::puts("mf_sax_tests PASS");
     return 0;
 }

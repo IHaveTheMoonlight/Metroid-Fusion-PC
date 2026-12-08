@@ -103,6 +103,14 @@ bool any_source() {
     return false;
 }
 
+// A source reporting a negative level has nothing to show right now (the
+// roaming SA-X after it gives up for good).
+bool any_visible_source() {
+    for (const Source& s : g_sources)
+        if (s.fn && s.fn() >= 0.0f) return true;
+    return false;
+}
+
 // Does this OAM entry draw any of our tiles, or use palette row 15?
 bool uses_radar(uint16_t a0, uint16_t a1, uint16_t a2) {
     if ((a0 & 0x0300) == 0x0200) return false;  // disabled
@@ -353,7 +361,8 @@ int on_hud_draw_oam(uint32_t addr, int, ArmCpuState* cpu) {
         g_drawn = false;
         g_tiles_valid = g_pal_valid = false;
     }
-    if (r8(gEscapeStatus)) {  // the escape timer has the HUD
+    // The escape timer has the HUD, or no source has anything to show.
+    if (r8(gEscapeStatus) || !any_visible_source()) {
         restore_slot7();
         return 0;
     }

@@ -71,7 +71,12 @@ and enable **System → Skip new-game intro** before starting a new file.
   to room through doors; get far enough ahead or put a couple of rooms between
   you to lose it. It never appears on its own in boss, save, recharge or
   Navigation rooms but can follow you into them (your ship's docking bay is
-  always safe). Made for randomizer runs; single player only.
+  always safe). On the retail game it only starts after the elevator
+  cutscene where the SA-X first appears. Once you have the Wave Beam you can
+  fight it like the SA-X boss: charged shots (even with the Ice Beam) and
+  Screw Attack or Speed Booster contact hurt it. Beat it and it turns into its
+  core-X and flies off; after nine kills on a save file it stops hunting you.
+  Made for randomizer runs; single player only.
 - **Fast save loading** (ROM **Options**, off by default): after loading a
   file or starting a new game, Samus skips the save-load glow, the ship's
   beam-down and the facing-the-screen pause; your first button press takes

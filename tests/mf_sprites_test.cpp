@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -62,6 +63,138 @@ int build_from_folder(const RecompLauncherCSprites* p,
     return 0;
 }
 
+
+// MF_TEST_FULL_PACK: a full-body (MFS3/MFS4) pack. Saving suit colours must
+// keep its sprites and frame bindings byte for byte, and with MF_TEST_ROM the
+// preview poses must come back at the pack's scale.
+int check_full_pack(const RecompLauncherCSprites* p,
+                    const std::filesystem::path& pack, const char* source,
+                    const char* rom) {
+    std::error_code ec;
+    if (!p->install_pack(p->ctx, source)) {
+        std::printf("full: install failed\n");
+        return 1;
+    }
+    auto read_bin = [](const std::filesystem::path& path) {
+        std::ifstream f(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f),
+                           std::istreambuf_iterator<char>());
+    };
+    const std::string before = read_bin(pack);
+    const unsigned scale = static_cast<unsigned char>(before[4]);
+    std::uint16_t banks[4 * 16] = {};
+    for (int b = 0; b < 4 && b < p->palette_count; ++b)
+        if (!p->palette_get(p->ctx, b, banks + b * 16)) return 1;
+    banks[1] = 0x001f;                       // Fusion colour 1 -> red
+    char msg[256] = {};
+    if (!p->palette_save(p->ctx, banks, msg, sizeof(msg))) {
+        std::printf("full: save failed: %s\n", msg);
+        return 1;
+    }
+    const std::string after = read_bin(pack);
+    std::uint16_t check[16] = {};
+    p->palette_get(p->ctx, 0, check);
+    // Header, sprites and bindings come first and must be unchanged.
+    const std::size_t head = before.size() < 4096 ? before.size() : 4096;
+    const bool kept = after.size() >= head && after.compare(0, head, before, 0, head) == 0;
+    std::printf("full: magic=%.4s kept=%d colour1=%04x\n", after.c_str(), kept ? 1 : 0, check[1]);
+    if (!kept || check[1] != 0x001f || after.compare(0, 4, before, 0, 4) != 0) return 1;
+    if (rom && rom[0] && p->pose_pixels_scaled) {
+        static unsigned char px[384 * 384];
+        for (int i = 0; i < p->pose_count; ++i) {
+            int w = 0, h = 0, k = 0;
+            const int ok = p->pose_pixels_scaled(p->ctx, rom, i, px, sizeof(px), &w, &h, &k);
+            std::printf("full: pose %d ok=%d %dx%d scale=%d\n", i, ok, w, h, k);
+            if (!ok || (i < 2 && static_cast<unsigned>(k) != scale)) return 1;
+        }
+    }
+    std::filesystem::remove(pack, ec);
+    return 0;
+}
+
+// The SA-X enemy target edits sax.mfs. Without one the SA-X is drawn as the
+// cartridge Samus in SA-X colours; saving colours writes a colours-only
+// sax.mfs, and installing needs full-body art (colour/tile packs are refused).
+int check_sax_target(const RecompLauncherCSprites* p, const std::filesystem::path& dir,
+                     const char* full, const char* rom) {
+    if (p->target_count < 2 || !p->set_target || !p->target_name) return 1;
+    std::error_code ec;
+    const auto sax = dir / "sax.mfs";
+    std::filesystem::remove(sax, ec);
+    p->set_target(p->ctx, 1);
+    char msg[256] = {};
+    const int st = p->status(p->ctx, msg, sizeof(msg));
+    const char* bank_name = p->palette_name(p->ctx, 0);
+    std::printf("sax: target=%s status=%d (%s) banks=%d bank0=%s\n", p->target_name(p->ctx, 1), st,
+                msg, p->palette_count, bank_name ? bank_name : "-");
+    int failed = st != 0 || p->palette_count != 1 || !bank_name || std::strcmp(bank_name, "SA-X") != 0;
+    std::uint16_t bank[16] = {}, orig[16] = {};
+    p->palette_get(p->ctx, 0, orig);
+    std::memcpy(bank, orig, sizeof(bank));
+    bank[1] ^= 0x1f;
+    const int colours_saved = p->palette_save(p->ctx, bank, msg, sizeof(msg));
+    const int colours_status = p->status(p->ctx, msg, sizeof(msg));
+    std::printf("sax: colours-only save=%d status=%d (%s)\n", colours_saved, colours_status, msg);
+    if (!colours_saved || colours_status != 1 || !std::filesystem::exists(sax, ec)) failed = 1;
+    // Back to the cartridge colours: nothing is left to save, so sax.mfs goes.
+    if (!p->palette_save(p->ctx, orig, msg, sizeof(msg)) || std::filesystem::exists(sax, ec)) {
+        std::printf("sax: cartridge colours kept a sax.mfs\n");
+        failed = 1;
+    }
+    static unsigned char px[384 * 384];
+    if (rom && rom[0]) {
+        for (int i = 0; i < p->pose_count; ++i) {
+            int w = 0, h = 0, k = 0;
+            const int ok = p->pose_pixels_scaled(p->ctx, rom, i, px, sizeof(px), &w, &h, &k);
+            std::printf("sax: cartridge pose %d ok=%d %dx%d scale=%d\n", i, ok, w, h, k);
+            if (!ok || k != 1 || w < 8 || h < 8) failed = 1;
+        }
+    }
+    // A colours-only pack has nothing to draw over the SA-X.
+    const auto tiles_only = dir / "mf_sprite_test_colours.mfs";
+    {
+        std::ofstream f(tiles_only, std::ios::binary);
+        const unsigned char rec[4] = {0x7c, 0xdd, 0x28, 0x80};
+        f.write("MFS1", 4);
+        f.write(reinterpret_cast<const char*>(rec), 4);
+        f.write(std::string(32, '\0').data(), 32);
+    }
+    if (p->install_pack(p->ctx, tiles_only.string().c_str())) {
+        std::printf("sax: accepted a colours-only pack\n");
+        failed = 1;
+    }
+    std::filesystem::remove(tiles_only, ec);
+    if (full && full[0]) {
+        if (!p->install_pack(p->ctx, full)) {
+            std::printf("sax: full pack install failed\n");
+            failed = 1;
+        } else {
+            std::printf("sax: installed status=%d\n", p->status(p->ctx, msg, sizeof(msg)));
+            p->palette_get(p->ctx, 0, bank);
+            bank[1] = 0x001f;
+            const int saved = p->palette_save(p->ctx, bank, msg, sizeof(msg));
+            std::uint16_t check[16] = {};
+            p->palette_get(p->ctx, 0, check);
+            std::printf("sax: save=%d colour1=%04x (%s)\n", saved, check[1], msg);
+            if (!saved || check[1] != 0x001f) failed = 1;
+            if (rom && rom[0]) {
+                for (int i = 0; i < p->pose_count; ++i) {
+                    int w = 0, h = 0, k = 0;
+                    const int ok = p->pose_pixels_scaled(p->ctx, rom, i, px, sizeof(px), &w, &h, &k);
+                    std::printf("sax: pack pose %d ok=%d %dx%d scale=%d\n", i, ok, w, h, k);
+                    if (!ok || k < 2) failed = 1;
+                }
+            }
+        }
+        p->clear_pack(p->ctx);
+    }
+    p->set_target(p->ctx, 0);
+    if (p->palette_count != 4) failed = 1;
+    std::filesystem::remove(sax, ec);
+    std::filesystem::remove(dir / "sax.mfs.bak", ec);
+    return failed;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -92,6 +225,10 @@ int main(int argc, char** argv) {
         if (failed) return 1;
         failed = build_from_folder(p, rom_dir, pack, rom, "rom", 10000);
     }
+
+    const char* full = std::getenv("MF_TEST_FULL_PACK");
+    if (!failed && full && full[0]) failed = check_full_pack(p, pack, full, rom);
+    if (!failed) failed = check_sax_target(p, pack.parent_path(), full, rom);
 
     if (std::getenv("MF_TEST_KEEP")) return failed ? 1 : 0;
     std::filesystem::remove_all(dir, ec);

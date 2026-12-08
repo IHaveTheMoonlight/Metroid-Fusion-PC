@@ -61,6 +61,8 @@ struct LocalFrame {
     bool rom_tile_index_built = false;
     unsigned rom_index_builds = 0;
     unsigned prev_body_oam_offset = 0;
+    unsigned prev_body_gfx = 0;
+    unsigned prev_legs_gfx = 0;
     unsigned banks = 0;
     std::uint32_t hud_key = 0;  // beta life bar drawn into tiles (0 = none)
     bool valid = false;
@@ -156,8 +158,11 @@ int signed_8bit_hw_y(unsigned v) {
 
 // Fusion emits each body as a contiguous copy of its ROM OAM list. Only
 // position and priority change. The booster echo repeats that list later.
+// `a0_ignore` / `a2_mask` leave out attribute bits the caller rewrites (the
+// SA-X sets the mosaic bit and adds its palette row).
 bool match_body_oam(const gba::GbaBus& bus, unsigned oam_off, unsigned first_slot,
-                    gba::ObjFullSpriteOverride& out, unsigned& next_slot) {
+                    gba::ObjFullSpriteOverride& out, unsigned& next_slot,
+                    unsigned a0_ignore = 0, unsigned a2_mask = 0xf3ffu) {
     if (!bus.rom_ptr() || !bus.oam_ptr() || oam_off + 2u > bus.rom_size()) return false;
     const Byte* frame = bus.rom_ptr() + oam_off;
     const unsigned count = read16(frame);
@@ -171,9 +176,10 @@ bool match_body_oam(const gba::GbaBus& bus, unsigned oam_off, unsigned first_slo
         for (; i < count; ++i) {
             const Byte* e = obj + i * 8;
             const Byte* p = part + i * 6;
-            if (read16(e) != ((read16(p) & 0xff00u) | ((read16(p) + ay) & 255u)) ||
+            if (((read16(e) ^ ((read16(p) & 0xff00u) | ((read16(p) + ay) & 255u))) &
+                 ~a0_ignore & 0xffffu) ||
                 read16(e + 2) != ((read16(p + 2) & 0xfe00u) | ((read16(p + 2) + ax) & 511u)) ||
-                ((read16(e + 4) ^ read16(p + 4)) & 0xf3ffu)) break;
+                ((read16(e + 4) ^ read16(p + 4)) & a2_mask)) break;
         }
         if (i != count) continue;
         const unsigned a0 = read16(obj), a2 = read16(obj + 4);
@@ -194,16 +200,27 @@ bool match_body_oam(const gba::GbaBus& bus, unsigned oam_off, unsigned first_slo
 gba::ObjFullSpriteOverride resolve_local_full_sprite(const gba::GbaBus& bus,
                                                      const MfSkinPack& skin,
                                                      const Byte* graphics,
-                                                     gba::ObjFullSpriteOverride& echo) {
+                                                     gba::ObjFullSpriteOverride& echo,
+                                                     bool& hide_arm_cannon) {
+    hide_arm_cannon = false;
     if (!skin.has_frames()) return {};
-    const unsigned oam_addr = read16(graphics) | (read16(graphics + 2) << 16);
-    const unsigned cur_oam = (oam_addr >= rom_base) ? (oam_addr - rom_base) : 0u;
+    auto rom_off = [&](unsigned at) {
+        const unsigned addr = read16(graphics + at) | (read16(graphics + at + 2) << 16);
+        return addr >= rom_base ? addr - rom_base : 0u;
+    };
+    const unsigned cur_oam = rom_off(0x00);
+    // gSamusGraphicsInfo body/legs top-half pointers: several frames share
+    // one OAM layout with different art, and MFS4 bindings tell them apart.
+    const unsigned cur_body = rom_off(0x04);
+    const unsigned cur_legs = rom_off(0x14);
 
-    auto try_oam = [&](unsigned oam_off, bool& matched_hw) -> gba::ObjFullSpriteOverride {
+    auto try_oam = [&](unsigned oam_off, unsigned body, unsigned legs,
+                       bool& matched_hw) -> gba::ObjFullSpriteOverride {
         matched_hw = false;
         if (!oam_off) return {};
         MfSkinPack::ResolvedFrame rf{};
-        const bool bound = skin.find_frame(oam_off, rf);
+        const bool armed = (bus.iwram_ptr()[mf_samus_weapon_highlight_offset] & 1u) != 0;
+        const bool bound = skin.find_frame(oam_off, rf, body, legs, armed);
         gba::ObjFullSpriteOverride out{};
         unsigned next_slot = 0;
         if (!match_body_oam(bus, oam_off, 0, out, next_slot)) return {};
@@ -217,6 +234,8 @@ gba::ObjFullSpriteOverride resolve_local_full_sprite(const gba::GbaBus& bus,
         out.replace_tile_end = rf.replace_tile_end;
         out.hflip = rf.hflip;
         out.vflip = rf.vflip;
+        hide_arm_cannon = mf_skin_hides_cannon(rf.hide_arm_cannon, rf.armed_cannon,
+                                               bus.iwram_ptr());
         if (bus.iwram_ptr()[0x12e4]) {  // gSamusEcho.active
             auto copy = out;
             if (match_body_oam(bus, oam_off, next_slot, copy, next_slot)) echo = copy;
@@ -225,15 +244,19 @@ gba::ObjFullSpriteOverride resolve_local_full_sprite(const gba::GbaBus& bus,
     };
 
     bool matched_cur = false;
-    auto ov = try_oam(cur_oam, matched_cur);
+    auto ov = try_oam(cur_oam, cur_body, cur_legs, matched_cur);
     if (matched_cur) {
         local.prev_body_oam_offset = cur_oam;
+        local.prev_body_gfx = cur_body;
+        local.prev_legs_gfx = cur_legs;
         return ov;
     }
     if (local.prev_body_oam_offset && local.prev_body_oam_offset != cur_oam) {
         bool matched_prev = false;
-        auto prev_ov = try_oam(local.prev_body_oam_offset, matched_prev);
+        auto prev_ov = try_oam(local.prev_body_oam_offset, local.prev_body_gfx,
+                               local.prev_legs_gfx, matched_prev);
         if (matched_prev) return prev_ov;
+        hide_arm_cannon = false;
     }
     return {};
 }
@@ -265,7 +288,182 @@ gba::ObjPresentationView beta_hud_only_view(const Byte* vram, std::uint32_t key)
     return view;
 }
 
+// ---- SA-X enemy (sax.mfs, else the cartridge Samus) ----
+// gSaXData (iwram): the SA-X's Samus-style body. +0 is on screen when > 1,
+// +1 pose, +4 missiles armed, +0x14 top gfx and +0x20 OAM list pointers.
+constexpr unsigned sax_data_offset = 0x1458;
+// gSaXPalette (iwram): the SA-X body colours before any screen fade.
+constexpr unsigned sax_palette_offset = 0x4d90;
+// The Samus-layout SA-X suit bank: the colours Samus-format art is drawn in.
+constexpr unsigned sax_suit_bank = 0x28dddc;
+
+bool g_sax_enabled = false;
+
+struct SaxScaled {
+    std::vector<Byte> pixels;
+    std::uint16_t width = 0, height = 0;
+};
+std::unordered_map<std::uint64_t, SaxScaled> sax_scaled;
+std::array<Byte, 512> sax_palettes{};
+std::vector<Byte> sax_hires_tiles;
+std::array<Byte, 128 * 32> sax_hires_source{};
+unsigned sax_hires_scale = 0;
+
+unsigned read32(const Byte* bytes) { return read16(bytes) | (read16(bytes + 2) << 16); }
+
+// Nearest-neighbour copy of a 4bpp frame from `from` to `to` pixels per GBA
+// pixel, for an SA-X pack at another scale than Samus's.
+const SaxScaled& sax_rescaled(const MfSkinPack::ResolvedFrame& rf, unsigned from, unsigned to) {
+    const auto key = reinterpret_cast<std::uintptr_t>(rf.pixels_4bpp) ^
+                     (static_cast<std::uint64_t>(to) << 60);
+    auto& s = sax_scaled[key];
+    if (!s.pixels.empty()) return s;
+    s.width = static_cast<std::uint16_t>(std::max(1u, (rf.width * to + from - 1) / from));
+    s.height = static_cast<std::uint16_t>(std::max(1u, (rf.height * to + from - 1) / from));
+    const std::size_t src_stride = (rf.width + 1u) / 2u, dst_stride = (s.width + 1u) / 2u;
+    s.pixels.assign(dst_stride * s.height, 0);
+    for (unsigned y = 0; y < s.height; ++y) {
+        const unsigned sy = std::min<unsigned>(y * from / to, rf.height - 1u);
+        for (unsigned x = 0; x < s.width; ++x) {
+            const unsigned sx = std::min<unsigned>(x * from / to, rf.width - 1u);
+            const Byte b = rf.pixels_4bpp[sy * src_stride + sx / 2];
+            const Byte c = (sx & 1) ? (b >> 4) : (b & 15);
+            s.pixels[y * dst_stride + x / 2] |= static_cast<Byte>((x & 1) ? c << 4 : c);
+        }
+    }
+    return s;
+}
+
+// Draws Samus-style art over the SA-X: an extra full sprite that replaces the
+// SA-X body's own OAM entries, in the SA-X suit colours (the pack's, else the
+// cartridge's; faded like the game's SA-X palette) at palette bank `bank`. The
+// art is the SA-X pack's frame, else the cartridge Samus frame for that pose.
+bool sax_full_sprite(const gba::GbaBus& bus, const Byte* obj_pal, unsigned scale,
+                     gba::ObjFullSpriteOverride& out, Byte* colours, unsigned& bank) {
+    const auto& pack = mf_local_sax_skin();
+    const Byte* ram = bus.iwram_ptr();
+    const Byte* sax = ram + sax_data_offset;
+    if (sax[0] < 2) return false;
+    auto rom_off = [](unsigned addr) { return addr >= rom_base ? addr - rom_base : 0u; };
+    const unsigned oam = rom_off(read32(sax + 0x20));
+    const unsigned gfx = rom_off(read32(sax + 0x14));
+    if (!oam || !gfx) return false;
+    // The game updates gSaXData before the new OAM list reaches the hardware
+    // (as with Samus), so a frame that does not match yet falls back to the
+    // previous one for that frame.
+    static unsigned prev_oam = 0, prev_gfx = 0;
+    static bool prev_armed = false;
+    const bool armed = sax[4] != 0;
+    MfSkinPack::ResolvedFrame rf{};
+    unsigned next_slot = 0;
+    unsigned k = 1;   // the art's pixels per GBA pixel
+    auto try_frame = [&](unsigned o, unsigned g, bool a) {
+        if (mf_sax_resolve_frame(pack, o, g, a, rf)) k = pack.scale();
+        else if (mf_sax_cartridge_frame(bus.rom_ptr(), bus.rom_size(), o, g, rf)) k = 1;
+        else return false;
+        return match_body_oam(bus, o, 0, out, next_slot, 0x1000u, 0x03ffu);
+    };
+    if (try_frame(oam, gfx, armed)) {
+        prev_oam = oam;
+        prev_gfx = gfx;
+        prev_armed = armed;
+    } else if (!prev_oam || prev_oam == oam || !try_frame(prev_oam, prev_gfx, prev_armed)) {
+        return false;
+    }
+    // Row 5 is the hit flash (the roaming SA-X can be shot): the same art in
+    // the flash colours. Any other row but its own (8), the freeze, is in
+    // colours meant for the vanilla sprite: keep the vanilla SA-X.
+    bank = out.palette_bank;
+    const bool flash = bank == 5;
+    if (bank != 8 && !flash) return false;
+    out.hide_oam_begin = static_cast<std::uint8_t>(out.key & 0xffu);
+    out.hide_oam_end = static_cast<std::uint8_t>(next_slot);
+    out.replace_tile_end = 0;
+    out.hflip = rf.hflip;
+    out.vflip = rf.vflip;
+    if (k == scale) {
+        out.pixels_4bpp = rf.pixels_4bpp;
+        out.width = rf.width;
+        out.height = rf.height;
+        out.offset_x = rf.offset_x;
+        out.offset_y = rf.offset_y;
+    } else {
+        const auto& s = sax_rescaled(rf, k, scale);
+        out.pixels_4bpp = s.pixels.data();
+        out.width = s.width;
+        out.height = s.height;
+        out.offset_x = static_cast<std::int16_t>(rf.offset_x * static_cast<int>(scale) / static_cast<int>(k));
+        out.offset_y = static_cast<std::int16_t>(rf.offset_y * static_cast<int>(scale) / static_cast<int>(k));
+    }
+    if (flash) {
+        std::copy_n(obj_pal + bank * 32, 32, colours);
+        return true;
+    }
+    const Byte* suit = pack.find(MfSkinPack::palette_key | sax_suit_bank);
+    if (!suit) {
+        if (bus.rom_size() < sax_suit_bank + 32) return false;
+        suit = bus.rom_ptr() + sax_suit_bank;
+    }
+    const Byte* live = obj_pal + bank * 32;
+    const Byte* unfaded = ram + sax_palette_offset;
+    if (std::memcmp(unfaded, live, 32) == 0 ||
+        !mf_fade_palette_like(unfaded, live, suit, colours))
+        std::copy_n(suit, 32, colours);
+    return true;
+}
+
+// Adds the SA-X to `view`: its art at the view's hi-res scale, else at the
+// SA-X pack's own scale (1x for the cartridge Samus frames, which then draw
+// natively and leave the rest of the frame as it was), with palette banks up
+// to the SA-X's.
+void add_sax(gba::ObjPresentationView& view, const gba::GbaBus& bus, const Byte* pal) {
+    if (read16(bus.iwram_ptr() + 0xbde) != 1) return;
+    const auto& pack = mf_local_sax_skin();
+    const unsigned pack_scale = pack.has_frames() ? pack.scale() : 1u;
+    const bool view_hires = view.hires_scale >= 2 &&
+        (view.hires_tiles || view.full_sprite.pixels_4bpp);
+    const unsigned scale = view_hires ? view.hires_scale : pack_scale;
+    const Byte* obj_pal = pal + 0x200;
+    Byte colours[32];
+    unsigned bank = 0;
+    gba::ObjFullSpriteOverride sax{};
+    if (!sax_full_sprite(bus, obj_pal, scale, sax, colours, bank)) return;
+    if (!view_hires && scale >= 2 && view.tiles && view.tile_bytes >= sax_hires_source.size()) {
+        // 1x Samus tiles (a colours-only or 1x pack, or the beta life bar)
+        // need hi-res copies once the SA-X is drawn hi-res.
+        if (sax_hires_scale != scale ||
+            std::memcmp(view.tiles, sax_hires_source.data(), sax_hires_source.size())) {
+            std::copy_n(view.tiles, sax_hires_source.size(), sax_hires_source.data());
+            const std::size_t tb = 32u * scale * scale;
+            sax_hires_tiles.assign(128 * tb, 0);
+            for (unsigned t = 0; t < 128; ++t)
+                upscale_1x_tile_nearest(view.tiles + t * 32u, scale, sax_hires_tiles.data() + t * tb);
+            sax_hires_scale = scale;
+        }
+        view.tile_bytes = sax_hires_source.size();
+        view.hires_tiles = sax_hires_tiles.data();
+    }
+    std::copy_n(obj_pal, sax_palettes.size(), sax_palettes.data());
+    if (view.palettes && view.palette_banks)
+        std::copy_n(view.palettes, std::min(view.palette_banks, 16u) * 32u, sax_palettes.data());
+    std::copy_n(colours, 32, sax_palettes.data() + bank * 32);
+    view.palettes = sax_palettes.data();
+    view.palette_banks = std::max(view.palette_banks, bank + 1);
+    view.hires_scale = scale;
+    sax.palette_bank = static_cast<std::uint8_t>(bank);
+    view.extra_sprite = sax;
+}
+
+gba::ObjPresentationView samus_only_view(const Byte* vram, const Byte* pal);
+
 gba::ObjPresentationView samus_obj_view(const Byte* vram, const Byte* pal) {
+    auto view = samus_only_view(vram, pal);
+    const auto* bus = gbarecomp::active_bus();
+    if (g_sax_enabled && bus && bus->vram_ptr() == vram) add_sax(view, *bus, pal);
+    return view;
+}
+
+gba::ObjPresentationView samus_only_view(const Byte* vram, const Byte* pal) {
     const auto* bus = gbarecomp::active_bus();
     if (!bus || bus->vram_ptr() != vram) return {};
     std::uint32_t hud_key = 0;
@@ -308,13 +506,35 @@ gba::ObjPresentationView samus_obj_view(const Byte* vram, const Byte* pal) {
     }
     local.valid = true;
     gba::ObjFullSpriteOverride echo{};
-    const auto full_sprite = resolve_local_full_sprite(*bus, skin, graphics, echo);
+    bool hide_arm_cannon = false;
+    const auto full_sprite = resolve_local_full_sprite(*bus, skin, graphics, echo, hide_arm_cannon);
+    const Byte* tiles_out = local.tiles.data();
+    const Byte* hires_out = local.hires_scale > 1 ? local.hires_tiles.data() : nullptr;
+    if (hide_arm_cannon && full_sprite.pixels_4bpp) {
+        // The frame art already contains the cannon and its effects, so the
+        // game's arm-cannon OBJs (tiles 64-79 and 96-111, 2D mapping) draw
+        // nothing. The HUD tiles from 80 up are kept.
+        static MfSamusTiles no_cannon;
+        static std::vector<Byte> no_cannon_hires;
+        no_cannon = local.tiles;
+        for (unsigned row : {64u, 96u})
+            std::fill_n(no_cannon.begin() + row * 32u, 16u * 32u, Byte{0});
+        tiles_out = no_cannon.data();
+        if (hires_out) {
+            const std::size_t tb = 32u * local.hires_scale * local.hires_scale;
+            no_cannon_hires = local.hires_tiles;
+            for (unsigned row : {64u, 96u})
+                if ((row + 16u) * tb <= no_cannon_hires.size())
+                    std::fill_n(no_cannon_hires.begin() + row * tb, 16u * tb, Byte{0});
+            hires_out = no_cannon_hires.data();
+        }
+    }
     return {
-        local.tiles.data(),
+        tiles_out,
         local.tiles.size(),
         local.palettes.data(),
         banks,
-        local.hires_scale > 1 ? local.hires_tiles.data() : nullptr,
+        hires_out,
         local.hires_scale,
         full_sprite, echo,
     };
@@ -327,10 +547,14 @@ void mf_skin_invalidate_cache() {
     hud_only.valid = false;
     local.prev_slot_offset.fill(0);
     local.prev_body_oam_offset = 0;
+    local.prev_body_gfx = 0;
+    local.prev_legs_gfx = 0;
     local.rom_tile_index.clear();
     local.indexed_rom = nullptr;
     local.indexed_rom_size = 0;
     local.rom_tile_index_built = false;
+    sax_scaled.clear();
+    sax_hires_scale = 0;
 }
 
 unsigned mf_skin_rom_index_build_count() {
@@ -346,15 +570,19 @@ void mf_skin_begin_rom(const Byte* rom, std::size_t size) {
     const bool usa_based = rom && size >= 0xB0 && std::memcmp(rom + 0xAC, "AMTE", 4) == 0;
     g_skin_enabled = !mf_local_skin().empty() &&
         (mf_has_usa_coop_layout(rom, size) || mf_is_mars_rom(rom, size) || usa_based);
+    // The SA-X is always drawn as Samus-style art (the cartridge Samus unless
+    // sax.mfs has its own), in the USA layout the frame table is keyed on.
+    g_sax_enabled = mf_has_usa_coop_layout(rom, size) || usa_based;
     mf_beta_hud_set_enabled(false);
-    gba::g_obj_presentation_provider = g_skin_enabled ? samus_obj_view : nullptr;
+    gba::g_obj_presentation_provider =
+        g_skin_enabled || g_sax_enabled ? samus_obj_view : nullptr;
 }
 
 void mf_skin_set_beta_hud(bool enabled) {
     mf_beta_hud_set_enabled(enabled);
     mf_skin_invalidate_cache();
     gba::g_obj_presentation_provider =
-        g_skin_enabled || enabled ? samus_obj_view : nullptr;
+        g_skin_enabled || g_sax_enabled || enabled ? samus_obj_view : nullptr;
 }
 
 void mf_samus_tiles(const gba::GbaBus& bus, MfSamusTiles& tiles,

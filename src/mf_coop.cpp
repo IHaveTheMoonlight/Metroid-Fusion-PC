@@ -1862,13 +1862,23 @@ void compose_coop(GbaMultiplayerSession& session, unsigned seat, Byte* pixels, s
             const std::uint32_t atlas_id = gba::add_hires_obj_external_atlas(
                 static_cast<unsigned>(view.width), screen_height,
                 peer_hires.data(), 128u, skin.scale());
-            if (placement & 0x1000)
+            const std::uint32_t body_oam_addr = read32(graphics);
+            MfSkinPack::ResolvedFrame rf{};
+            const std::uint32_t body_gfx_addr = read32(graphics + 0x04);
+            const std::uint32_t legs_gfx_addr = read32(graphics + 0x14);
+            auto rom_off = [](std::uint32_t a) { return a >= 0x08000000u ? a - 0x08000000u : 0u; };
+            const bool has_full = body_oam_addr >= 0x08000000u &&
+                skin.find_frame(body_oam_addr - 0x08000000u, rf,
+                                rom_off(body_gfx_addr), rom_off(legs_gfx_addr),
+                                (r[mf_samus_weapon_highlight_offset] & 1u) != 0);
+            // Frame art that draws its own cannon hides the game's arm layer.
+            const bool draw_arm = !(has_full &&
+                mf_skin_hides_cannon(rf.hide_arm_cannon, rf.armed_cannon, r));
+            if ((placement & 0x1000) && draw_arm)
                 enqueue_hires_oam(static_cast<unsigned>(view.width), view.offset, remote, arm, x, y,
                                   atlas_id, skin.scale(), samus_pal, pal_colors,
                                   clip_left, clip_right, default_prio);
-            const std::uint32_t body_oam_addr = read32(graphics);
-            MfSkinPack::ResolvedFrame rf{};
-            if (body_oam_addr >= 0x08000000u && skin.find_frame(body_oam_addr - 0x08000000u, rf)) {
+            if (has_full) {
                 const std::uint32_t fs_atlas = gba::add_hires_obj_external_sprite(
                     static_cast<unsigned>(view.width), screen_height,
                     rf.pixels_4bpp, rf.width, rf.height, skin.scale());
@@ -1902,7 +1912,7 @@ void compose_coop(GbaMultiplayerSession& session, unsigned seat, Byte* pixels, s
                                   atlas_id, skin.scale(), samus_pal, pal_colors,
                                   clip_left, clip_right, default_prio);
             }
-            if (placement & 0x2000)
+            if ((placement & 0x2000) && draw_arm)
                 enqueue_hires_oam(static_cast<unsigned>(view.width), view.offset, remote, arm, x, y,
                                   atlas_id, skin.scale(), samus_pal, pal_colors,
                                   clip_left, clip_right, default_prio);

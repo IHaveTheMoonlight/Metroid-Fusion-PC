@@ -116,6 +116,42 @@ async def main():
         assert not mf_online._valid_samus_skin(make_mfs3(2, [(16, 16, b"\x22" * 128)], [(0x2C0000, 1, 0, 0, 0, 64)]))
         assert not mf_online._valid_samus_skin(make_mfs3(2, [(16, 16, b"\x22" * 128)], [(0x2C0000, 0, 0, 0, 4, 64)]))
 
+        def make_mfs4(scale, sprites, bindings):
+            out = bytearray(b"MFS4" + bytes([scale, 0]) + len(sprites).to_bytes(2, "little"))
+            for w, h, pix in sprites:
+                out += w.to_bytes(2, "little") + h.to_bytes(2, "little") + pix
+            out += len(bindings).to_bytes(4, "little")
+            for oam_off, body, legs, sp_id, ox, oy, flags, rep_end in bindings:
+                out += (oam_off.to_bytes(4, "little") + body.to_bytes(4, "little") +
+                        legs.to_bytes(4, "little") + sp_id.to_bytes(2, "little") +
+                        ox.to_bytes(2, "little", signed=True) + oy.to_bytes(2, "little", signed=True) +
+                        bytes([flags, rep_end]))
+            return bytes(out)
+
+        spr = [(16, 16, b"\x22" * 128)]
+        # One OAM layout told apart by body graphics; the wildcard binding sorts first.
+        assert mf_online._valid_samus_skin(make_mfs4(1, spr, [
+            (0x2C0000, 0, 0, 0, -8, -16, 0, 128),
+            (0x2C0000, 0x2B6000, 0x2B7000, 0, -8, -16, 0, 128),
+            (0x2C0000, 0x2B6100, 0x2B7000, 0, -8, -16, 0, 128)]))
+        assert not mf_online._valid_samus_skin(make_mfs4(1, spr, [
+            (0x2C0000, 0x2B6100, 0, 0, 0, 0, 0, 128), (0x2C0000, 0x2B6000, 0, 0, 0, 0, 0, 128)]))
+        assert not mf_online._valid_samus_skin(make_mfs4(1, spr, [(0x2C0000, 0x100000, 0, 0, 0, 0, 0, 128)]))
+        assert not mf_online._valid_samus_skin(make_mfs4(1, spr, [(0x2C0000, 0, 0, 1, 0, 0, 0, 128)]))
+        # Bits 2-4 (hide the arm cannon, open cannon when armed, missile-mode
+        # variant) are MFS4-only; higher bits stay invalid.
+        assert mf_online._valid_samus_skin(make_mfs4(1, spr, [(0x2C0000, 0, 0, 0, 0, 0, 4, 128)]))
+        assert mf_online._valid_samus_skin(make_mfs4(1, spr, [(0x2C0000, 0, 0, 0, 0, 0, 12, 128)]))
+        assert not mf_online._valid_samus_skin(make_mfs4(1, spr, [(0x2C0000, 0, 0, 0, 0, 0, 32, 128)]))
+        # A missile-mode variant shares its plain binding's key and sorts after it.
+        assert mf_online._valid_samus_skin(make_mfs4(1, spr, [
+            (0x2C0000, 0x2B6000, 0, 0, 0, 0, 4, 128), (0x2C0000, 0x2B6000, 0, 0, 0, 0, 20, 128)]))
+        assert not mf_online._valid_samus_skin(make_mfs4(1, spr, [
+            (0x2C0000, 0x2B6000, 0, 0, 0, 0, 20, 128), (0x2C0000, 0x2B6000, 0, 0, 0, 0, 4, 128)]))
+        assert not mf_online._valid_samus_skin(make_mfs4(1, spr, [
+            (0x2C0000, 0x2B6000, 0, 0, 0, 0, 4, 128), (0x2C0000, 0x2B6000, 0, 0, 0, 0, 4, 128)]))
+        assert not mf_online._valid_samus_skin(make_mfs3(1, spr, [(0x2C0000, 0, 0, 0, 4, 128)]))
+
         host_skin = make_mfs1([(0x2B505A, b"\x11" * 32)])
         # Build a realistic >550 KiB MFS2 (2x) skin (>1.1 MiB hex JSON) to test body-size limit!
         guest_skin = make_mfs2(2, [(0x2B505A + i * 32, b"\x22" * 128) for i in range(4300)])

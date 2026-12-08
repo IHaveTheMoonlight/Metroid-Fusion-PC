@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Full-body sprite packs can tell more poses apart.** A new sprite pack format, `MFS4`, lets a full-body pack bind its art to the exact pose (the game reuses one sprite layout for several animations with different art), and lets a frame hide the game's own arm cannon when the art draws its own. **Browse pack...** installs it like the others, the online lobby accepts it, and older packs work as before. See `docs/SAMUS_SKIN_FORMAT.md`.
+- **The suit colour editor works with full-body sprite packs.** With a full-body pack such as an SA-X replacement installed, the Sprites page shows that pack's own art in the preview (at its full resolution) instead of the cartridge Samus, so you can recolour it and see the result. Saving keeps the pack's frames and adds your colours to it. **Copy from** now also offers every suit's original colours (*Orig. Fusion*, *Orig. Varia* and so on), including the suit you're editing, so the cartridge colours stay one click away even when a pack recolours every suit.
+- **Full-body sprite packs can show missile mode.** A pack can now give a frame separate art for when missiles are armed, or let the game's open missile cannon show over its art, so arming missiles changes the cannon as it does on the cartridge sprite.
+- **The SA-X looks like the cartridge Samus, and can have its own sprite.** The SA-X enemy is now drawn with Samus's base-game sprites in SA-X colours, whatever Samus sprite pack you use, so a custom Samus never turns up on the SA-X. To change it, set **Sprite for** on the Sprites page to **SA-X**: recolour it there, or install a full-body sprite pack (saved as `sax.mfs`) to draw it with that pack's art. **Remove pack** brings back the cartridge Samus look.
+- **You can fight the roaming SA-X.** Once you have the Wave Beam, it plays by the SA-X boss's rules: charged Wave Beam shots (and Screw Attack or Speed Booster contact) hurt it, it gets knocked back like the boss, and it keeps its wounds while it follows you. It has the boss's health (350, half on Easy). Beaten, it kneels, then turns into its blue core-X in a mosaic shimmer (the same effect the SA-X monster uses when its core-X appears), which flies away and can't be absorbed. After **nine kills** on a save file it stops hunting you and the heart monitor goes away. Kills are kept in the save file, so save after a kill to keep it. Uncharged shots and missiles bounce off, as they do on the boss. With the Ice Beam, charged shots still hurt it (a little harder) and uncharged shots freeze it.
+- **On the retail game, the roaming SA-X waits for the story.** It doesn't turn up until after the Main Deck elevator cutscene where the SA-X first appears; before that there is no SA-X and no heart monitor. Randomizer seeds and other hacks are unchanged (it can appear from the start).
+- **Fixed the missile and Power Bomb HUD being cut off in zoom-out mode** with a high-resolution sprite pack installed.
+
 ## 1.3.17 — 2026-12-08
 
 - **Roaming SA-X AI: long-corridor & tall-shaft pathfinding fixes.** Fixed the 48×32 room BFS window truncating targets in long corridors and tall shafts, replaced the linear BFS queue with a ring buffer so weighted edges can never overflow, keyed the navigation cache on quarter-blocks (and `allow_turn`) so edge-triggered jumps/drops/morphs never fire late, re-anchored the anti-camp stuck timer when Samus retreats so active pursuit never triggers false Power Bombs, improved mid-air vertical jump steering, and aligned spawn reachability flood-fill on pass-through platforms.
@@ -18,6 +28,7 @@
 - **Lighting upgrades and Retro mode.** Added a fourth **Retro** lighting setting (6-band pixel-art quantized shading over the Moody model), alongside linear-space cool-shadow hue shifting and an HDR highlight shoulder in **Moody** and **Retro** modes.
 - **Widescreen & zoom: seamless structural wall fill.** Margin fill now samples each room's deep-interior solid BG1 wall/rock blocks and tiles full 16x16 blocks past room edges, never duplicating walkable floor surfaces, ceiling trim, emissive lights, or BG2-framed artwork such as the Docking Bay and Save/Navigation rooms.
 - **Camera zoom polish.** Added native OAM X/Y unwrapping for sprites in all zoom margins, dark-room spotlight clamping so visibility stays centered at 1.25x, and automatic sharp pixel-art prescaling on non-integer zoom ratios.
+
 
 ## 1.3.14 — 2026-12-07
 

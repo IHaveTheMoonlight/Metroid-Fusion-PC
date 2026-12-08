@@ -183,8 +183,8 @@ def read_frames_manifest(path):
         w, h, pix = read_sprite_bmp(base_dir / entry["bmp"])
         id_to_idx[sid] = len(sprites)
         sprites.append((w, h, pix))
-    if len(sprites) > 512:
-        raise ValueError("too many sprites (max 512)")
+    if len(sprites) > 1024:
+        raise ValueError("too many sprites (max 1024)")
     bindings = {}
     for b in manifest.get("bindings", []):
         oam_raw = b["oam"]
@@ -198,14 +198,30 @@ def read_frames_manifest(path):
         oy = int(b.get("offset_y", 0))
         if not (-512 <= ox <= 512 and -512 <= oy <= 512):
             raise ValueError(f"binding offset out of range: ({ox}, {oy})")
-        flags = (1 if b.get("hflip") else 0) | (2 if b.get("vflip") else 0)
+        flags = ((1 if b.get("hflip") else 0) | (2 if b.get("vflip") else 0) |
+                 (4 if b.get("hide_arm_cannon") else 0) |
+                 (8 if b.get("armed_cannon") else 0) |
+                 (16 if b.get("armed") else 0))
         rep_end = int(b.get("replace_tile_end", 64))
         if not (1 <= rep_end <= 128):
             raise ValueError(f"invalid replace_tile_end {rep_end}")
-        bindings[oam_off] = (id_to_idx[sid], ox, oy, flags, rep_end)
+        # Optional body/legs graphics ROM offsets (MFS4): Fusion reuses one
+        # OAM layout for frames with different art, e.g. idle breathing.
+        gfx = []
+        for field in ("body", "legs"):
+            raw = b.get(field, 0)
+            off = int(raw, 16) if isinstance(raw, str) else int(raw)
+            if off and not (0x280000 <= off < 0x320000):
+                raise ValueError(f"invalid {field} graphics offset {raw!r}")
+            gfx.append(off)
+        # "armed": true is the missile-mode variant of the same frame (MFS4).
+        key = (oam_off, gfx[0], gfx[1], 1 if flags & 16 else 0)
+        if key in bindings:
+            raise ValueError(f"duplicate binding {oam_raw!r}")
+        bindings[key] = (id_to_idx[sid], ox, oy, flags, rep_end)
     if len(bindings) > 4096:
         raise ValueError("too many frame bindings (max 4096)")
-    sorted_bindings = [(oam_off, *bindings[oam_off]) for oam_off in sorted(bindings)]
+    sorted_bindings = [(*key[:3], *bindings[key]) for key in sorted(bindings)]
     return sprites, sorted_bindings
 
 
@@ -240,16 +256,21 @@ def compile_sheet(bitmap, palette, output, downscale_1x=False, frames=None):
                 )
     if frames is not None and not downscale_1x:
         sprites, bindings = read_frames_manifest(frames)
-        buf = bytearray(struct.pack("<4sBBH", b"MFS3", out_scale, 0, len(sprites)))
+        v4 = any(body or legs or (flags & 28) for _, body, legs, _, _, _, flags, _ in bindings)
+        magic = b"MFS4" if v4 else b"MFS3"
+        buf = bytearray(struct.pack("<4sBBH", magic, out_scale, 0, len(sprites)))
         for w, h, pix in sprites:
             buf += struct.pack("<HH", w, h) + pix
         buf += struct.pack("<I", len(bindings))
-        for oam_off, sp_id, ox, oy, flags, rep_end in bindings:
-            buf += struct.pack("<IHhhBB", oam_off, sp_id, ox, oy, flags, rep_end)
+        for oam_off, body, legs, sp_id, ox, oy, flags, rep_end in bindings:
+            if v4:
+                buf += struct.pack("<IIIHhhBB", oam_off, body, legs, sp_id, ox, oy, flags, rep_end)
+            else:
+                buf += struct.pack("<IHhhBB", oam_off, sp_id, ox, oy, flags, rep_end)
         for key in sorted(records):
             buf += struct.pack("<I", key) + records[key]
         data = bytes(buf)
-        fmt = f"MFS3 ({out_scale}x, {len(sprites)} sprites, {len(bindings)} frame bindings)"
+        fmt = f"{magic.decode()} ({out_scale}x, {len(sprites)} sprites, {len(bindings)} frame bindings)"
     else:
         header = b"MFS1" if out_scale == 1 else struct.pack("<4sBBBB", b"MFS2", out_scale, 0, 0, 0)
         data = header + b"".join(struct.pack("<I", key) + records[key] for key in sorted(records))
@@ -271,7 +292,8 @@ def main():
     build.add_argument("bitmap", type=Path)
     build.add_argument("--palettes", type=Path)
     build.add_argument("--frames", type=Path,
-                       help="optional JSON manifest of full-body custom sprites & OAM frame bindings (outputs MFS3)")
+                       help="optional JSON manifest of full-body custom sprites & OAM frame bindings "
+                            "(outputs MFS3, or MFS4 when bindings name body/legs graphics)")
     build.add_argument("--downscale-1x", action="store_true",
                        help="downsample a 2x/3x/4x sheet into a native 1x MFS1 pack")
     build.add_argument("-o", "--output", type=Path, default=Path("samus.mfs"))
