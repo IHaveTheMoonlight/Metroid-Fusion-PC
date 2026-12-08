@@ -219,15 +219,15 @@ VisionResult evaluate_vision(int sax_x, int sax_y, bool facing_right, bool alrea
     const int ady = std::abs(dy);
     r.far_x = adx > kSubPixelsPerBlock * 10;
 
-    const int max_blocks = already_alert ? 11 : 10;
+    const int max_blocks = already_alert ? 14 : 12;
     const int max_dist = max_blocks * kSubPixelsPerBlock;
     if (adx > max_dist || ady > max_dist) return r;
 
     const int eye_y = sax_y - (kSubPixelsPerBlock + kSubPixelsPerBlock / 2);
     const int target_y = samus_y - (samus_morphed ? (kSubPixelsPerBlock / 2) : kSubPixelsPerBlock);
     const bool in_front = (facing_right && dx >= -16) || (!facing_right && dx <= 16);
-    const bool close_proximity = (adx <= kSubPixelsPerBlock * 2 + 32) &&
-                                 (ady <= kSubPixelsPerBlock * 2 + 32);
+    const bool close_proximity = (adx <= kSubPixelsPerBlock * 3 + 32) &&
+                                 (ady <= kSubPixelsPerBlock * 3);
 
     const bool in_cone = already_alert || close_proximity ||
                          (in_front && ady <= adx * 2 + kSubPixelsPerBlock);
@@ -245,17 +245,17 @@ VisionResult evaluate_vision(int sax_x, int sax_y, bool facing_right, bool alrea
     if (atdy * 2 <= adx + 32) {
         r.aim = kDiagNone;
         muzzle_y = sax_y - (kSubPixelsPerBlock + 16);
-        r.can_shoot = (adx <= kSubPixelsPerBlock * 9) &&
+        r.can_shoot = (adx <= kSubPixelsPerBlock * 10) &&
                       (atdy <= kSubPixelsPerBlock + 24);
     } else if (tdy < 0) {
         r.aim = kDiagUp;
         muzzle_y = sax_y - (kSubPixelsPerBlock * 2 + 8);
-        r.can_shoot = (adx >= 32 && adx <= kSubPixelsPerBlock * 8) &&
+        r.can_shoot = (adx >= 32 && adx <= kSubPixelsPerBlock * 9) &&
                       (std::abs(atdy - adx) <= kSubPixelsPerBlock * 2 - 16);
     } else {
         r.aim = kDiagDown;
         muzzle_y = sax_y - (kSubPixelsPerBlock - 16);
-        r.can_shoot = (adx >= 32 && adx <= kSubPixelsPerBlock * 8) &&
+        r.can_shoot = (adx >= 32 && adx <= kSubPixelsPerBlock * 9) &&
                       (std::abs(atdy - adx) <= kSubPixelsPerBlock * 2 - 16);
     }
 
@@ -654,7 +654,7 @@ NavDecision plan_room_navigation(const Grid& g, int sax_x, int sax_y,
 
     const int ahead1 = sax_bx + dir;
     const int raw_dx = target_x - sax_x;
-    const bool target_behind = (facing_right && raw_dx < -48) || (!facing_right && raw_dx > 48);
+    const bool target_behind = (facing_right && raw_dx < -80) || (!facing_right && raw_dx > 80);
 
     // Measure solid wall obstacle directly ahead (1 block away, or 2 blocks away
     // before stock SaXArcCheckCollisionRunning's 1.875-block turnaround fires!).
@@ -673,7 +673,7 @@ NavDecision plan_room_navigation(const Grid& g, int sax_x, int sax_y,
         const Candidate back = eval_dir(-dir);
 
         // Already on Samus's exact tile (cur_d == 0): only turn if she clearly
-        // moved past us (with generous 48 sub-px deadzone so we never spin!).
+        // moved well past us (80 sub-px = 1.25 block deadzone so we never shimmy!).
         if (cur_d == 0) {
             if (allow_turn && target_behind) {
                 out.action = NavAction::kTurnAround;
@@ -683,20 +683,36 @@ NavDecision plan_room_navigation(const Grid& g, int sax_x, int sax_y,
             return out;
         }
 
-        // If a forward executable action strictly makes progress AND is at least
-        // as good as anything behind us, COMMIT TO IT! Never turn around while
-        // walking out from under an overhang toward a jump launch spot!
-        if (fwd.score < cur_d && fwd.score <= back.score) {
+        // Strong anti-shimmy commitment:
+        // 1) If a forward executable action strictly makes progress, keep
+        //    committing to it unless turning around saves at least 3 BFS steps.
+        if (fwd.score < cur_d && fwd.score <= back.score + 2) {
             out.action = fwd.dec.action;
             out.jump_arc = fwd.dec.jump_arc;
             out.land_bx = fwd.dec.land_bx;
             out.land_by = fwd.dec.land_by;
             return out;
         }
+        // 2) Under a solid ceiling/bridge with target above, crossing the exact
+        //    midpoint saddle between two nearly-equal exits raises dist by +1 for
+        //    one tile before dropping again. Commit forward if 2 tiles ahead
+        //    does not climb away (prevents bridge-midpoint shimmying while still
+        //    turning cleanly out of true dead ends).
+        if (target_y < sax_y - kSubPixelsPerBlock && headroom <= 2 &&
+            fwd.score <= cur_d + 1 && fwd.score <= back.score + 2) {
+            const int d2 = dist_at(sax_bx + dir * 2, sax_by);
+            if (d2 >= 0 && d2 <= cur_d + 1) {
+                out.action = fwd.dec.action;
+                out.jump_arc = fwd.dec.jump_arc;
+                out.land_bx = fwd.dec.land_bx;
+                out.land_by = fwd.dec.land_by;
+                return out;
+            }
+        }
 
-        // Turn around ONLY when an executable move behind us is STRICTLY shorter
-        // than every forward move (and makes progress), or forward is blocked.
-        if (back.score < fwd.score && back.score < cur_d) {
+        // Turn around ONLY when an executable move behind us makes progress AND
+        // either forward makes no progress or backward is meaningfully shorter.
+        if (back.score < cur_d && (fwd.score >= cur_d || back.score + 2 < fwd.score)) {
             if (allow_turn || wall1_near) {
                 out.action = NavAction::kTurnAround;
                 return out;

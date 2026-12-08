@@ -25,11 +25,11 @@
       <h1>Metroid Fusion PC</h1>
       <p>Play your Metroid Fusion ROM on Windows, solo or in online co-op with up to four players.</p>
       <div class="page-actions">
-        <a class="button primary" href="/metroid-fusion/downloads/MetroidFusionPC-windows-x64-v1.3.17.zip" download>Download for Windows</a>
+        <a class="button primary" href="/metroid-fusion/downloads/MetroidFusionPC-windows-x64-v1.3.18.zip" download>Download for Windows</a>
         <a class="button" href="#changelog">Changelog</a>
         <a class="button" href="https://discord.gg/PE5XAfsuud">Discord</a>
       </div>
-      <p class="release-meta">Windows 10 or 11, 64-bit · Version 1.3.17 · ZIP</p>
+      <p class="release-meta">Windows 10 or 11, 64-bit · Version 1.3.18 · ZIP</p>
     </header>
 
     <section class="release-section">
@@ -49,7 +49,7 @@
           <li>Open <code>MetroidFusionPC.exe</code> and select <strong>Play</strong>.</li>
         </ol>
         <p>Version 1.1.0 and later can update through the launcher. To update version 1.0.0, download the ZIP.</p>
-        <p>Version 1.3.17 ZIP SHA-256 <code>4f0bef7de1a6aca326de481fcb66a2d0db57e03d0f37d606aa15fef3fa2c7173</code></p>
+        <p>Version 1.3.18 ZIP SHA-256 <code>4c227e51ad1b41c022a43270b7c48c03365408f58b0ffe758113e879ef52acc6</code></p>
       </div>
     </section>
 
@@ -98,6 +98,15 @@
       <h2>Changelog</h2>
       <div class="release-body">
         <div class="release-log">
+          <div>
+            <h3>1.3.18 <time datetime="2026-12-08">2026-12-08</time></h3>
+            <ul>
+              <li><strong>Roaming SA-X AI: eliminated shimmying &amp; much more aggressive hunting.</strong> Hooked <code>SaXArcCheckCollisionRunning</code> natively for the roaming SA-X to remove stock&#x27;s 1.875-block premature wall turnaround, premature ledge auto-jump, and hardcoded room-43 hijack (while preserving native slope alignment); added direction-commitment and overhang saddle-point hysteresis in room BFS so SA-X never oscillates beneath bridges or platforms; removed blind stock turnarounds after falling, jumping, and shooting; tightened sector hunting speed, bias (50%–92%), and multi-room door pursuit (up to 3 rooms, 7s gap); expanded vision/hearing ranges so weapon fire, Speed Booster, Shinespark, and Power Bombs immediately trigger active pursuit; and added fast-start sprint acceleration.</li>
+              <li><strong>You can fight the roaming SA-X.</strong> Once you have the Wave Beam, it plays by the SA-X boss&#x27;s rules (350 HP, half on Easy): charged Wave Beam shots and Screw Attack / Speed Booster contact hurt it, uncharged Ice Beam freezes it while charged shots keep hurting it, it kneels and mosaics straight into its blue core-X on death, and after 9 kills on a save file it retires and hides the heart monitor.</li>
+              <li><strong>On the retail game, the roaming SA-X waits for the story.</strong> Stays dormant until after the Main Deck elevator cutscene where the SA-X first appears (randomizers and hacks are unchanged).</li>
+              <li><strong>SA-X sprites &amp; MFS4 full-body sprite packs.</strong> Added the <code>MFS4</code> pose-bound full-body sprite pack format (with arm cannon hiding and missile-mode art, accepted by online lobbies), separate SA-X sprite pack support (<code>sax.mfs</code>, defaulting to cartridge Samus in SA-X colours), full-body previews and original suit presets in the suit colour editor, and fixed missile/Power Bomb HUD clipping in zoom-out mode with hi-res sprite packs.</li>
+            </ul>
+          </div>
           <div>
             <h3>1.3.17 <time datetime="2026-12-08">2026-12-08</time></h3>
             <ul>

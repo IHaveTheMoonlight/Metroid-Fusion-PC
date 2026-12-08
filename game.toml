@@ -287,6 +287,11 @@ mode = "thumb"
 note = "unk_15dd4: prevents stock turnaround oscillation during BFS platforming/climbing for roaming SA-X only"
 
 [[mod_function_hook]]
+addr = 0x08019098
+mode = "thumb"
+note = "SaXArcCheckCollisionRunning: replaces stock 1.875-block turnaround shimmy and premature ledge auto-jump with BFS-guided collision for roaming SA-X only"
+
+[[mod_function_hook]]
 addr = 0x08019808
 mode = "thumb"
 note = "SaXArcDelayBeforeShootingBeamInit: directional Super Missile lock-on for the roaming SA-X only"
@@ -307,6 +312,11 @@ note = "ProjectileCheckHittingSprite: projectiles hit the roaming SA-X like the 
 addr = 0x08083474
 mode = "thumb"
 note = "ProjectileContactDamageHitSprite: Screw Attack / Speed Booster hit the roaming SA-X like the SA-X boss"
+
+[[mod_function_hook]]
+addr = 0x08083044
+mode = "thumb"
+note = "GetSpriteWeakness: keeps charged Ice Beam shots damaging the roaming SA-X instead of freezing it"
 
 [[mod_function_hook]]
 addr = 0x08020284

@@ -255,7 +255,8 @@ void test_roaming_isolation_and_super_missile_combo() {
         fake_rom[off + 1] = 0xB5;  // push {r4, lr}
     };
     for (uint32_t addr : {kSpriteLoadRoomSprites, kSpriteUpdate,
-                          kSaXSeeAndLocateSamus, kSaXChaseCheck, kSaXArc,
+                          kSaXSeeAndLocateSamus, kSaXChaseCheck,
+                          kSaXArcCheckCollisionRunning, kSaXArc,
                           kSaXArcDelayBeforeShootingBeamInit,
                           kSaXArcShootingBeamInit,
                           kEventPowerBombsDownloaded, kEventEngagedSaXArc,
@@ -270,6 +271,7 @@ void test_roaming_isolation_and_super_missile_combo() {
     CHECK(!g_enabled);
     CHECK(!gba_mod_function_hook_enabled("mf-sax-vision"));
     CHECK(!gba_mod_function_hook_enabled("mf-sax-chase-check"));
+    CHECK(!gba_mod_function_hook_enabled("mf-sax-run-col"));
     CHECK(!gba_mod_function_hook_enabled("mf-sax-ai"));
     CHECK(!gba_mod_function_hook_enabled("mf-sax-frozen-aim"));
     CHECK(!gba_mod_function_hook_enabled("mf-sax-frozen-shoot"));
@@ -282,6 +284,7 @@ void test_roaming_isolation_and_super_missile_combo() {
     CHECK(g_enabled);
     CHECK(gba_mod_function_hook_enabled("mf-sax-vision"));
     CHECK(gba_mod_function_hook_enabled("mf-sax-chase-check"));
+    CHECK(gba_mod_function_hook_enabled("mf-sax-run-col"));
     CHECK(gba_mod_function_hook_enabled("mf-sax-frozen-aim"));
     CHECK(gba_mod_function_hook_enabled("mf-sax-frozen-shoot"));
 
@@ -296,6 +299,7 @@ void test_roaming_isolation_and_super_missile_combo() {
     CHECK(on_sax_vision(kSaXSeeAndLocateSamus, 1, &cpu) == 0);
     CHECK(r8(gSaXVision + 0x02) == 0xAA);
     CHECK(on_sax_chase_check(kSaXChaseCheck, 1, &cpu) == 0);
+    CHECK(on_sax_run_collision(kSaXArcCheckCollisionRunning, 1, &cpu) == 0);
     CHECK(on_sax_frozen_aim(kSaXArcDelayBeforeShootingBeamInit, 1, &cpu) == 0);
     CHECK(on_sax_frozen_shoot(kSaXArcShootingBeamInit, 1, &cpu) == 0);
     CHECK(on_sax_ai(kSaXArc, 1, &cpu) == 0);
@@ -441,6 +445,96 @@ void test_fight_health_and_kills() {
     g_test_file_kills = -1;
 }
 
+void test_anti_shimmy_and_run_collision_hook() {
+    // 1) Anti-shimmy direction commitment: wide solid ceiling/overhang above SA-X
+    //    with left ramp slightly shorter by 1 step than right ramp. Moving RIGHT
+    //    still makes strict progress, so SA-X MUST stay committed right instead
+    //    of oscillating left/right as Samus shifts 1 block on top!
+    {
+        TestGrid g(26, 14);
+        g.fill_rect(0, 12, 25, 13, mf_sax_ai::kClipSolid);  // lower floor
+        g.fill_rect(8, 9, 17, 9, mf_sax_ai::kClipSolid);    // 10-block solid bridge
+        // SA-X at x=12 facing right; Samus slightly left-of-center at x=12 on top:
+        // left escape is 5 blocks (to x=7), right escape is 6 blocks (to x=18) -> diff 1.
+        auto nav = mf_sax_ai::plan_room_navigation(
+            g, 12 * 64 + 32, 12 * 64, true, 12 * 64 + 32, 9 * 64);
+        CHECK(nav.reachable && nav.action == mf_sax_ai::NavAction::kContinue);
+    }
+
+    // 2) Expanded aggressive vision: sees Samus at 12 blocks (wandering) and
+    //    14 blocks (alert), plus 3-block close-proximity behind detection.
+    {
+        TestGrid g(30, 14);
+        g.fill_rect(0, 12, 29, 13, mf_sax_ai::kClipSolid);
+        auto solid = [&](int x, int y) { return g.solid(x, y); };
+        auto v_wander = mf_sax_ai::evaluate_vision(4 * 64, 12 * 64, true, false,
+                                                   16 * 64, 12 * 64, false, solid);
+        CHECK(v_wander.visible);
+        auto v_alert = mf_sax_ai::evaluate_vision(4 * 64, 12 * 64, true, true,
+                                                  18 * 64, 12 * 64, false, solid);
+        CHECK(v_alert.visible);
+        auto v_close = mf_sax_ai::evaluate_vision(10 * 64, 12 * 64, true, false,
+                                                  7 * 64, 12 * 64, false, solid);
+        CHECK(v_close.visible);
+    }
+
+    // 3) on_sax_run_collision hook: does NOT force stock's 1.875-block turnaround
+    //    in front of a tall wall (so BFS can approach and Space-Jump-climb it!),
+    //    and DOES drop cleanly into kPoseFallingInit when stepping off a ledge.
+    {
+        std::vector<uint8_t> fake_rom(0x300000u, 0);
+        // Collision lookup table in ROM at 0x08200000: index 0=air, 1=solid.
+        fake_rom[0x200000u] = 0;
+        fake_rom[0x200001u] = 1;
+        gba::GbaBus bus;
+        bus.set_rom(fake_rom.data(), fake_rom.size());
+        gbarecomp::set_active_bus(&bus);
+        g_enabled = true;
+
+        // 20x14 clipmap in EWRAM at 0x02026000: solid floor y=12 (with pit at x=14..19),
+        // tall wall at x=12, y=0..11.
+        constexpr uint32_t kClipAddr = 0x02026000u;
+        w32(gClipDecomp, kClipAddr);
+        w32(gClipCollisions, 0x08200000u);
+        w32(gClipBehaviors, 0x08200000u);
+        w16(gClipWidth, 20);
+        w16(gClipHeight, 14);
+        std::memset(bus.ewram_ptr() + 0x26000u, 0, 20 * 14 * 2);
+        auto set_tile = [&](int x, int y, uint16_t v) {
+            w16(kClipAddr + static_cast<uint32_t>(y * 20 + x) * 2u, v);
+        };
+        for (int x = 0; x <= 13; ++x) set_tile(x, 12, 1);
+        for (int y = 0; y <= 11; ++y) set_tile(12, y, 1);
+
+        ArmCpuState cpu{};
+        cpu.R[14] = 0x0801977Du;
+
+        // 1.5 blocks before tall wall (x = 10.5 blocks): stock would force 0x39
+        // turnaround here; our hook keeps kPoseRunning!
+        w8(gCurrentSprite + kRoomSlot, kMarker);
+        w16(gCurrentSprite + kStatus, kStatusExists | kStatusOnScreen | kStatusFacingRight | kStatusDetected);
+        w8(gCurrentSprite + kPose, kPoseRunning);
+        w16(gCurrentSprite + kX, 10 * 64 + 32);
+        w16(gCurrentSprite + kY, 12 * 64);
+        CHECK(on_sax_run_collision(kSaXArcCheckCollisionRunning, 1, &cpu) == 1);
+        CHECK(r8(gCurrentSprite + kPose) == kPoseRunning);
+
+        // Directly touching wall edge (x = 11*64 + 40 -> probe at 12*64 + 12): turns!
+        w16(gCurrentSprite + kX, 11 * 64 + 40);
+        CHECK(on_sax_run_collision(kSaXArcCheckCollisionRunning, 1, &cpu) == 1);
+        CHECK(r8(gCurrentSprite + kPose) == kPoseTurnChaseInit);
+
+        // Stepped off ledge over pit (x = 14*64 + 32): drops cleanly to kPoseFallingInit!
+        w8(gCurrentSprite + kPose, kPoseRunning);
+        w16(gCurrentSprite + kX, 14 * 64 + 32);
+        CHECK(on_sax_run_collision(kSaXArcCheckCollisionRunning, 1, &cpu) == 1);
+        CHECK(r8(gCurrentSprite + kPose) == kPoseFallingInit);
+
+        g_enabled = false;
+        gbarecomp::set_active_bus(nullptr);
+    }
+}
+
 int main() {
     test_sector_bfs_detour_and_intercept();
     test_2d_vision_and_aiming();
@@ -449,6 +543,7 @@ int main() {
     test_roaming_isolation_and_super_missile_combo();
     test_long_corridor_and_tall_shaft_bfs();
     test_fight_health_and_kills();
+    test_anti_shimmy_and_run_collision_hook();
     std::puts("mf_sax_tests PASS");
     return 0;
 }
