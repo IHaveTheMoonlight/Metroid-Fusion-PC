@@ -282,6 +282,11 @@ mode = "thumb"
 note = "SaXSeeAndLocateSamus: 2D raycast line-of-sight and tactical aiming for the roaming SA-X only"
 
 [[mod_function_hook]]
+addr = 0x08015DD4
+mode = "thumb"
+note = "unk_15dd4: prevents stock turnaround oscillation during BFS platforming/climbing for roaming SA-X only"
+
+[[mod_function_hook]]
 addr = 0x08019808
 mode = "thumb"
 note = "SaXArcDelayBeforeShootingBeamInit: directional Super Missile lock-on for the roaming SA-X only"

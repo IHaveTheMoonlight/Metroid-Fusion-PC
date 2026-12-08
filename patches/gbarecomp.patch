@@ -6691,7 +6691,7 @@ index 40ba197..f6f9024 100644
      return 1;
  }
 diff --git a/src/runtime/host_overlay.h b/src/runtime/host_overlay.h
-index 93b2751..26ca9f6 100644
+index 93b2751..7c8f242 100644
 --- a/src/runtime/host_overlay.h
 +++ b/src/runtime/host_overlay.h
 @@ -29,6 +29,87 @@ struct OverlayPoint {
@@ -6782,7 +6782,7 @@ index 93b2751..26ca9f6 100644
  class HostOverlay {
  public:
      virtual ~HostOverlay() = default;
-@@ -76,6 +157,18 @@ public:
+@@ -76,6 +157,20 @@ public:
                        OverlaySpace space) = 0;
      virtual float text_width(const char* utf8, float size,
                               OverlaySpace space) const = 0;
@@ -6793,6 +6793,8 @@ index 93b2751..26ca9f6 100644
 +    // Winning visible OAM slot (0..127) per logical view pixel (0xFF = BG),
 +    // captured directly by the PPU during scanline compositing, or nullptr.
 +    virtual const std::uint8_t* obj_ids() const { return nullptr; }
++    // Presented logical view frame (RGB24, view_width x view_height x 3), or nullptr.
++    virtual const std::uint8_t* frame_rgb() const { return nullptr; }
 +    // True when presenting an interpolated intermediate frame rather than a
 +    // freshly simulated guest frame (overlays can reuse cached lighting).
 +    virtual bool is_interpolated_present() const { return false; }
@@ -6968,7 +6970,7 @@ index 2b48ab3..32073f1 100644
      bool raised_timer_res_ = false;
      // HP-002: Windows high-resolution waitable timer (HANDLE, void* here to
 diff --git a/src/runtime/host_window.cpp b/src/runtime/host_window.cpp
-index 22ca157..3ee0646 100644
+index 22ca157..4970ac7 100644
 --- a/src/runtime/host_window.cpp
 +++ b/src/runtime/host_window.cpp
 @@ -11,12 +11,15 @@
@@ -7545,7 +7547,7 @@ index 22ca157..3ee0646 100644
  // ── Host overlay implementations ─────────────────────────────────────────
  class OverlayBase : public HostOverlay {
  public:
-@@ -807,6 +1188,14 @@ public:
+@@ -807,6 +1188,15 @@ public:
          logical_point_to_presentation(b_->last_layout, b_->base_w, b_->base_h,
                                        x, y, dx, dy);
      }
@@ -7553,6 +7555,7 @@ index 22ca157..3ee0646 100644
 +        draw_host_lighting(const_cast<Backend*>(b_), l);
 +    }
 +    const std::uint8_t* obj_ids() const override { return b_->light_obj_ids; }
++    const std::uint8_t* frame_rgb() const override { return b_->light_frame; }
 +    bool is_interpolated_present() const override { return b_->light_interpolated; }
 +    void request_obj_id_capture(bool on) override {
 +        if (b_->obj_id_capture_flag) *b_->obj_id_capture_flag = on;
@@ -7560,7 +7563,7 @@ index 22ca157..3ee0646 100644
  
  protected:
      float scale(OverlaySpace space) const {
-@@ -1154,8 +1543,157 @@ const struct { const char* name; int bit; } kBindKeys[] = {
+@@ -1154,8 +1544,157 @@ const struct { const char* name; int bit; } kBindKeys[] = {
      { "a", 0 }, { "b", 1 }, { "select", 2 }, { "start", 3 },
      { "right", 4 }, { "left", 5 }, { "up", 6 }, { "down", 7 },
      { "r", 8 }, { "l", 9 },
@@ -7718,7 +7721,7 @@ index 22ca157..3ee0646 100644
  // config.ini [KeyMap] key names, in HostHotkey order, with the same defaults
  // recomp-ui's hotkey panel displays for the GBA catalog.
  const char* const kHotkeyNames[HK_COUNT] = {
-@@ -1265,6 +1803,173 @@ void ini_scan_section(const char* path, const char* section, Fn fn) {
+@@ -1265,6 +1804,173 @@ void ini_scan_section(const char* path, const char* section, Fn fn) {
      std::fclose(f);
  }
  
@@ -7892,7 +7895,7 @@ index 22ca157..3ee0646 100644
  // Resolve the screen model: the per-game [video].screen from game.toml
  // (`toml_screen`) is the default; GBARECOMP_SCREEN overrides it at launch.
  // Unset/unrecognized → Raw (passthrough). Tokens: raw|unlit|frontlit|
-@@ -1343,16 +2048,1186 @@ bool runtime_menu_open(const Backend* b) {
+@@ -1343,16 +2049,1186 @@ bool runtime_menu_open(const Backend* b) {
  }
  #endif
  
@@ -8503,7 +8506,7 @@ index 22ca157..3ee0646 100644
 +    if (need_em && b->emissive_w == mw && b->emissive_h == mh &&
 +        b->emissive_buf.size() >= m_floats) {
 +        for (std::size_t i = 0; i < m_floats; ++i)
-+            b->lin_light[i] += s2l[b->emissive_buf[i]] * 1.15f;
++            b->lin_light[i] += s2l[b->emissive_buf[i]] * 0.85f;
 +    }
 +
 +    // Add blurred quarter-res emitter light map directly on CPU (no GPU upload).
@@ -8523,9 +8526,9 @@ index 22ca157..3ee0646 100644
 +            for (int mx = 0; mx < mw; ++mx) {
 +                const int qx = std::min(mx >> 1, b->emit_lw - 1);
 +                const uint16_t* q = qrow + qx * 3;
-+                dst[mx * 3 + 0] += s2l[std::min<uint16_t>(q[0], 255u)] * 1.15f;
-+                dst[mx * 3 + 1] += s2l[std::min<uint16_t>(q[1], 255u)] * 1.15f;
-+                dst[mx * 3 + 2] += s2l[std::min<uint16_t>(q[2], 255u)] * 1.15f;
++                dst[mx * 3 + 0] += s2l[std::min<uint16_t>(q[0], 255u)] * 0.85f;
++                dst[mx * 3 + 1] += s2l[std::min<uint16_t>(q[1], 255u)] * 0.85f;
++                dst[mx * 3 + 2] += s2l[std::min<uint16_t>(q[2], 255u)] * 0.85f;
 +            }
 +        }
 +    }
@@ -8695,11 +8698,11 @@ index 22ca157..3ee0646 100644
 +            if (self_em_k > 0.0f) {
 +                const int bm = bright_metric(sr, sg, sb);
 +                if (bm > self_em_thresh) {
-+                    const float t = std::min(1.0f, static_cast<float>(bm - self_em_thresh) * self_em_inv * self_em_k * 2.2f);
-+                    lr = std::max(lr, t * 1.15f);
-+                    lg = std::max(lg, t * 1.15f);
-+                    lb = std::max(lb, t * 1.15f);
-+                    lum = std::max(lum, t * 1.15f);
++                    const float t = std::min(1.0f, static_cast<float>(bm - self_em_thresh) * self_em_inv * self_em_k * 1.8f);
++                    lr = std::max(lr, t);
++                    lg = std::max(lg, t);
++                    lb = std::max(lb, t);
++                    lum = std::max(lum, t);
 +                }
 +            }
 +
@@ -9080,7 +9083,7 @@ index 22ca157..3ee0646 100644
  }
  
  void render_host_layers(Backend* b) {
-@@ -1362,7 +3237,7 @@ void render_host_layers(Backend* b) {
+@@ -1362,7 +3238,7 @@ void render_host_layers(Backend* b) {
      const bool menu_open = false;
  #endif
      const bool chrome = !menu_open &&
@@ -9089,7 +9092,7 @@ index 22ca157..3ee0646 100644
           pad_toggle_available(b) || touch_input_enabled(b));
      if (!chrome && !menu_open) return;
  
-@@ -1498,6 +3373,40 @@ PresentationLayout current_presentation_layout(Backend* b, int* out_w, int* out_
+@@ -1498,6 +3374,40 @@ PresentationLayout current_presentation_layout(Backend* b, int* out_w, int* out_
      return layout;
  }
  
@@ -9130,7 +9133,7 @@ index 22ca157..3ee0646 100644
  void publish_touch_presentation(Backend* b) {
      TouchPresentation p;
      p.drawable_width = b->last_drawable_w;
-@@ -1537,8 +3446,266 @@ void open_runtime_menu_from_touch(Backend* b) {
+@@ -1537,8 +3447,266 @@ void open_runtime_menu_from_touch(Backend* b) {
  
  #if defined(GBARECOMP_RUNTIME_UI)
  
@@ -9398,7 +9401,7 @@ index 22ca157..3ee0646 100644
      if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE &&
          !recomp_runtime_ui_is_open(ui)) {
          recomp_runtime_ui_open(ui);
-@@ -1569,7 +3736,9 @@ bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
+@@ -1569,7 +3737,9 @@ bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
      bool mapped = true;
      const int pressed = e.type == SDL_KEYDOWN || e.type == SDL_CONTROLLERBUTTONDOWN;
      const int repeat = e.type == SDL_KEYDOWN ? e.key.repeat : 0;
@@ -9409,7 +9412,7 @@ index 22ca157..3ee0646 100644
          switch (e.key.keysym.scancode) {
              case SDL_SCANCODE_ESCAPE:
              case SDL_SCANCODE_AC_BACK: input = RECOMP_RUNTIME_UI_INPUT_BACK; break;
-@@ -1578,29 +3747,67 @@ bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
+@@ -1578,29 +3748,67 @@ bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
              case SDL_SCANCODE_LEFT: input = RECOMP_RUNTIME_UI_INPUT_LEFT; break;
              case SDL_SCANCODE_RIGHT: input = RECOMP_RUNTIME_UI_INPUT_RIGHT; break;
              case SDL_SCANCODE_RETURN:
@@ -9488,7 +9491,7 @@ index 22ca157..3ee0646 100644
  }
  #endif
  
-@@ -1661,6 +3868,8 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+@@ -1661,6 +3869,8 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
      auto* b = new Backend{};
      b->base_w = base_w;
      b->base_h = base_h;
@@ -9497,7 +9500,7 @@ index 22ca157..3ee0646 100644
      b->expanded_view = base_w != 240 || base_h != 160;
      b->resize_driven_view = resize_driven_view;
      b->freely_resizable_window = freely_resizable_window;
-@@ -1696,13 +3905,37 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+@@ -1696,13 +3906,37 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
      SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");
  #endif
      std::memcpy(b->bind_sc, kDefaultBinds, sizeof(kDefaultBinds));
@@ -9536,7 +9539,7 @@ index 22ca157..3ee0646 100644
          ((b->expanded_view || b->resize_driven_view ||
            b->freely_resizable_window)
               ? static_cast<Uint32>(SDL_WINDOW_RESIZABLE) : Uint32{0});
-@@ -1796,6 +4029,11 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+@@ -1796,6 +4030,11 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
      {
          SDL_RendererInfo info{};
          if (SDL_GetRendererInfo(b->renderer, &info) == 0) {
@@ -9548,7 +9551,7 @@ index 22ca157..3ee0646 100644
              std::fprintf(stderr,
                           "host_window: renderer=%s flags=0x%08x vsync=%s%s "
                           "scaler=%s\n",
-@@ -1860,23 +4098,16 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+@@ -1860,23 +4099,16 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
      open_first_game_controller(b);
      open_device_gyro(b);
  
@@ -9579,7 +9582,7 @@ index 22ca157..3ee0646 100644
      want.callback = b->audio_direct ? nullptr : gba_audio_callback;
      want.userdata = b->audio_direct ? nullptr : b;
      SDL_AudioSpec got{};
-@@ -1921,15 +4152,24 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+@@ -1921,15 +4153,24 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
              cfg.channels    = 1;
              cfg.source_rate = 65536.0;                 // engine's standardized GBA mixer rate
              cfg.host_rate   = static_cast<double>(got.freq);
@@ -9610,7 +9613,7 @@ index 22ca157..3ee0646 100644
      if (!b->color_lut->is_passthrough())
          b->graded_fb.resize(static_cast<std::size_t>(base_w) * base_h * 3);
  
-@@ -1947,16 +4187,16 @@ uint64_t overlay_game_thread_compile_ns();
+@@ -1947,16 +4188,16 @@ uint64_t overlay_game_thread_compile_ns();
  void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
      if (!open_ || !impl_ || !samples || count == 0) return;
      auto* b = static_cast<Backend*>(impl_);
@@ -9633,7 +9636,7 @@ index 22ca157..3ee0646 100644
          samples = b->volume_buf.data();
      }
  
-@@ -2067,7 +4307,11 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
+@@ -2067,7 +4308,11 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
          static unsigned long long s_pushes = 0, s_samples = 0;
          s_pushes++; s_samples += count;
          if ((s_pushes % 120ULL) == 0ULL) {
@@ -9646,7 +9649,7 @@ index 22ca157..3ee0646 100644
              double secs = static_cast<double>(s_samples) / 65536.0;
              double stretch_ms = st.stretch_frames * 1000.0
                                / static_cast<double>(b->bridge.cfg.host_rate);
-@@ -2085,7 +4329,7 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
+@@ -2085,7 +4330,7 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
                  s_pushes, secs, (unsigned long long)st.underrun_events,
                  secs > 0 ? st.underrun_events / secs : 0.0,
                  stretch_ms, (unsigned long long)st.stretch_events,
@@ -9655,7 +9658,7 @@ index 22ca157..3ee0646 100644
                  st.last_correction * 100.0, gt_ms, gt_dms);
              std::fflush(stderr);
          }
-@@ -2114,6 +4358,9 @@ void HostWindow::close() {
+@@ -2114,6 +4359,9 @@ void HostWindow::close() {
      runtime_imgui_shutdown(b);
  #endif
      destroy_sharp_texture(b);
@@ -9665,7 +9668,7 @@ index 22ca157..3ee0646 100644
      if (b->texture)   SDL_DestroyTexture(b->texture);
      if (b->renderer)  SDL_DestroyRenderer(b->renderer);
      if (b->window)    SDL_DestroyWindow(b->window);
-@@ -2146,9 +4393,21 @@ bool HostWindow::set_surface_size(int base_w, int base_h) {
+@@ -2146,9 +4394,21 @@ bool HostWindow::set_surface_size(int base_w, int base_h) {
      SDL_DestroyTexture(b->texture);
      destroy_sharp_texture(b);
      b->texture = replacement;
@@ -9687,7 +9690,7 @@ index 22ca157..3ee0646 100644
      if (b->color_lut && !b->color_lut->is_passthrough())
          b->graded_fb.resize(static_cast<std::size_t>(base_w) * base_h * 3u);
      return true;
-@@ -2184,19 +4443,244 @@ bool HostWindow::drawable_size(int* width, int* height) const {
+@@ -2184,19 +4444,244 @@ bool HostWindow::drawable_size(int* width, int* height) const {
             *width > 0 && *height > 0;
  }
  
@@ -9936,7 +9939,7 @@ index 22ca157..3ee0646 100644
  #if defined(__ANDROID__)
      if (!b->insets_from_env && g_android_insets_known.load()) {
          b->safe_insets = {g_android_insets[0].load(), g_android_insets[1].load(),
-@@ -2261,47 +4745,163 @@ void HostWindow::present(const uint8_t* rgb888) {
+@@ -2261,47 +4746,163 @@ void HostWindow::present(const uint8_t* rgb888) {
          std::fflush(stderr);
      }
      if (touch_input_enabled(b)) publish_touch_presentation(b);
@@ -10113,7 +10116,7 @@ index 22ca157..3ee0646 100644
      // MC-WS-002: time the present itself (vsync blocks here — or doesn't)
      // and stamp the DWM refresh counter into the cadence ring.
      if (b->cadence.active()) {
-@@ -2312,20 +4912,21 @@ void HostWindow::present(const uint8_t* rgb888) {
+@@ -2312,20 +4913,21 @@ void HostWindow::present(const uint8_t* rgb888) {
          SDL_RenderPresent(b->renderer);
      }
  
@@ -10143,7 +10146,7 @@ index 22ca157..3ee0646 100644
          }
      }
  }
-@@ -2339,18 +4940,35 @@ void HostWindow::load_input_config(const char* dir,
+@@ -2339,18 +4941,35 @@ void HostWindow::load_input_config(const char* dir,
      b->assist_fast_forward_multiplier = std::clamp(
          fast_forward_multiplier_default, 2, 10);
      const std::string base = std::string(dir) + "/";
@@ -10179,7 +10182,7 @@ index 22ca157..3ee0646 100644
      // config.ini [KeyMap] (keycode names with Ctrl+/Alt+/Shift+ prefixes).
      ini_scan_section((base + "config.ini").c_str(), "KeyMap",
                       [b](const char* key, const char* val) {
-@@ -2369,6 +4987,11 @@ void HostWindow::load_input_config(const char* dir,
+@@ -2369,6 +4988,11 @@ void HostWindow::load_input_config(const char* dir,
                       [b](const char* key, const char* val) {
          if (SDL_strcasecmp(key, "assist_tools") == 0)
              b->assist_tools = std::atoi(val) != 0;
@@ -10191,7 +10194,7 @@ index 22ca157..3ee0646 100644
          else if (SDL_strcasecmp(key, "assist_fast_forward_multiplier") == 0)
              b->assist_fast_forward_multiplier = std::clamp(
                  std::atoi(val), 2, 10);
-@@ -2403,8 +5026,11 @@ void HostWindow::set_fullscreen(int mode) {
+@@ -2403,8 +5027,11 @@ void HostWindow::set_fullscreen(int mode) {
      SDL_SetWindowFullscreen(b->window, SDL_WINDOW_FULLSCREEN_DESKTOP);
      return;
  #endif
@@ -10204,7 +10207,7 @@ index 22ca157..3ee0646 100644
      if (b->fullscreen == mode) return;
      // 0 windowed, 1 borderless desktop, 2 exclusive fullscreen.
      Uint32 flag = mode == 2 ? SDL_WINDOW_FULLSCREEN
-@@ -2481,19 +5107,38 @@ bool HostWindow::linear_filter() const {
+@@ -2481,19 +5108,38 @@ bool HostWindow::linear_filter() const {
  void HostWindow::set_audio_enabled(bool enabled) {
      if (!open_ || !impl_) return;
      auto* b = static_cast<Backend*>(impl_);
@@ -10245,7 +10248,7 @@ index 22ca157..3ee0646 100644
      SDL_SetWindowResizable(
          b->window,
          enabled || b->expanded_view || b->freely_resizable_window
-@@ -2606,6 +5251,31 @@ void HostWindow::set_host_overlay(void (*overlay)(HostOverlay*)) {
+@@ -2606,6 +5252,31 @@ void HostWindow::set_host_overlay(void (*overlay)(HostOverlay*)) {
      static_cast<Backend*>(impl_)->host_overlay = overlay;
  }
  
@@ -10277,7 +10280,7 @@ index 22ca157..3ee0646 100644
  float HostWindow::px_per_mm() const {
      if (!open_ || !impl_) return 96.0f / 25.4f;
      return static_cast<const Backend*>(impl_)->px_per_mm;
-@@ -2634,7 +5304,7 @@ bool HostWindow::wait_for_foreground() {
+@@ -2634,7 +5305,7 @@ bool HostWindow::wait_for_foreground() {
          }
      }
      b->backgrounded = false;
@@ -10286,7 +10289,7 @@ index 22ca157..3ee0646 100644
          if (b->audio_direct) {
              // Rebuild the cushion rather than replaying a stale queue.
              SDL_ClearQueuedAudio(b->audio_dev);
-@@ -2679,6 +5349,239 @@ void host_request_settings_menu() {
+@@ -2679,6 +5350,239 @@ void host_request_settings_menu() {
      g_settings_menu_requested.store(true);
  }
  
@@ -10526,7 +10529,7 @@ index 22ca157..3ee0646 100644
  void HostWindow::set_fps_readout(bool on) {
      if (!open_ || !impl_) return;
      auto* b = static_cast<Backend*>(impl_);
-@@ -2686,7 +5589,8 @@ void HostWindow::set_fps_readout(bool on) {
+@@ -2686,7 +5590,8 @@ void HostWindow::set_fps_readout(bool on) {
      b->fps_readout = on;
      b->fps_window_start = 0;
      b->fps_presents = 0;
@@ -10536,7 +10539,7 @@ index 22ca157..3ee0646 100644
  }
  
  bool HostWindow::fps_readout() const {
-@@ -2705,7 +5609,20 @@ HostWindow::Events HostWindow::pump() {
+@@ -2705,7 +5610,20 @@ HostWindow::Events HostWindow::pump() {
      auto* b = static_cast<Backend*>(impl_);
  
      SDL_Event e;
@@ -10557,7 +10560,7 @@ index 22ca157..3ee0646 100644
  #if defined(GBARECOMP_RUNTIME_UI)
          const bool finger_event =
              e.type == SDL_FINGERDOWN || e.type == SDL_FINGERMOTION ||
-@@ -2737,7 +5654,7 @@ HostWindow::Events HostWindow::pump() {
+@@ -2737,7 +5655,7 @@ HostWindow::Events HostWindow::pump() {
              ImGui::SetCurrentContext(b->runtime_imgui_context);
              ImGui_ImplSDL2_ProcessEvent(&e);
          }
@@ -10566,7 +10569,7 @@ index 22ca157..3ee0646 100644
  #endif
          if (e.type == SDL_QUIT) {
              ev.quit = true;
-@@ -2751,13 +5668,9 @@ HostWindow::Events HostWindow::pump() {
+@@ -2751,13 +5669,9 @@ HostWindow::Events HostWindow::pump() {
              ev.terminating = true;
              ev.quit = true;
          } else if (e.type == SDL_CONTROLLERDEVICEADDED) {
@@ -10582,7 +10585,7 @@ index 22ca157..3ee0646 100644
          } else if (e.type == SDL_WINDOWEVENT &&
                     e.window.event == SDL_WINDOWEVENT_CLOSE) {
              ev.quit = true;
-@@ -2936,6 +5849,10 @@ HostWindow::Events HostWindow::pump() {
+@@ -2936,6 +5850,10 @@ HostWindow::Events HostWindow::pump() {
          open_runtime_menu_from_touch(b);
  #endif
      }
@@ -10593,7 +10596,7 @@ index 22ca157..3ee0646 100644
  
      // Build the GBA KEYINPUT value from current keyboard state via the
      // rebindable table (keybinds.ini; defaults in kDefaultBinds).
-@@ -2947,38 +5864,57 @@ HostWindow::Events HostWindow::pump() {
+@@ -2947,38 +5865,57 @@ HostWindow::Events HostWindow::pump() {
              keys &= static_cast<uint16_t>(~(1u << bit));
      }
  
@@ -10675,7 +10678,7 @@ index 22ca157..3ee0646 100644
  #endif
  
      int mouse_x = 0;
-@@ -3052,12 +5988,16 @@ HostWindow::Events HostWindow::pump() {
+@@ -3052,12 +5989,16 @@ HostWindow::Events HostWindow::pump() {
          (rewind_sc > SDL_SCANCODE_UNKNOWN && rewind_sc < SDL_NUM_SCANCODES &&
           ks[rewind_sc]) || assist_pad_down(b->controller, b->assist_pad[0]);
      const Uint32 rewind_now = SDL_GetTicks();
@@ -10693,7 +10696,7 @@ index 22ca157..3ee0646 100644
      return ev;
  }
  
-@@ -3094,6 +6034,11 @@ bool HostWindow::drawable_size(int* /*width*/, int* /*height*/) const {
+@@ -3094,6 +6035,11 @@ bool HostWindow::drawable_size(int* /*width*/, int* /*height*/) const {
  }
  
  void HostWindow::present(const uint8_t* /*rgb888*/) {}
@@ -10705,7 +10708,7 @@ index 22ca157..3ee0646 100644
  
  void HostWindow::load_input_config(const char* /*dir*/,
                                     bool /*assist_tools_default*/,
-@@ -3120,12 +6065,25 @@ void HostWindow::set_touch_pad_visible(bool /*visible*/) {}
+@@ -3120,12 +6066,25 @@ void HostWindow::set_touch_pad_visible(bool /*visible*/) {}
  void HostWindow::set_view_margins(std::uint32_t, std::uint32_t, std::uint32_t,
                                    std::uint32_t) {}
  void HostWindow::set_host_overlay(void (*)(HostOverlay*)) {}

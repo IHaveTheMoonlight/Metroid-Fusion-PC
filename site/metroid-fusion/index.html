@@ -25,11 +25,11 @@
       <h1>Metroid Fusion PC</h1>
       <p>Play your Metroid Fusion ROM on Windows, solo or in online co-op with up to four players.</p>
       <div class="page-actions">
-        <a class="button primary" href="/metroid-fusion/downloads/MetroidFusionPC-windows-x64-v1.3.15.zip" download>Download for Windows</a>
+        <a class="button primary" href="/metroid-fusion/downloads/MetroidFusionPC-windows-x64-v1.3.16.zip" download>Download for Windows</a>
         <a class="button" href="#changelog">Changelog</a>
         <a class="button" href="https://discord.gg/PE5XAfsuud">Discord</a>
       </div>
-      <p class="release-meta">Windows 10 or 11, 64-bit · Version 1.3.15 · ZIP</p>
+      <p class="release-meta">Windows 10 or 11, 64-bit · Version 1.3.16 · ZIP</p>
     </header>
 
     <section class="release-section">
@@ -49,7 +49,7 @@
           <li>Open <code>MetroidFusionPC.exe</code> and select <strong>Play</strong>.</li>
         </ol>
         <p>Version 1.1.0 and later can update through the launcher. To update version 1.0.0, download the ZIP.</p>
-        <p>Version 1.3.15 ZIP SHA-256 <code>972aacf901e0c7b470f8a3da2a20575138626555a4f295820cb77ab3537d7a2d</code></p>
+        <p>Version 1.3.16 ZIP SHA-256 <code>89e122a508440f2f6060eb55f34ff291d1d95c9a178322109151c61a9964773d</code></p>
       </div>
     </section>
 
@@ -98,6 +98,14 @@
       <h2>Changelog</h2>
       <div class="release-body">
         <div class="release-log">
+          <div>
+            <h3>1.3.16 <time datetime="2026-12-08">2026-12-08</time></h3>
+            <ul>
+              <li><strong>Roaming SA-X AI: no more spinning, plus jumping, climbing and elevators.</strong> Replaced the turnaround heuristic with true edge-based room BFS and hooked <code>unk_15dd4</code> natively so SA-X never spins on the spot under overhanging platforms. SA-X now jumps directly up through pass-through platforms, chains Space-Jump climbs up tall vertical shafts, emerges cleanly from open vertical passages, and follows Samus across both deck and sector elevators (riding the elevator smoothly into the destination room before resuming pursuit).</li>
+              <li><strong>Lighting: data-driven Moody brightness and zero dark-room conflict.</strong> Removed hardcoded area checks so Moody and Retro modes measure each room&#x27;s natural brightness from its live background luminance and GBA room properties: well-lit areas stay bright and readable while naturally dark rooms deepen organically. Built-in GBA spotlight darkness sections (<code>BG_PROP_DARK_ROOM</code>) are no longer double-darkened or fought by a second spotlight circle.</li>
+              <li><strong>Lighting: balanced X parasites and glows.</strong> Toned down X parasite, beam, explosion, hatch, and global bloom/HDR intensities so X enemies and glowing sprites keep crisp pixel-art colours instead of blowing out to white.</li>
+            </ul>
+          </div>
           <div>
             <h3>1.3.15 <time datetime="2026-12-07">2026-12-07</time></h3>
             <ul>

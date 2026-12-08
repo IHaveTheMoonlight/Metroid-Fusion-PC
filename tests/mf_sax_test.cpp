@@ -173,6 +173,57 @@ void test_room_platforming_brain() {
             g, 10 * 64 + 32, 12 * 64, true, 14 * 64 + 32, 7 * 64);
         CHECK(nav.reachable && nav.action == mf_sax_ai::NavAction::kJump && nav.jump_arc == 3);
     }
+
+    // 6) NO SPINNING under a solid overhanging platform (exact scenario from screenshot):
+    //    3-tile solid platform at x=10..12, y=9; Samus stands on top at (11, 8).
+    //    SA-X underneath at (11, 11) facing right MUST keep running out to (13, 11)
+    //    without turning back, then turn ONCE at (13, 11), then jump onto (12, 8)!
+    {
+        TestGrid g(24, 14);
+        g.fill_rect(0, 12, 23, 13, mf_sax_ai::kClipSolid);  // lower floor
+        g.fill_rect(10, 9, 12, 9, mf_sax_ai::kClipSolid);   // 3-tile solid platform
+        // Directly under Samus at x=11 facing right: continue running right!
+        auto n1 = mf_sax_ai::plan_room_navigation(
+            g, 11 * 64 + 32, 12 * 64, true, 11 * 64 + 32, 9 * 64);
+        CHECK(n1.reachable && n1.action == mf_sax_ai::NavAction::kContinue);
+        // Still under right edge at x=12 facing right: continue running out!
+        auto n2 = mf_sax_ai::plan_room_navigation(
+            g, 12 * 64 + 32, 12 * 64, true, 11 * 64 + 32, 9 * 64);
+        CHECK(n2.reachable && n2.action == mf_sax_ai::NavAction::kContinue);
+        // Clear of overhang at x=13 facing right: turn around ONCE to face platform!
+        auto n3 = mf_sax_ai::plan_room_navigation(
+            g, 13 * 64 + 32, 12 * 64, true, 11 * 64 + 32, 9 * 64);
+        CHECK(n3.reachable && n3.action == mf_sax_ai::NavAction::kTurnAround);
+        // Now at x=13 facing LEFT: jump straight up onto the platform (arc 2)!
+        auto n4 = mf_sax_ai::plan_room_navigation(
+            g, 13 * 64 + 32, 12 * 64, false, 11 * 64 + 32, 9 * 64);
+        CHECK(n4.reachable && n4.action == mf_sax_ai::NavAction::kJump &&
+              n4.jump_arc == 2 && n4.land_by == 8);
+    }
+
+    // 7) Pass-through platform (CLIPDATA_TYPE_PASS_THROUGH_BOTTOM = 12):
+    //    SA-X directly underneath Samus jumps straight up through it immediately!
+    {
+        TestGrid g(24, 14);
+        g.fill_rect(0, 12, 23, 13, mf_sax_ai::kClipSolid);
+        g.fill_rect(10, 10, 12, 10, mf_sax_ai::kClipPlatform);  // 2-block pass-through platform
+        auto nav = mf_sax_ai::plan_room_navigation(
+            g, 11 * 64 + 32, 12 * 64, true, 11 * 64 + 32, 10 * 64);
+        CHECK(nav.reachable && nav.action == mf_sax_ai::NavAction::kJump &&
+              nav.jump_arc == 2 && nav.land_bx == 11 && nav.land_by == 9);
+    }
+
+    // 8) Tall vertical shaft climb (> 6 blocks, Space-Jump climb):
+    //    Ledge 8 blocks above SA-X -> returns NavAction::kClimb with arc 3!
+    {
+        TestGrid g(24, 20);
+        g.fill_rect(0, 18, 23, 19, mf_sax_ai::kClipSolid);   // floor y=18 (stand y=17)
+        g.fill_rect(12, 10, 20, 10, mf_sax_ai::kClipSolid);  // high ledge 8 blocks up (stand y=9)
+        auto nav = mf_sax_ai::plan_room_navigation(
+            g, 11 * 64 + 32, 18 * 64, true, 15 * 64 + 32, 10 * 64);
+        CHECK(nav.reachable && nav.action == mf_sax_ai::NavAction::kClimb &&
+              nav.jump_arc == 3 && nav.land_by == 9);
+    }
 }
 
 void test_reachable_spawn_selection() {
@@ -197,7 +248,7 @@ void test_roaming_isolation_and_super_missile_combo() {
         fake_rom[off + 1] = 0xB5;  // push {r4, lr}
     };
     for (uint32_t addr : {kSpriteLoadRoomSprites, kSpriteUpdate,
-                          kSaXSeeAndLocateSamus, kSaXArc,
+                          kSaXSeeAndLocateSamus, kSaXChaseCheck, kSaXArc,
                           kSaXArcDelayBeforeShootingBeamInit,
                           kSaXArcShootingBeamInit,
                           kEventPowerBombsDownloaded, kEventEngagedSaXArc,
@@ -211,6 +262,7 @@ void test_roaming_isolation_and_super_missile_combo() {
     mf_sax_init(fake_rom.data(), fake_rom.size(), false, 1, false);
     CHECK(!g_enabled);
     CHECK(!gba_mod_function_hook_enabled("mf-sax-vision"));
+    CHECK(!gba_mod_function_hook_enabled("mf-sax-chase-check"));
     CHECK(!gba_mod_function_hook_enabled("mf-sax-ai"));
     CHECK(!gba_mod_function_hook_enabled("mf-sax-frozen-aim"));
     CHECK(!gba_mod_function_hook_enabled("mf-sax-frozen-shoot"));
@@ -222,6 +274,7 @@ void test_roaming_isolation_and_super_missile_combo() {
     mf_sax_init(fake_rom.data(), fake_rom.size(), true, 1, false);
     CHECK(g_enabled);
     CHECK(gba_mod_function_hook_enabled("mf-sax-vision"));
+    CHECK(gba_mod_function_hook_enabled("mf-sax-chase-check"));
     CHECK(gba_mod_function_hook_enabled("mf-sax-frozen-aim"));
     CHECK(gba_mod_function_hook_enabled("mf-sax-frozen-shoot"));
 
@@ -235,9 +288,25 @@ void test_roaming_isolation_and_super_missile_combo() {
     w8(gSaXVision + 0x02, 0xAA);
     CHECK(on_sax_vision(kSaXSeeAndLocateSamus, 1, &cpu) == 0);
     CHECK(r8(gSaXVision + 0x02) == 0xAA);
+    CHECK(on_sax_chase_check(kSaXChaseCheck, 1, &cpu) == 0);
     CHECK(on_sax_frozen_aim(kSaXArcDelayBeforeShootingBeamInit, 1, &cpu) == 0);
     CHECK(on_sax_frozen_shoot(kSaXArcShootingBeamInit, 1, &cpu) == 0);
     CHECK(on_sax_ai(kSaXArc, 1, &cpu) == 0);
+
+    // 3b) Chase check hook (unk_15dd4) for roaming SA-X does NOT force a 0x39
+    //     turnaround when Samus is behind (BFS handles turns without spinning!).
+    w8(gCurrentSprite + kRoomSlot, kMarker);
+    w16(gCurrentSprite + kStatus, kStatusExists | kStatusOnScreen | kStatusFacingRight | kStatusDetected);
+    w8(gCurrentSprite + kPose, kPoseRunning);
+    w16(gCurrentSprite + kX, 12 * 64);
+    w16(gCurrentSprite + kY, 12 * 64);
+    w16(kSamusX, 10 * 64);
+    w16(kSamusY, 9 * 64);
+    w8(gSaXVision + 0x02, 1);  // inYRange
+    w8(gSaXVision + 0x04, 0);  // samus behind (left)
+    CHECK(on_sax_chase_check(kSaXChaseCheck, 1, &cpu) == 1);
+    CHECK(cpu.R[0] == 0u);
+    CHECK(r8(gCurrentSprite + kPose) == kPoseRunning);  // did NOT hijack into 0x39!
 
     // 4) Roaming SA-X (roomSlot == kMarker) freezing Samus on the RIGHT faces
     //    RIGHT (fixing stock SaXArc's left-only bug) and spawns a right-facing

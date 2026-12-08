@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.16 — 2026-12-08
+
+- **Roaming SA-X AI: no more spinning, plus jumping, climbing and elevators.** Replaced the turnaround heuristic with true edge-based room BFS and hooked `unk_15dd4` natively so SA-X never spins on the spot under overhanging platforms. SA-X now jumps directly up through pass-through platforms, chains Space-Jump climbs up tall vertical shafts, emerges cleanly from open vertical passages, and follows Samus across both deck and sector elevators (riding the elevator smoothly into the destination room before resuming pursuit).
+- **Lighting: data-driven Moody brightness and zero dark-room conflict.** Removed hardcoded area checks so Moody and Retro modes measure each room's natural brightness from its live background luminance and GBA room properties: well-lit areas stay bright and readable while naturally dark rooms deepen organically. Built-in GBA spotlight darkness sections (`BG_PROP_DARK_ROOM`) are no longer double-darkened or fought by a second spotlight circle.
+- **Lighting: balanced X parasites and glows.** Toned down X parasite, beam, explosion, hatch, and global bloom/HDR intensities so X enemies and glowing sprites keep crisp pixel-art colours instead of blowing out to white.
+
 ## 1.3.15 — 2026-12-07
 
 - **Smarter Roaming SA-X AI.** Roaming SA-X mode now hunts and navigates across sectors and rooms with BFS pathfinding, tile-accurate line-of-sight raycasts, sound awareness (Speed Booster, Shinespark and weapon fire), last-known-position memory, reachable spawn selection, diagonal/horizontal aim with muzzle clearance, directional Super Missile follow-ups when Samus is frozen on either side, and a telegraphed Power Bomb flush on a fair cooldown for unreachable camping spots. Powered entirely by native C++ hooks (zero ROM patches); normal play, online co-op and scripted story SA-X encounters are untouched.

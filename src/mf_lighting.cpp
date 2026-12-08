@@ -46,6 +46,7 @@ using gbarecomp::OverlayOccluderGrid;
 
 // --- Guest RAM (stock USA / MARS) -------------------------------------------
 constexpr uint32_t gCurrentArea = 0x0300002C;
+constexpr uint32_t gCurrentRoom = 0x0300002D;
 constexpr uint32_t gEffectYPosition = 0x03000044;    // liquid surface, sub-pixels; 0 = none
 constexpr uint32_t gBackgroundsData = 0x03000084;    // pClipDecomp +0x18, w +0x1C, h +0x1E
 constexpr uint32_t gCurrentRoomEntry = 0x030000A4;   // damagingEffect +0x14
@@ -66,7 +67,6 @@ constexpr int kSpriteCount = 24, kSpriteSize = 0x38;
 constexpr int kParticleCount = 16, kParticleSize = 0x0C;
 constexpr int kProjectileCount = 16, kProjectileSize = 0x20;
 constexpr int kHatchCount = 6;
-constexpr uint8_t kAreaSector6 = 6;  // NOC: uses Moody whenever lighting is enabled
 constexpr uint8_t kEffectLava = 2, kEffectLavaHaze = 3, kEffectAcid = 4;
 constexpr uint8_t kSpriteWire = 0x25;
 
@@ -121,14 +121,83 @@ bool g_loaded = false;
 int g_mode = kMfLightingOff;
 float g_fade = 0.0f;  // 0..1, eases lighting in and out of gameplay
 
-// Moody: ambient light level (0-255, bluer in shadow), self-emissive neon
-// fixture preservation, wide scenery spill, and dual-scale bloom.
-constexpr float kMoodyAmbient = 60.0f;
-constexpr float kMoodySelfEmissive = 0.85f;
-constexpr float kMoodyEmissive = 0.55f;
-constexpr float kMoodyBloom = 0.28f, kSubtleBloom = 0.22f;
-constexpr float kMoodyGlow = 1.0f, kSubtleGlow = 0.60f;
-constexpr float kBloomThreshold = 0.62f;
+// Moody: adaptive ambient light level (0-255, bluer in shadow), measured from
+// each room's actual rendered BG luminance and GBA room-dim properties so well-lit
+// areas stay bright while naturally dark areas deepen organically.
+constexpr float kMoodyAmbientBright = 204.0f;
+constexpr float kMoodyAmbientDark = 104.0f;
+constexpr float kMoodySelfEmissive = 0.45f;
+constexpr float kMoodyEmissive = 0.22f;
+constexpr float kMoodyBloom = 0.14f, kSubtleBloom = 0.11f;
+constexpr float kMoodyGlow = 0.60f, kSubtleGlow = 0.42f;
+constexpr float kBloomThreshold = 0.76f;
+
+// Measures natural room darkness in [0, 1] strictly from the live rendered
+// non-HUD background pixels + GBA room dim properties / BLDY darken register.
+// Zero hardcoded area or room IDs.
+float measure_room_darkness(const uint8_t* frame_rgb, const uint8_t* obj_ids,
+                            int vw, int vh, int ox, int oy,
+                            uint8_t bg0_prop, const gba::GbaBus* b) {
+    float prop_floor = 0.0f;
+    // Naturally dim / shadow / nightmare rooms flagged in the room header.
+    if (bg0_prop == 0x45u || bg0_prop == 0x41u || bg0_prop == 0x49u || bg0_prop == 0x44u) {
+        prop_floor = 0.72f;
+    }
+
+    float bld_dark = 0.0f;
+    if (b) {
+        const uint8_t* io = b->io().raw();
+        uint16_t bldcnt = 0;
+        std::memcpy(&bldcnt, io + 0x50u, 2);
+        const uint8_t mode = static_cast<uint8_t>((bldcnt >> 6) & 3u);
+        const uint8_t bldy = static_cast<uint8_t>(io[0x54u] & 0x1Fu);
+        if (mode == 3u && bldy > 0u && bldy < 14u) {
+            bld_dark = std::clamp(static_cast<float>(bldy) / 14.0f, 0.0f, 1.0f);
+        }
+    }
+
+    float luma_dark = 0.0f;
+    if (frame_rgb && vw >= 240 && vh >= 160) {
+        const int x0 = std::clamp(ox + 8, 0, vw);
+        const int x1 = std::clamp(ox + 232, 0, vw);
+        const int y0 = std::clamp(oy + 20, 0, vh);  // skip top HUD row
+        const int y1 = std::clamp(oy + 156, 0, vh);
+        double sum_luma = 0.0;
+        int dark_px = 0;
+        int count = 0;
+        for (int y = y0; y < y1; y += 4) {
+            const uint8_t* row = frame_rgb + static_cast<std::size_t>(y) * vw * 3u;
+            const uint8_t* orow = obj_ids ? (obj_ids + static_cast<std::size_t>(y) * vw) : nullptr;
+            for (int x = x0; x < x1; x += 4) {
+                if (orow && orow[x] != 0xFFu) continue;  // background pixels only
+                const float r = static_cast<float>(row[x * 3 + 0]) / 255.0f;
+                const float g = static_cast<float>(row[x * 3 + 1]) / 255.0f;
+                const float bl = static_cast<float>(row[x * 3 + 2]) / 255.0f;
+                const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * bl;
+                sum_luma += lum;
+                if (lum < 0.14f) ++dark_px;
+                ++count;
+            }
+        }
+        if (count >= 32) {
+            const float mean_luma = static_cast<float>(sum_luma / static_cast<double>(count));
+            // Ignore mid-fade black frames so transitions don't spike darkness.
+            if (mean_luma >= 0.02f) {
+                const float dark_frac = static_cast<float>(dark_px) / static_cast<float>(count);
+                // Normal well-lit rooms (SRX/TRO/PYR/AQA/ARC/Main Deck halls) sit
+                // around mean_luma 0.22..0.48; naturally dark rooms sit <= 0.15
+                // with >= 55% dark background pixels.
+                const float t_luma = std::clamp((0.23f - mean_luma) / 0.12f, 0.0f, 1.0f);
+                const float t_frac = std::clamp((dark_frac - 0.48f) / 0.34f, 0.0f, 1.0f);
+                luma_dark = std::clamp(t_luma * 0.65f + t_frac * 0.35f, 0.0f, 1.0f);
+            } else {
+                return -1.0f;  // mid-transition black screen: keep previous value
+            }
+        }
+    }
+
+    return std::max({prop_floor, bld_dark, luma_dark});
+}
 
 int read_mode() {
     std::ifstream file(g_config_path);
@@ -359,10 +428,8 @@ void mf_lighting_overlay(gbarecomp::HostOverlay* ov) {
     const bool in_room = mf_widescreen_is_live_gameplay(b);
     const bool gameplay = in_room && !banner_showing();
 
-    // Sector 6 upgrades Subtle to Moody; Off stays Off and Retro stays Retro.
     if (gameplay) {
-        shown_mode = (g_mode == kMfLightingSubtle && r8(gCurrentArea) == kAreaSector6)
-            ? kMfLightingMoody : g_mode;
+        shown_mode = g_mode;
     } else if (g_fade <= 0.0f) {
         shown_mode = g_mode;
     }
@@ -411,11 +478,38 @@ void mf_lighting_overlay(gbarecomp::HostOverlay* ov) {
 
     const bool retro = mode == kMfLightingRetro;
     const bool moody = mode == kMfLightingMoody || retro;
-    // Naturally dark rooms (BG_PROP_DARK_ROOM = 0x43) already mask the room
-    // outside a ~64px spotlight ring around Samus via BG0. Keep ambient higher
-    // inside her ring and suppress distant off-ring emitters so dark room edges
-    // stay clean.
-    const bool native_dark_room = r8(gCurrentRoomEntry + 1) == 0x43u;
+    // Naturally dark spotlight rooms (BG_PROP_DARK_ROOM = 0x43) already render
+    // the game's built-in BG0 darkness veil + Samus spotlight. Never layer a
+    // second competing darkness mask or Samus spotlight circle on top of it —
+    // keep ambient neutral and apply only clean, clipped glows inside her ring.
+    const uint8_t bg0_prop = r8(gCurrentRoomEntry + 1);
+    const bool native_dark_room = bg0_prop == 0x43u;
+
+    // Track per-room natural darkness smoothly (snapping on room entry once
+    // non-black frames arrive, ignoring Power Bomb flashes).
+    static uint8_t last_area = 0xFF, last_room = 0xFF;
+    static float room_darkness = 0.0f;
+    static bool room_darkness_locked = false;
+    const uint8_t cur_area = r8(gCurrentArea), cur_room = r8(gCurrentRoom);
+    if (cur_area != last_area || cur_room != last_room) {
+        last_area = cur_area;
+        last_room = cur_room;
+        room_darkness_locked = false;
+    }
+    if (!native_dark_room && r8(gCurrentPowerBomb) == 0) {
+        const float measured = measure_room_darkness(
+            ov->frame_rgb(), ov->obj_ids(), ivw, ivh,
+            static_cast<int>(ox), static_cast<int>(oy), bg0_prop, b);
+        if (measured >= 0.0f) {
+            if (!room_darkness_locked) {
+                room_darkness = measured;
+                room_darkness_locked = true;
+            } else {
+                room_darkness += (measured - room_darkness) * 0.08f;
+            }
+        }
+    }
+
     g_lights.clear();
     g_glows.clear();
     g_emitters.clear();
@@ -425,24 +519,25 @@ void mf_lighting_overlay(gbarecomp::HostOverlay* ov) {
     auto in_dark_ring = [&](float x, float y, float pad) -> bool {
         if (!native_dark_room) return true;
         const float dx = x - samus_sx, dy = y - samus_sy;
-        const float lim = 70.0f + pad;
+        const float lim = 64.0f + pad;
         return dx * dx + dy * dy <= lim * lim;
     };
 
     // A box around (cx, cy) of half-size hw x hh whose bright pixels glow.
     auto emit = [&](float cx, float cy, float hw, float hh, float reach, uint8_t threshold,
-                    float light) -> OverlayEmitter& {
+                    float light, float glow_scale = 0.55f, uint8_t light_alpha = 155) -> OverlayEmitter& {
         OverlayEmitter& e = add_emitter(cx - hw, cy - hh, hw * 2.0f, hh * 2.0f);
         e.threshold = threshold;
-        e.glow = in_dark_ring(cx, cy, 12.0f) ? glow_k : 0.0f;
-        e.light = in_dark_ring(cx, cy, 12.0f) ? light : 0.0f;
-        e.light_radius = in_dark_ring(cx, cy, 12.0f) ? reach : 0.0f;
-        e.light_alpha = 230;
+        e.glow = in_dark_ring(cx, cy, 8.0f) ? (glow_k * glow_scale) : 0.0f;
+        e.light = (!native_dark_room && in_dark_ring(cx, cy, 8.0f)) ? light : 0.0f;
+        e.light_radius = (!native_dark_room && in_dark_ring(cx, cy, 8.0f)) ? reach : 0.0f;
+        e.light_alpha = light_alpha;
         e.objects_only = true;
         return e;
     };
 
-    // Samus carries a soft wall-occluded light.
+    // Samus carries a soft wall-occluded light (omitted in built-in BG0 dark
+    // spotlight rooms so we never clash with the game's own spotlight circle).
     const float sx = to_view_x(r16(gSamusData + 0x16)), sy = to_view_y(r16(gSamusData + 0x18));
     if (on_screen(sx, sy, 96.0f)) {
         const uint8_t pose = r8(gSamusData + 0x01);
@@ -450,18 +545,22 @@ void mf_lighting_overlay(gbarecomp::HostOverlay* ov) {
                           pose == 0x12 || pose == 0x14 || pose == 0x1B || pose == 0x32 ||
                           pose == 0x33;
         const float cy = sy - (ball ? 7.0f : 18.0f);
-        add_light(sx, cy, 94.0f, rgb(255, 236, 210, 120), true);
-        add_light(sx, cy, 48.0f, rgb(255, 242, 222, 195), true);
+        if (!native_dark_room) {
+            const uint8_t outer_a = static_cast<uint8_t>(62.0f + 56.0f * room_darkness);
+            const uint8_t inner_a = static_cast<uint8_t>(92.0f + 82.0f * room_darkness);
+            add_light(sx, cy, 90.0f, rgb(255, 238, 214, outer_a), true);
+            add_light(sx, cy, 46.0f, rgb(255, 244, 226, inner_a), true);
+        }
         // Movement auras: shinespark gold, speed booster blue, screw attack green.
         const int xv = std::abs(s16(gSamusData + 0x1A));
         OverlayColor aura{0, 0, 0, 0};
         float reach = 0.0f;
-        if (pose >= 0x23 && pose <= 0x25) aura = rgb(255, 228, 120), reach = 68.0f;
-        else if (xv > 112) aura = rgb(120, 215, 255), reach = 60.0f;
-        else if (pose == 0x1E) aura = rgb(130, 255, 140), reach = 56.0f;
+        if (pose >= 0x23 && pose <= 0x25) aura = rgb(255, 228, 120, 175), reach = 64.0f;
+        else if (xv > 112) aura = rgb(120, 215, 255, 165), reach = 56.0f;
+        else if (pose == 0x1E) aura = rgb(130, 255, 140, 165), reach = 52.0f;
         if (reach > 0.0f) {
-            add_light(sx, cy, reach, aura, true);
-            add_glow(sx, cy, reach * 0.5f, scaled(aura, 0.35f * glow_k));
+            if (!native_dark_room) add_light(sx, cy, reach, aura, true);
+            add_glow(sx, cy, reach * 0.45f, scaled(aura, 0.28f * glow_k));
         }
     }
 
@@ -473,7 +572,7 @@ void mf_lighting_overlay(gbarecomp::HostOverlay* ov) {
         const float x = to_view_x(r16(p + 0x0A)), y = to_view_y(r16(p + 0x08));
         if (reach <= 0.0f || !on_screen(x, y, 24.0f)) continue;
         const float half = reach >= 48.0f ? 14.0f : 10.0f;
-        emit(x, y, half, half, reach, 115, 3.0f);
+        emit(x, y, half, half, reach, 135, 1.25f, 0.55f, 155);
     }
 
     // Particles: hits, explosions, trails, absorbs.
@@ -490,7 +589,7 @@ void mf_lighting_overlay(gbarecomp::HostOverlay* ov) {
                                 : to_view_y(r16(p + 0x08));
         if (!on_screen(x, y, 32.0f)) continue;
         const float half = std::max(8.0f, reach * 0.35f);
-        emit(x, y, half, half, reach, 105, 2.5f);
+        emit(x, y, half, half, reach, 135, 1.05f, 0.50f, 145);
     }
 
     // X parasites, Core-X bosses, live wires, and glowing station pads.
@@ -506,38 +605,42 @@ void mf_lighting_overlay(gbarecomp::HostOverlay* ov) {
         if (!x_parasite && !wire && !pad) continue;
         const float x = to_view_x(r16(p + 0x04)), y = to_view_y(r16(p + 0x02));
         if (!on_screen(x, y, 48.0f)) continue;
+        if (!in_dark_ring(x, y, 12.0f)) continue;
         const float pad_px = wire ? 6.0f : (pad ? 8.0f : 3.0f);
         const float top = s16(p + 0x0A) / 4.0f - pad_px, bottom = s16(p + 0x0C) / 4.0f + pad_px;
         const float left = s16(p + 0x0E) / 4.0f - pad_px, right = s16(p + 0x10) / 4.0f + pad_px;
         OverlayEmitter& e = add_emitter(x + left, y + top, std::max(4.0f, right - left),
                                         std::max(4.0f, bottom - top));
-        e.glow = glow_k;
         e.objects_only = !pad;  // pads include BG console glow too
         if (wire) {
             const uint32_t n = (tick / 3u + static_cast<uint32_t>(i) * 7u) * 2654435761u;
             const float flicker = 0.8f + 0.2f * static_cast<float>((n >> 24) & 0xFF) / 255.0f;
             const float cx = x + (left + right) * 0.5f, cy = y;
-            add_light(cx, cy, 62.0f * flicker,
-                      rgb(235, 242, 255, static_cast<uint8_t>(195 * flicker)), true);
-            add_glow(cx, cy, 24.0f, scaled(rgb(230, 240, 255), 0.45f * glow_k * flicker));
-            e.threshold = 80;
-            e.tint = rgb(255, 255, 255, 210);
-            e.glow = glow_k * 1.3f;
-            e.light = 3.0f;
-            e.light_radius = 46.0f;
-            e.light_alpha = 210;
+            if (!native_dark_room) {
+                add_light(cx, cy, 56.0f * flicker,
+                          rgb(235, 242, 255, static_cast<uint8_t>(145 * flicker)), true);
+            }
+            add_glow(cx, cy, 20.0f, scaled(rgb(230, 240, 255), 0.30f * glow_k * flicker));
+            e.threshold = 120;
+            e.tint = rgb(255, 255, 255, 170);
+            e.glow = glow_k * 0.65f;
+            e.light = native_dark_room ? 0.0f : 1.35f;
+            e.light_radius = native_dark_room ? 0.0f : 40.0f;
+            e.light_alpha = 155;
         } else if (pad) {
-            e.threshold = 110;
-            e.min_saturation = 45;
-            e.glow = glow_k * 0.7f;
-            e.light = 1.6f;
-            e.light_radius = 44.0f;
-            e.light_alpha = 170;
+            e.threshold = 135;
+            e.min_saturation = 50;
+            e.glow = glow_k * 0.40f;
+            e.light = native_dark_room ? 0.0f : 0.90f;
+            e.light_radius = native_dark_room ? 0.0f : 38.0f;
+            e.light_alpha = 120;
         } else {
-            e.threshold = 85;
-            e.light = 2.6f;
-            e.light_radius = 36.0f;
-            e.light_alpha = 220;
+            // X parasites & Core-X: subtle, colourful highlight glow without blowing out.
+            e.threshold = 145;
+            e.glow = glow_k * 0.30f;
+            e.light = native_dark_room ? 0.0f : 0.75f;
+            e.light_radius = native_dark_room ? 0.0f : 24.0f;
+            e.light_alpha = 105;
         }
     }
 
@@ -551,17 +654,17 @@ void mf_lighting_overlay(gbarecomp::HostOverlay* ov) {
         if (!exists || !closed || locked || lock_type > security || lock_type > 4) continue;
         const float x = to_view_x(r8(h + 2) * 64), y = to_view_y(r8(h + 3) * 64);
         if (!on_screen(x + 8.0f, y + 32.0f, 48.0f)) continue;
-        if (!in_dark_ring(x + 8.0f, y + 32.0f, 20.0f)) continue;
+        if (!in_dark_ring(x + 8.0f, y + 32.0f, 16.0f)) continue;
         OverlayEmitter& e = add_emitter(x - 4.0f, y, 24.0f, 64.0f);
-        e.glow = glow_k * 0.9f;
-        e.light = 2.0f;
-        e.light_radius = 48.0f;
-        e.light_alpha = 200;
+        e.glow = glow_k * 0.50f;
+        e.light = native_dark_room ? 0.0f : 1.0f;
+        e.light_radius = native_dark_room ? 0.0f : 40.0f;
+        e.light_alpha = 135;
         if (lock_type == 0) {
-            e.threshold = 170;  // white (level 0) hatches: only their brightest light
+            e.threshold = 180;  // white (level 0) hatches: only their brightest light
         } else {
-            e.threshold = 80;
-            e.min_saturation = 55;  // coloured cap, not the grey frame
+            e.threshold = 110;
+            e.min_saturation = 60;  // coloured cap, not the grey frame
         }
     }
 
@@ -574,19 +677,21 @@ void mf_lighting_overlay(gbarecomp::HostOverlay* ov) {
             const bool acid = effect == kEffectAcid;
             const float from = std::max(0.0f, top - 2.0f);
             OverlayEmitter& body = add_emitter(0.0f, from, vw, vh - from);
-            body.threshold = 40;
-            body.min_saturation = 40;
-            body.glow = glow_k * (acid ? 0.32f : 0.48f);
-            body.light = acid ? 1.1f : 1.7f;
+            body.threshold = 70;
+            body.min_saturation = 45;
+            body.glow = glow_k * (acid ? 0.24f : 0.34f);
+            body.light = native_dark_room ? 0.0f : (acid ? 0.85f : 1.15f);
             body.light_radius = 0.0f;
-            for (float x = 0.0f; x < vw; x += 48.0f) {
-                OverlayEmitter& e = add_emitter(x, from, 48.0f, 24.0f);
-                e.threshold = 40;
-                e.min_saturation = 40;
-                e.glow = 0.0f;
-                e.light = 0.0f;
-                e.light_radius = acid ? 50.0f : 66.0f;
-                e.light_alpha = acid ? 135 : 185;
+            if (!native_dark_room) {
+                for (float x = 0.0f; x < vw; x += 48.0f) {
+                    OverlayEmitter& e = add_emitter(x, from, 48.0f, 24.0f);
+                    e.threshold = 70;
+                    e.min_saturation = 45;
+                    e.glow = 0.0f;
+                    e.light = 0.0f;
+                    e.light_radius = acid ? 46.0f : 58.0f;
+                    e.light_alpha = acid ? 105 : 140;
+                }
             }
         }
     }
@@ -595,7 +700,7 @@ void mf_lighting_overlay(gbarecomp::HostOverlay* ov) {
         const float axis = static_cast<float>(r8(gCurrentPowerBomb + 2));
         const float x = to_view_x(r16(gCurrentPowerBomb + 4)), y = to_view_y(r16(gCurrentPowerBomb + 6));
         if (axis > 0.0f && on_screen(x, y, 160.0f))
-            add_light(x, y, std::max(44.0f, axis * 1.65f), rgb(255, 228, 170, 255), false);
+            add_light(x, y, std::max(44.0f, axis * 1.5f), rgb(255, 228, 170, 210), false);
     }
 
     const bool have_hud = build_masks_from_ppu(ov->obj_ids(), ivw, ivh);
@@ -605,12 +710,15 @@ void mf_lighting_overlay(gbarecomp::HostOverlay* ov) {
     for (OverlayEmitter& e : g_emitters) e.glow *= g_fade;
     l.emitters = g_emitters.data();
     l.emitter_count = g_emitters.size();
-    if (moody) {
-        const float base_amb = native_dark_room ? 128.0f : kMoodyAmbient;
+    if (moody && !native_dark_room) {
+        const float base_amb = kMoodyAmbientBright +
+                               (kMoodyAmbientDark - kMoodyAmbientBright) * room_darkness;
         auto dim = [&](float dark) {
-            return static_cast<uint8_t>(255.0f + (dark - 255.0f) * g_fade);
+            const float c = std::clamp(dark, 0.0f, 255.0f);
+            return static_cast<uint8_t>(255.0f + (c - 255.0f) * g_fade);
         };
-        l.ambient = rgb(dim(base_amb), dim(base_amb + 8), dim(base_amb + 30));
+        const float blue_lift = 10.0f + 16.0f * room_darkness;
+        l.ambient = rgb(dim(base_amb), dim(base_amb + 4.0f), dim(base_amb + blue_lift));
         l.lights = g_lights.data();
         l.light_count = g_lights.size();
         if (have_hud) l.keep_lit_mask = g_hud_mask.data();
@@ -620,11 +728,14 @@ void mf_lighting_overlay(gbarecomp::HostOverlay* ov) {
         l.occluders = build_occluders(ivw, ivh, ox, oy, camx_px, camy_px);
         l.shadow_wall_bleed = 10.0f;
         l.linear_shading = true;
-        l.shadow_hue_shift = (native_dark_room ? 0.35f : 0.70f) * g_fade;
-        l.hdr_boost = 0.55f * g_fade;
+        l.shadow_hue_shift = (0.20f + 0.30f * room_darkness) * g_fade;
+        l.hdr_boost = 0.12f * g_fade;
         l.retro_bands = retro ? 6 : 0;
     } else {
-        l.bloom = kSubtleBloom * g_fade;
+        // Subtle mode, or built-in BG_PROP_DARK_ROOM (where GBA already owns
+        // the room darkness — apply only clean bloom & clipped glows so there
+        // is zero conflict with the built-in spotlight darkness).
+        l.bloom = (native_dark_room ? kSubtleBloom * 0.75f : kSubtleBloom) * g_fade;
     }
     for (OverlayLight& g : g_glows) g.color = scaled(g.color, g_fade);
     l.glows = g_glows.data();
