@@ -6970,7 +6970,7 @@ index 2b48ab3..32073f1 100644
      bool raised_timer_res_ = false;
      // HP-002: Windows high-resolution waitable timer (HANDLE, void* here to
 diff --git a/src/runtime/host_window.cpp b/src/runtime/host_window.cpp
-index 22ca157..4970ac7 100644
+index 22ca157..656f8c2 100644
 --- a/src/runtime/host_window.cpp
 +++ b/src/runtime/host_window.cpp
 @@ -11,12 +11,15 @@
@@ -7498,7 +7498,7 @@ index 22ca157..4970ac7 100644
 +            make_primary_controller(b, next);
 +        }
 +        return;
-     }
++    }
 +    for (auto it = b->extra_pads.begin(); it != b->extra_pads.end(); ++it) {
 +        if (pad_instance_id(*it) != id) continue;
 +        SDL_GameControllerClose(*it);
@@ -7516,7 +7516,7 @@ index 22ca157..4970ac7 100644
 +        return button < SDL_CONTROLLER_BUTTON_MAX &&
 +               SDL_GameControllerGetButton(
 +                   pad, static_cast<SDL_GameControllerButton>(button));
-+    }
+     }
 +    const int encoded = code - 100;
 +    const int axis = encoded / 2;
 +    const bool positive = (encoded & 1) != 0;
@@ -7895,7 +7895,7 @@ index 22ca157..4970ac7 100644
  // Resolve the screen model: the per-game [video].screen from game.toml
  // (`toml_screen`) is the default; GBARECOMP_SCREEN overrides it at launch.
  // Unset/unrecognized → Raw (passthrough). Tokens: raw|unlit|frontlit|
-@@ -1343,16 +2049,1186 @@ bool runtime_menu_open(const Backend* b) {
+@@ -1343,16 +2049,1269 @@ bool runtime_menu_open(const Backend* b) {
  }
  #endif
  
@@ -8049,35 +8049,40 @@ index 22ca157..4970ac7 100644
 +    }
 +    blur_rgb_u16(b->bloom_q, b->bloom_line, qw, qh, 3, 1);
 +    const bool need_em = emissive_k > 0.0f || self_emissive_k > 0.0f;
-+    if (need_em) {
-+        // Combine crisp self-emissive fixtures + wide scenery spill into ONE texture!
-+        b->emissive_buf.resize(hn);
++    if (need_em) b->emissive_buf.resize(hn);
++    if (need_bloom) b->bloom_buf.resize(hn);
++    if (need_em || need_bloom) {
 +        const int self_fp = static_cast<int>(std::clamp(self_emissive_k, 0.0f, 1.5f) * 512.0f);
 +        const int wide_fp = static_cast<int>(std::clamp(emissive_k, 0.0f, 1.5f) * 640.0f);
++        const uint16_t* const hdata = b->bloom_half.data();
++        const uint16_t* const qdata = b->bloom_q.data();
++        uint8_t* const em_dst = need_em ? b->emissive_buf.data() : nullptr;
++        uint8_t* const bl_dst = need_bloom ? b->bloom_buf.data() : nullptr;
 +        for (int y = 0; y < hh; ++y) {
-+            const int qy = std::min(y >> 1, qh - 1);
++            const int qy = (y >> 1) < qh ? (y >> 1) : (qh - 1);
++            const uint16_t* const hrow = hdata + static_cast<std::size_t>(y) * hw * 3u;
++            const uint16_t* const qrow = qdata + static_cast<std::size_t>(qy) * qw * 3u;
++            uint8_t* const erow = em_dst ? (em_dst + static_cast<std::size_t>(y) * hw * 3u) : nullptr;
++            uint8_t* const brow = bl_dst ? (bl_dst + static_cast<std::size_t>(y) * hw * 3u) : nullptr;
 +            for (int x = 0; x < hw; ++x) {
-+                const int qx = std::min(x >> 1, qw - 1);
-+                const std::size_t hi = (static_cast<std::size_t>(y) * hw + x) * 3u;
-+                const std::size_t qi = (static_cast<std::size_t>(qy) * qw + qx) * 3u;
-+                for (int k = 0; k < 3; ++k) {
-+                    const int v = (b->bloom_half[hi + k] * self_fp + b->bloom_q[qi + k] * wide_fp) >> 8;
-+                    b->emissive_buf[hi + k] = static_cast<uint8_t>(std::min(v, 255));
++                const int qx = (x >> 1) < qw ? (x >> 1) : (qw - 1);
++                const uint16_t* const hp = hrow + x * 3;
++                const uint16_t* const qp = qrow + qx * 3;
++                if (erow) {
++                    const int v0 = (hp[0] * self_fp + qp[0] * wide_fp) >> 8;
++                    const int v1 = (hp[1] * self_fp + qp[1] * wide_fp) >> 8;
++                    const int v2 = (hp[2] * self_fp + qp[2] * wide_fp) >> 8;
++                    erow[x * 3 + 0] = static_cast<uint8_t>(v0 < 255 ? v0 : 255);
++                    erow[x * 3 + 1] = static_cast<uint8_t>(v1 < 255 ? v1 : 255);
++                    erow[x * 3 + 2] = static_cast<uint8_t>(v2 < 255 ? v2 : 255);
 +                }
-+            }
-+        }
-+    }
-+    if (need_bloom) {
-+        b->bloom_buf.resize(hn);
-+        for (int y = 0; y < hh; ++y) {
-+            const int qy = std::min(y >> 1, qh - 1);
-+            for (int x = 0; x < hw; ++x) {
-+                const int qx = std::min(x >> 1, qw - 1);
-+                const std::size_t hi = (static_cast<std::size_t>(y) * hw + x) * 3u;
-+                const std::size_t qi = (static_cast<std::size_t>(qy) * qw + qx) * 3u;
-+                for (int k = 0; k < 3; ++k) {
-+                    const int v = (b->bloom_half[hi + k] * 176 + b->bloom_q[qi + k] * 168) >> 8;
-+                    b->bloom_buf[hi + k] = static_cast<uint8_t>(std::min(v, 255));
++                if (brow) {
++                    const int v0 = (hp[0] * 176 + qp[0] * 168) >> 8;
++                    const int v1 = (hp[1] * 176 + qp[1] * 168) >> 8;
++                    const int v2 = (hp[2] * 176 + qp[2] * 168) >> 8;
++                    brow[x * 3 + 0] = static_cast<uint8_t>(v0 < 255 ? v0 : 255);
++                    brow[x * 3 + 1] = static_cast<uint8_t>(v1 < 255 ? v1 : 255);
++                    brow[x * 3 + 2] = static_cast<uint8_t>(v2 < 255 ? v2 : 255);
 +                }
 +            }
 +        }
@@ -8541,6 +8546,10 @@ index 22ca157..4970ac7 100644
 +    const float boost = 1.0f + std::clamp(l.hdr_boost, 0.0f, 1.5f);
 +    constexpr float kRadToBin = 64.0f / kTau;
 +
++    float prev_ray_x = 1e9f, prev_ray_y = 1e9f, prev_ray_rad = 0.0f;
++    float prev_rays[64];
++    bool prev_ray_valid = false;
++
 +    auto accum_light = [&](const OverlayLight& li) {
 +        if (li.radius <= 0.5f || li.color.a == 0) return;
 +        const float strength = (static_cast<float>(li.color.a) / 255.0f) * boost;
@@ -8550,8 +8559,24 @@ index 22ca157..4970ac7 100644
 +        if (lr + lg + lb <= 1e-4f) return;
 +
 +        float rays[64];
-+        const bool shadowed = li.cast_shadows && have_occ &&
-+                              raycast_polar_64(li, l.occluders, rays);
++        bool shadowed = false;
++        if (li.cast_shadows && have_occ) {
++            if (prev_ray_valid && li.x == prev_ray_x && li.y == prev_ray_y &&
++                li.radius <= prev_ray_rad) {
++                for (int i = 0; i < 64; ++i)
++                    rays[i] = prev_rays[i] < li.radius ? prev_rays[i] : li.radius;
++                shadowed = true;
++            } else {
++                shadowed = raycast_polar_64(li, l.occluders, rays);
++                if (shadowed) {
++                    std::memcpy(prev_rays, rays, sizeof(rays));
++                    prev_ray_x = li.x;
++                    prev_ray_y = li.y;
++                    prev_ray_rad = li.radius;
++                    prev_ray_valid = true;
++                }
++            }
++        }
 +
 +        const float rad = li.radius;
 +        const float r2 = rad * rad;
@@ -8636,102 +8661,160 @@ index 22ca157..4970ac7 100644
 +    constexpr float kSqrtScale = 1023.0f / 2.0f;
 +
 +    b->lit_buf.resize(static_cast<std::size_t>(w) * h * 3u);
-+    for (int y = 0; y < h; ++y) {
-+        const uint8_t* src = b->light_frame + static_cast<std::size_t>(y) * w * 3u;
-+        uint8_t* dst = b->lit_buf.data() + static_cast<std::size_t>(y) * w * 3u;
-+        const uint8_t* hud = l.keep_lit_mask ? (l.keep_lit_mask + static_cast<std::size_t>(y) * w) : nullptr;
-+        const int my0 = std::min(y >> 1, mh - 1);
-+        const int my1 = std::min(my0 + (y & 1), mh - 1);
-+        const float wy = (y & 1) ? 0.5f : 0.0f;
-+        const float* lrow0 = b->lin_light.data() + static_cast<std::size_t>(my0) * mw * 3u;
-+        const float* lrow1 = b->lin_light.data() + static_cast<std::size_t>(my1) * mw * 3u;
-+        const float* brow = kBayer4[y & 3];
++    const float self_em_scale = self_em_inv * self_em_k * 1.8f;
++    const float bands_f = static_cast<float>(bands);
 +
-+        for (int x = 0; x < w; ++x) {
-+            const uint8_t sr = src[x * 3 + 0];
-+            const uint8_t sg = src[x * 3 + 1];
-+            const uint8_t sb = src[x * 3 + 2];
-+            if (hud && hud[x]) {
-+                dst[x * 3 + 0] = sr;
-+                dst[x * 3 + 1] = sg;
-+                dst[x * 3 + 2] = sb;
-+                continue;
-+            }
-+            if ((sr | sg | sb) == 0u) {
-+                dst[x * 3 + 0] = 0u;
-+                dst[x * 3 + 1] = 0u;
-+                dst[x * 3 + 2] = 0u;
-+                continue;
-+            }
-+            const int mx0 = std::min(x >> 1, mw - 1);
-+            const int mx1 = std::min(mx0 + (x & 1), mw - 1);
-+            const float wx = (x & 1) ? 0.5f : 0.0f;
-+            const float* c00 = lrow0 + mx0 * 3;
-+            const float* c10 = lrow0 + mx1 * 3;
-+            const float* c01 = lrow1 + mx0 * 3;
-+            const float* c11 = lrow1 + mx1 * 3;
-+            const float r0 = c00[0] + (c10[0] - c00[0]) * wx;
-+            const float g0 = c00[1] + (c10[1] - c00[1]) * wx;
-+            const float b0 = c00[2] + (c10[2] - c00[2]) * wx;
-+            const float r1 = c01[0] + (c11[0] - c01[0]) * wx;
-+            const float g1 = c01[1] + (c11[1] - c01[1]) * wx;
-+            const float b1 = c01[2] + (c11[2] - c01[2]) * wx;
-+            float lr = r0 + (r1 - r0) * wy;
-+            float lg = g0 + (g1 - g0) * wy;
-+            float lb = b0 + (b1 - b0) * wy;
++    auto shade_all = [&]<bool HasBands>() {
++        for (int y = 0; y < h; ++y) {
++            const uint8_t* const src = b->light_frame + static_cast<std::size_t>(y) * w * 3u;
++            uint8_t* const dst = b->lit_buf.data() + static_cast<std::size_t>(y) * w * 3u;
++            const uint8_t* const hud = l.keep_lit_mask ? (l.keep_lit_mask + static_cast<std::size_t>(y) * w) : nullptr;
++            const int my0 = (y >> 1) < mh ? (y >> 1) : (mh - 1);
++            const bool odd_y = (y & 1) != 0 && (my0 + 1 < mh);
++            const float* const lrow0 = b->lin_light.data() + static_cast<std::size_t>(my0) * mw * 3u;
++            const float* const lrow1 = odd_y ? (lrow0 + static_cast<std::size_t>(mw) * 3u) : lrow0;
++            const float* const brow = kBayer4[y & 3];
 +
-+            // Optional LutLight2D quantized retro light bands with Bayer edge dither.
-+            float lum = std::max(lr, std::max(lg, lb));
-+            if (bands > 0 && lum > 1e-4f) {
-+                const int si = std::min(1023, static_cast<int>(lum * kSqrtScale));
-+                const float p = sqrt_lut[si];
-+                const float dither = (brow[x & 3] - 0.5f) * 0.28f * inv_bands;
-+                const float q = std::max(0.14f, std::floor((p + dither) * static_cast<float>(bands) + 0.5f) * inv_bands);
-+                const float scale = (q * q) / lum;
-+                lr *= scale;
-+                lg *= scale;
-+                lb *= scale;
-+                lum = q * q;
-+            }
++            auto shade_px = [&](int x, float lr, float lg, float lb) {
++                const int off = x * 3;
++                const uint8_t sr = src[off + 0];
++                const uint8_t sg = src[off + 1];
++                const uint8_t sb = src[off + 2];
++                if (hud && hud[x]) {
++                    dst[off + 0] = sr;
++                    dst[off + 1] = sg;
++                    dst[off + 2] = sb;
++                    return;
++                }
++                if ((sr | sg | sb) == 0u) {
++                    dst[off + 0] = 0u;
++                    dst[off + 1] = 0u;
++                    dst[off + 2] = 0u;
++                    return;
++                }
++                float lum = lr > lg ? (lr > lb ? lr : lb) : (lg > lb ? lg : lb);
++                float sqrt_lum = -1.0f;
++                if constexpr (HasBands) {
++                    if (lum > 1e-4f) {
++                        const int si_raw = static_cast<int>(lum * kSqrtScale);
++                        const float p = sqrt_lut[si_raw < 1023 ? si_raw : 1023];
++                        const float dither = (brow[x & 3] - 0.5f) * 0.28f * inv_bands;
++                        const float raw = (p + dither) * bands_f + 0.5f;
++                        const int qi = raw > 0.0f ? static_cast<int>(raw) : 0;
++                        float q = static_cast<float>(qi) * inv_bands;
++                        if (q < 0.14f) q = 0.14f;
++                        const float q2 = q * q;
++                        const float scale = q2 / lum;
++                        lr *= scale;
++                        lg *= scale;
++                        lb *= scale;
++                        lum = q2;
++                        sqrt_lum = q;
++                    }
++                }
++                if (self_em_k > 0.0f &&
++                    (sr > self_em_thresh || sg > self_em_thresh || sb > self_em_thresh)) {
++                    const int bm = bright_metric(sr, sg, sb);
++                    if (bm > self_em_thresh) {
++                        float t = static_cast<float>(bm - self_em_thresh) * self_em_scale;
++                        if (t > 1.0f) t = 1.0f;
++                        if (lr < t) lr = t;
++                        if (lg < t) lg = t;
++                        if (lb < t) lb = t;
++                        if (lum < t) {
++                            lum = t;
++                            sqrt_lum = -1.0f;
++                        }
++                    }
++                }
++                const float ar = s2l[sr];
++                const float ag = s2l[sg];
++                const float ab = s2l[sb];
++                float out_r = ar * lr;
++                float out_g = ag * lg;
++                float out_b = ab * lb;
++                if (hue_shift > 0.0f && lum < 1.0f) {
++                    float sq = sqrt_lum;
++                    if (sq < 0.0f) {
++                        const int si_raw = static_cast<int>(lum * kSqrtScale);
++                        sq = sqrt_lut[si_raw < 1023 ? si_raw : 1023];
++                    }
++                    const float sh = (1.0f - sq) * hue_shift;
++                    const float al_luma = 0.2126f * ar + 0.7152f * ag + 0.0722f * ab;
++                    out_r *= (1.0f - 0.34f * sh);
++                    out_g *= (1.0f - 0.08f * sh);
++                    out_b = out_b * (1.0f + 0.42f * sh) + al_luma * 0.032f * sh;
++                }
++                int ir = static_cast<int>(out_r * kLutScale);
++                int ig = static_cast<int>(out_g * kLutScale);
++                int ib = static_cast<int>(out_b * kLutScale);
++                if (ir < 0) ir = 0; else if (ir >= kLinLutSize) ir = kLinLutSize - 1;
++                if (ig < 0) ig = 0; else if (ig >= kLinLutSize) ig = kLinLutSize - 1;
++                if (ib < 0) ib = 0; else if (ib >= kLinLutSize) ib = kLinLutSize - 1;
++                dst[off + 0] = l2s[ir];
++                dst[off + 1] = l2s[ig];
++                dst[off + 2] = l2s[ib];
++            };
 +
-+            // 1px self-emissive fixture preservation (neon wall strips, glowing UI/panels).
-+            if (self_em_k > 0.0f) {
-+                const int bm = bright_metric(sr, sg, sb);
-+                if (bm > self_em_thresh) {
-+                    const float t = std::min(1.0f, static_cast<float>(bm - self_em_thresh) * self_em_inv * self_em_k * 1.8f);
-+                    lr = std::max(lr, t);
-+                    lg = std::max(lg, t);
-+                    lb = std::max(lb, t);
-+                    lum = std::max(lum, t);
++            // Process 2 horizontal pixels per half-res light sample, carrying
++            // vertical averages across iterations on odd rows.
++            const int full_pairs = (w >> 1) - (mw * 2 <= w ? 1 : 0);
++            if (!odd_y) {
++                for (int mx = 0; mx < full_pairs; ++mx) {
++                    const float* const c0 = lrow0 + mx * 3;
++                    const float* const c1 = c0 + 3;
++                    shade_px(mx * 2, c0[0], c0[1], c0[2]);
++                    shade_px(mx * 2 + 1, (c0[0] + c1[0]) * 0.5f,
++                             (c0[1] + c1[1]) * 0.5f, (c0[2] + c1[2]) * 0.5f);
++                }
++                for (int x = std::max(0, full_pairs * 2); x < w; ++x) {
++                    const int mx0 = (x >> 1) < mw ? (x >> 1) : (mw - 1);
++                    const int mx1 = (mx0 + (x & 1)) < mw ? (mx0 + (x & 1)) : (mw - 1);
++                    const float* const c0 = lrow0 + mx0 * 3;
++                    const float* const c1 = lrow0 + mx1 * 3;
++                    if (x & 1) shade_px(x, (c0[0] + c1[0]) * 0.5f, (c0[1] + c1[1]) * 0.5f, (c0[2] + c1[2]) * 0.5f);
++                    else shade_px(x, c0[0], c0[1], c0[2]);
++                }
++            } else {
++                if (full_pairs > 0) {
++                    float r0 = (lrow0[0] + lrow1[0]) * 0.5f;
++                    float g0 = (lrow0[1] + lrow1[1]) * 0.5f;
++                    float b0 = (lrow0[2] + lrow1[2]) * 0.5f;
++                    for (int mx = 0; mx < full_pairs; ++mx) {
++                        shade_px(mx * 2, r0, g0, b0);
++                        const float* const c10 = lrow0 + (mx + 1) * 3;
++                        const float* const c11 = lrow1 + (mx + 1) * 3;
++                        const float r1 = (c10[0] + c11[0]) * 0.5f;
++                        const float g1 = (c10[1] + c11[1]) * 0.5f;
++                        const float b1 = (c10[2] + c11[2]) * 0.5f;
++                        shade_px(mx * 2 + 1, (r0 + r1) * 0.5f, (g0 + g1) * 0.5f, (b0 + b1) * 0.5f);
++                        r0 = r1; g0 = g1; b0 = b1;
++                    }
++                }
++                for (int x = std::max(0, full_pairs * 2); x < w; ++x) {
++                    const int mx0 = (x >> 1) < mw ? (x >> 1) : (mw - 1);
++                    const int mx1 = (mx0 + (x & 1)) < mw ? (mx0 + (x & 1)) : (mw - 1);
++                    const float* const c00 = lrow0 + mx0 * 3;
++                    const float* const c01 = lrow1 + mx0 * 3;
++                    const float r0 = (c00[0] + c01[0]) * 0.5f;
++                    const float g0 = (c00[1] + c01[1]) * 0.5f;
++                    const float b0 = (c00[2] + c01[2]) * 0.5f;
++                    if (x & 1) {
++                        const float* const c10 = lrow0 + mx1 * 3;
++                        const float* const c11 = lrow1 + mx1 * 3;
++                        shade_px(x, (r0 + (c10[0] + c11[0]) * 0.5f) * 0.5f,
++                                 (g0 + (c10[1] + c11[1]) * 0.5f) * 0.5f,
++                                 (b0 + (c10[2] + c11[2]) * 0.5f) * 0.5f);
++                    } else {
++                        shade_px(x, r0, g0, b0);
++                    }
 +                }
 +            }
-+
-+            const float ar = s2l[sr];
-+            const float ag = s2l[sg];
-+            const float ab = s2l[sb];
-+            float out_r = ar * lr;
-+            float out_g = ag * lg;
-+            float out_b = ab * lb;
-+
-+            // LutLight2D cool-shadow hue shift: dark areas shift into deep cool
-+            // slate/indigo instead of flat brownish-grey sRGB multiply.
-+            if (hue_shift > 0.0f && lum < 1.0f) {
-+                const int si = std::clamp(static_cast<int>(lum * kSqrtScale), 0, 1023);
-+                const float sh = (1.0f - sqrt_lut[si]) * hue_shift;
-+                const float al_luma = 0.2126f * ar + 0.7152f * ag + 0.0722f * ab;
-+                out_r *= (1.0f - 0.34f * sh);
-+                out_g *= (1.0f - 0.08f * sh);
-+                out_b = out_b * (1.0f + 0.42f * sh) + al_luma * 0.032f * sh;
-+            }
-+
-+            const int ir = std::clamp(static_cast<int>(out_r * kLutScale), 0, kLinLutSize - 1);
-+            const int ig = std::clamp(static_cast<int>(out_g * kLutScale), 0, kLinLutSize - 1);
-+            const int ib = std::clamp(static_cast<int>(out_b * kLutScale), 0, kLinLutSize - 1);
-+            dst[x * 3 + 0] = l2s[ir];
-+            dst[x * 3 + 1] = l2s[ig];
-+            dst[x * 3 + 2] = l2s[ib];
 +        }
-+    }
++    };
++
++    if (bands > 0) shade_all.template operator()<true>();
++    else shade_all.template operator()<false>();
 +
 +    if (!b->lit_texture || b->lit_w != w || b->lit_h != h) {
 +        if (b->lit_texture) SDL_DestroyTexture(b->lit_texture);
@@ -9083,7 +9166,7 @@ index 22ca157..4970ac7 100644
  }
  
  void render_host_layers(Backend* b) {
-@@ -1362,7 +3238,7 @@ void render_host_layers(Backend* b) {
+@@ -1362,7 +3321,7 @@ void render_host_layers(Backend* b) {
      const bool menu_open = false;
  #endif
      const bool chrome = !menu_open &&
@@ -9092,7 +9175,7 @@ index 22ca157..4970ac7 100644
           pad_toggle_available(b) || touch_input_enabled(b));
      if (!chrome && !menu_open) return;
  
-@@ -1498,6 +3374,40 @@ PresentationLayout current_presentation_layout(Backend* b, int* out_w, int* out_
+@@ -1498,6 +3457,40 @@ PresentationLayout current_presentation_layout(Backend* b, int* out_w, int* out_
      return layout;
  }
  
@@ -9133,7 +9216,7 @@ index 22ca157..4970ac7 100644
  void publish_touch_presentation(Backend* b) {
      TouchPresentation p;
      p.drawable_width = b->last_drawable_w;
-@@ -1537,8 +3447,266 @@ void open_runtime_menu_from_touch(Backend* b) {
+@@ -1537,8 +3530,266 @@ void open_runtime_menu_from_touch(Backend* b) {
  
  #if defined(GBARECOMP_RUNTIME_UI)
  
@@ -9401,7 +9484,7 @@ index 22ca157..4970ac7 100644
      if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE &&
          !recomp_runtime_ui_is_open(ui)) {
          recomp_runtime_ui_open(ui);
-@@ -1569,7 +3737,9 @@ bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
+@@ -1569,7 +3820,9 @@ bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
      bool mapped = true;
      const int pressed = e.type == SDL_KEYDOWN || e.type == SDL_CONTROLLERBUTTONDOWN;
      const int repeat = e.type == SDL_KEYDOWN ? e.key.repeat : 0;
@@ -9412,7 +9495,7 @@ index 22ca157..4970ac7 100644
          switch (e.key.keysym.scancode) {
              case SDL_SCANCODE_ESCAPE:
              case SDL_SCANCODE_AC_BACK: input = RECOMP_RUNTIME_UI_INPUT_BACK; break;
-@@ -1578,29 +3748,67 @@ bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
+@@ -1578,29 +3831,67 @@ bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
              case SDL_SCANCODE_LEFT: input = RECOMP_RUNTIME_UI_INPUT_LEFT; break;
              case SDL_SCANCODE_RIGHT: input = RECOMP_RUNTIME_UI_INPUT_RIGHT; break;
              case SDL_SCANCODE_RETURN:
@@ -9491,7 +9574,7 @@ index 22ca157..4970ac7 100644
  }
  #endif
  
-@@ -1661,6 +3869,8 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+@@ -1661,6 +3952,8 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
      auto* b = new Backend{};
      b->base_w = base_w;
      b->base_h = base_h;
@@ -9500,7 +9583,7 @@ index 22ca157..4970ac7 100644
      b->expanded_view = base_w != 240 || base_h != 160;
      b->resize_driven_view = resize_driven_view;
      b->freely_resizable_window = freely_resizable_window;
-@@ -1696,13 +3906,37 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+@@ -1696,13 +3989,37 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
      SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");
  #endif
      std::memcpy(b->bind_sc, kDefaultBinds, sizeof(kDefaultBinds));
@@ -9539,7 +9622,7 @@ index 22ca157..4970ac7 100644
          ((b->expanded_view || b->resize_driven_view ||
            b->freely_resizable_window)
               ? static_cast<Uint32>(SDL_WINDOW_RESIZABLE) : Uint32{0});
-@@ -1796,6 +4030,11 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+@@ -1796,6 +4113,11 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
      {
          SDL_RendererInfo info{};
          if (SDL_GetRendererInfo(b->renderer, &info) == 0) {
@@ -9551,7 +9634,7 @@ index 22ca157..4970ac7 100644
              std::fprintf(stderr,
                           "host_window: renderer=%s flags=0x%08x vsync=%s%s "
                           "scaler=%s\n",
-@@ -1860,23 +4099,16 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+@@ -1860,23 +4182,16 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
      open_first_game_controller(b);
      open_device_gyro(b);
  
@@ -9582,7 +9665,7 @@ index 22ca157..4970ac7 100644
      want.callback = b->audio_direct ? nullptr : gba_audio_callback;
      want.userdata = b->audio_direct ? nullptr : b;
      SDL_AudioSpec got{};
-@@ -1921,15 +4153,24 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+@@ -1921,15 +4236,24 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
              cfg.channels    = 1;
              cfg.source_rate = 65536.0;                 // engine's standardized GBA mixer rate
              cfg.host_rate   = static_cast<double>(got.freq);
@@ -9613,7 +9696,7 @@ index 22ca157..4970ac7 100644
      if (!b->color_lut->is_passthrough())
          b->graded_fb.resize(static_cast<std::size_t>(base_w) * base_h * 3);
  
-@@ -1947,16 +4188,16 @@ uint64_t overlay_game_thread_compile_ns();
+@@ -1947,16 +4271,16 @@ uint64_t overlay_game_thread_compile_ns();
  void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
      if (!open_ || !impl_ || !samples || count == 0) return;
      auto* b = static_cast<Backend*>(impl_);
@@ -9636,7 +9719,7 @@ index 22ca157..4970ac7 100644
          samples = b->volume_buf.data();
      }
  
-@@ -2067,7 +4308,11 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
+@@ -2067,7 +4391,11 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
          static unsigned long long s_pushes = 0, s_samples = 0;
          s_pushes++; s_samples += count;
          if ((s_pushes % 120ULL) == 0ULL) {
@@ -9649,7 +9732,7 @@ index 22ca157..4970ac7 100644
              double secs = static_cast<double>(s_samples) / 65536.0;
              double stretch_ms = st.stretch_frames * 1000.0
                                / static_cast<double>(b->bridge.cfg.host_rate);
-@@ -2085,7 +4330,7 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
+@@ -2085,7 +4413,7 @@ void HostWindow::push_audio_samples(const int16_t* samples, std::size_t count) {
                  s_pushes, secs, (unsigned long long)st.underrun_events,
                  secs > 0 ? st.underrun_events / secs : 0.0,
                  stretch_ms, (unsigned long long)st.stretch_events,
@@ -9658,7 +9741,7 @@ index 22ca157..4970ac7 100644
                  st.last_correction * 100.0, gt_ms, gt_dms);
              std::fflush(stderr);
          }
-@@ -2114,6 +4359,9 @@ void HostWindow::close() {
+@@ -2114,6 +4442,9 @@ void HostWindow::close() {
      runtime_imgui_shutdown(b);
  #endif
      destroy_sharp_texture(b);
@@ -9668,7 +9751,7 @@ index 22ca157..4970ac7 100644
      if (b->texture)   SDL_DestroyTexture(b->texture);
      if (b->renderer)  SDL_DestroyRenderer(b->renderer);
      if (b->window)    SDL_DestroyWindow(b->window);
-@@ -2146,9 +4394,21 @@ bool HostWindow::set_surface_size(int base_w, int base_h) {
+@@ -2146,9 +4477,21 @@ bool HostWindow::set_surface_size(int base_w, int base_h) {
      SDL_DestroyTexture(b->texture);
      destroy_sharp_texture(b);
      b->texture = replacement;
@@ -9690,7 +9773,7 @@ index 22ca157..4970ac7 100644
      if (b->color_lut && !b->color_lut->is_passthrough())
          b->graded_fb.resize(static_cast<std::size_t>(base_w) * base_h * 3u);
      return true;
-@@ -2184,19 +4444,244 @@ bool HostWindow::drawable_size(int* width, int* height) const {
+@@ -2184,19 +4527,244 @@ bool HostWindow::drawable_size(int* width, int* height) const {
             *width > 0 && *height > 0;
  }
  
@@ -9939,7 +10022,7 @@ index 22ca157..4970ac7 100644
  #if defined(__ANDROID__)
      if (!b->insets_from_env && g_android_insets_known.load()) {
          b->safe_insets = {g_android_insets[0].load(), g_android_insets[1].load(),
-@@ -2261,47 +4746,163 @@ void HostWindow::present(const uint8_t* rgb888) {
+@@ -2261,47 +4829,163 @@ void HostWindow::present(const uint8_t* rgb888) {
          std::fflush(stderr);
      }
      if (touch_input_enabled(b)) publish_touch_presentation(b);
@@ -10116,7 +10199,7 @@ index 22ca157..4970ac7 100644
      // MC-WS-002: time the present itself (vsync blocks here — or doesn't)
      // and stamp the DWM refresh counter into the cadence ring.
      if (b->cadence.active()) {
-@@ -2312,20 +4913,21 @@ void HostWindow::present(const uint8_t* rgb888) {
+@@ -2312,20 +4996,21 @@ void HostWindow::present(const uint8_t* rgb888) {
          SDL_RenderPresent(b->renderer);
      }
  
@@ -10146,7 +10229,7 @@ index 22ca157..4970ac7 100644
          }
      }
  }
-@@ -2339,18 +4941,35 @@ void HostWindow::load_input_config(const char* dir,
+@@ -2339,18 +5024,35 @@ void HostWindow::load_input_config(const char* dir,
      b->assist_fast_forward_multiplier = std::clamp(
          fast_forward_multiplier_default, 2, 10);
      const std::string base = std::string(dir) + "/";
@@ -10182,7 +10265,7 @@ index 22ca157..4970ac7 100644
      // config.ini [KeyMap] (keycode names with Ctrl+/Alt+/Shift+ prefixes).
      ini_scan_section((base + "config.ini").c_str(), "KeyMap",
                       [b](const char* key, const char* val) {
-@@ -2369,6 +4988,11 @@ void HostWindow::load_input_config(const char* dir,
+@@ -2369,6 +5071,11 @@ void HostWindow::load_input_config(const char* dir,
                       [b](const char* key, const char* val) {
          if (SDL_strcasecmp(key, "assist_tools") == 0)
              b->assist_tools = std::atoi(val) != 0;
@@ -10194,7 +10277,7 @@ index 22ca157..4970ac7 100644
          else if (SDL_strcasecmp(key, "assist_fast_forward_multiplier") == 0)
              b->assist_fast_forward_multiplier = std::clamp(
                  std::atoi(val), 2, 10);
-@@ -2403,8 +5027,11 @@ void HostWindow::set_fullscreen(int mode) {
+@@ -2403,8 +5110,11 @@ void HostWindow::set_fullscreen(int mode) {
      SDL_SetWindowFullscreen(b->window, SDL_WINDOW_FULLSCREEN_DESKTOP);
      return;
  #endif
@@ -10207,7 +10290,7 @@ index 22ca157..4970ac7 100644
      if (b->fullscreen == mode) return;
      // 0 windowed, 1 borderless desktop, 2 exclusive fullscreen.
      Uint32 flag = mode == 2 ? SDL_WINDOW_FULLSCREEN
-@@ -2481,19 +5108,38 @@ bool HostWindow::linear_filter() const {
+@@ -2481,19 +5191,38 @@ bool HostWindow::linear_filter() const {
  void HostWindow::set_audio_enabled(bool enabled) {
      if (!open_ || !impl_) return;
      auto* b = static_cast<Backend*>(impl_);
@@ -10248,7 +10331,7 @@ index 22ca157..4970ac7 100644
      SDL_SetWindowResizable(
          b->window,
          enabled || b->expanded_view || b->freely_resizable_window
-@@ -2606,6 +5252,31 @@ void HostWindow::set_host_overlay(void (*overlay)(HostOverlay*)) {
+@@ -2606,6 +5335,31 @@ void HostWindow::set_host_overlay(void (*overlay)(HostOverlay*)) {
      static_cast<Backend*>(impl_)->host_overlay = overlay;
  }
  
@@ -10280,7 +10363,7 @@ index 22ca157..4970ac7 100644
  float HostWindow::px_per_mm() const {
      if (!open_ || !impl_) return 96.0f / 25.4f;
      return static_cast<const Backend*>(impl_)->px_per_mm;
-@@ -2634,7 +5305,7 @@ bool HostWindow::wait_for_foreground() {
+@@ -2634,7 +5388,7 @@ bool HostWindow::wait_for_foreground() {
          }
      }
      b->backgrounded = false;
@@ -10289,7 +10372,7 @@ index 22ca157..4970ac7 100644
          if (b->audio_direct) {
              // Rebuild the cushion rather than replaying a stale queue.
              SDL_ClearQueuedAudio(b->audio_dev);
-@@ -2679,6 +5350,239 @@ void host_request_settings_menu() {
+@@ -2679,6 +5433,239 @@ void host_request_settings_menu() {
      g_settings_menu_requested.store(true);
  }
  
@@ -10529,7 +10612,7 @@ index 22ca157..4970ac7 100644
  void HostWindow::set_fps_readout(bool on) {
      if (!open_ || !impl_) return;
      auto* b = static_cast<Backend*>(impl_);
-@@ -2686,7 +5590,8 @@ void HostWindow::set_fps_readout(bool on) {
+@@ -2686,7 +5673,8 @@ void HostWindow::set_fps_readout(bool on) {
      b->fps_readout = on;
      b->fps_window_start = 0;
      b->fps_presents = 0;
@@ -10539,7 +10622,7 @@ index 22ca157..4970ac7 100644
  }
  
  bool HostWindow::fps_readout() const {
-@@ -2705,7 +5610,20 @@ HostWindow::Events HostWindow::pump() {
+@@ -2705,7 +5693,20 @@ HostWindow::Events HostWindow::pump() {
      auto* b = static_cast<Backend*>(impl_);
  
      SDL_Event e;
@@ -10560,7 +10643,7 @@ index 22ca157..4970ac7 100644
  #if defined(GBARECOMP_RUNTIME_UI)
          const bool finger_event =
              e.type == SDL_FINGERDOWN || e.type == SDL_FINGERMOTION ||
-@@ -2737,7 +5655,7 @@ HostWindow::Events HostWindow::pump() {
+@@ -2737,7 +5738,7 @@ HostWindow::Events HostWindow::pump() {
              ImGui::SetCurrentContext(b->runtime_imgui_context);
              ImGui_ImplSDL2_ProcessEvent(&e);
          }
@@ -10569,7 +10652,7 @@ index 22ca157..4970ac7 100644
  #endif
          if (e.type == SDL_QUIT) {
              ev.quit = true;
-@@ -2751,13 +5669,9 @@ HostWindow::Events HostWindow::pump() {
+@@ -2751,13 +5752,9 @@ HostWindow::Events HostWindow::pump() {
              ev.terminating = true;
              ev.quit = true;
          } else if (e.type == SDL_CONTROLLERDEVICEADDED) {
@@ -10585,7 +10668,7 @@ index 22ca157..4970ac7 100644
          } else if (e.type == SDL_WINDOWEVENT &&
                     e.window.event == SDL_WINDOWEVENT_CLOSE) {
              ev.quit = true;
-@@ -2936,6 +5850,10 @@ HostWindow::Events HostWindow::pump() {
+@@ -2936,6 +5933,10 @@ HostWindow::Events HostWindow::pump() {
          open_runtime_menu_from_touch(b);
  #endif
      }
@@ -10596,7 +10679,7 @@ index 22ca157..4970ac7 100644
  
      // Build the GBA KEYINPUT value from current keyboard state via the
      // rebindable table (keybinds.ini; defaults in kDefaultBinds).
-@@ -2947,38 +5865,57 @@ HostWindow::Events HostWindow::pump() {
+@@ -2947,38 +5948,57 @@ HostWindow::Events HostWindow::pump() {
              keys &= static_cast<uint16_t>(~(1u << bit));
      }
  
@@ -10678,7 +10761,7 @@ index 22ca157..4970ac7 100644
  #endif
  
      int mouse_x = 0;
-@@ -3052,12 +5989,16 @@ HostWindow::Events HostWindow::pump() {
+@@ -3052,12 +6072,16 @@ HostWindow::Events HostWindow::pump() {
          (rewind_sc > SDL_SCANCODE_UNKNOWN && rewind_sc < SDL_NUM_SCANCODES &&
           ks[rewind_sc]) || assist_pad_down(b->controller, b->assist_pad[0]);
      const Uint32 rewind_now = SDL_GetTicks();
@@ -10696,7 +10779,7 @@ index 22ca157..4970ac7 100644
      return ev;
  }
  
-@@ -3094,6 +6035,11 @@ bool HostWindow::drawable_size(int* /*width*/, int* /*height*/) const {
+@@ -3094,6 +6118,11 @@ bool HostWindow::drawable_size(int* /*width*/, int* /*height*/) const {
  }
  
  void HostWindow::present(const uint8_t* /*rgb888*/) {}
@@ -10708,7 +10791,7 @@ index 22ca157..4970ac7 100644
  
  void HostWindow::load_input_config(const char* /*dir*/,
                                     bool /*assist_tools_default*/,
-@@ -3120,12 +6066,25 @@ void HostWindow::set_touch_pad_visible(bool /*visible*/) {}
+@@ -3120,12 +6149,25 @@ void HostWindow::set_touch_pad_visible(bool /*visible*/) {}
  void HostWindow::set_view_margins(std::uint32_t, std::uint32_t, std::uint32_t,
                                    std::uint32_t) {}
  void HostWindow::set_host_overlay(void (*)(HostOverlay*)) {}
@@ -11400,7 +11483,7 @@ index 925164b..7934771 100644
      cfg.skip_launcher = ls.skip_launcher ? 1 : 0;
      cfg.widescreen    = ls.widescreen ? 1 : 0;
 diff --git a/src/runtime/mod_function_hooks.cpp b/src/runtime/mod_function_hooks.cpp
-index 97c69d0..65f3bbb 100644
+index 97c69d0..7832647 100644
 --- a/src/runtime/mod_function_hooks.cpp
 +++ b/src/runtime/mod_function_hooks.cpp
 @@ -7,7 +7,7 @@
@@ -11456,7 +11539,7 @@ index 97c69d0..65f3bbb 100644
  }
  
  extern "C" int gba_mod_function_hook_enabled(const char* id) {
-@@ -78,6 +99,7 @@ extern "C" int gba_mod_function_entry(uint32_t addr, int thumb,
+@@ -78,11 +99,12 @@ extern "C" int gba_mod_function_entry(uint32_t addr, int thumb,
                                          ArmCpuState* cpu) {
      if (g_active.load(std::memory_order_acquire) == 0 || !cpu) return 0;
      const uint32_t pc = addr & ~1u;
@@ -11464,6 +11547,13 @@ index 97c69d0..65f3bbb 100644
      const int mode = thumb ? 1 : 0;
      for (int i = 0; i < g_count; ++i) {
          const FunctionHook& hook = g_hooks[i];
+-        if (!hook.enabled.load(std::memory_order_acquire) ||
+-            hook.addr != pc || hook.thumb != mode) continue;
++        if (hook.addr != pc || hook.thumb != mode ||
++            !hook.enabled.load(std::memory_order_acquire)) continue;
+         // A decline is observational: speculative callback writes cannot leak
+         // into a later hook or the original guest body.
+         const ArmCpuState before = *cpu;
 diff --git a/src/runtime/mod_function_hooks.h b/src/runtime/mod_function_hooks.h
 index c52309e..6949c2e 100644
 --- a/src/runtime/mod_function_hooks.h

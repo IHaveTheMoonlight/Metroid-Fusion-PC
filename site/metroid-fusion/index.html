@@ -25,11 +25,11 @@
       <h1>Metroid Fusion PC</h1>
       <p>Play your Metroid Fusion ROM on Windows, solo or in online co-op with up to four players.</p>
       <div class="page-actions">
-        <a class="button primary" href="/metroid-fusion/downloads/MetroidFusionPC-windows-x64-v1.3.16.zip" download>Download for Windows</a>
+        <a class="button primary" href="/metroid-fusion/downloads/MetroidFusionPC-windows-x64-v1.3.17.zip" download>Download for Windows</a>
         <a class="button" href="#changelog">Changelog</a>
         <a class="button" href="https://discord.gg/PE5XAfsuud">Discord</a>
       </div>
-      <p class="release-meta">Windows 10 or 11, 64-bit · Version 1.3.16 · ZIP</p>
+      <p class="release-meta">Windows 10 or 11, 64-bit · Version 1.3.17 · ZIP</p>
     </header>
 
     <section class="release-section">
@@ -49,7 +49,7 @@
           <li>Open <code>MetroidFusionPC.exe</code> and select <strong>Play</strong>.</li>
         </ol>
         <p>Version 1.1.0 and later can update through the launcher. To update version 1.0.0, download the ZIP.</p>
-        <p>Version 1.3.16 ZIP SHA-256 <code>89e122a508440f2f6060eb55f34ff291d1d95c9a178322109151c61a9964773d</code></p>
+        <p>Version 1.3.17 ZIP SHA-256 <code>4f0bef7de1a6aca326de481fcb66a2d0db57e03d0f37d606aa15fef3fa2c7173</code></p>
       </div>
     </section>
 
@@ -98,6 +98,14 @@
       <h2>Changelog</h2>
       <div class="release-body">
         <div class="release-log">
+          <div>
+            <h3>1.3.17 <time datetime="2026-12-08">2026-12-08</time></h3>
+            <ul>
+              <li><strong>Roaming SA-X AI: long-corridor &amp; tall-shaft pathfinding fixes.</strong> Fixed the 48×32 room BFS window truncating targets in long corridors and tall shafts, replaced the linear BFS queue with a ring buffer so weighted edges can never overflow, keyed the navigation cache on quarter-blocks (and <code>allow_turn</code>) so edge-triggered jumps/drops/morphs never fire late, re-anchored the anti-camp stuck timer when Samus retreats so active pursuit never triggers false Power Bombs, improved mid-air vertical jump steering, and aligned spawn reachability flood-fill on pass-through platforms.</li>
+              <li><strong>Lighting &amp; Camera Zoom polish.</strong> Prevented Moody and Retro lighting from locking a dark ambient reading during door fade-in transitions (and reset room darkness on savestate loads), fixed an off-by-one when stamping the final OAM unwrap slot (slot 127), and widened vertical draw-distance slack in 1.25× zoom to match horizontal margins.</li>
+              <li><strong>Single-core 60 FPS performance optimizations.</strong> Specialized the linear lighting composite loop for Moody vs Retro (removing per-pixel <code>floorf</code>, reusing quantized <code>sqrt</code> and co-located shadow raycasts, and processing pixel pairs with vertical-average carry), fused the bloom/emissive pass, cached widescreen/zoom margin fills per 8px tile row with scroll-aware invalidation, and checked function-hook addresses before atomic loads.</li>
+            </ul>
+          </div>
           <div>
             <h3>1.3.16 <time datetime="2026-12-08">2026-12-08</time></h3>
             <ul>

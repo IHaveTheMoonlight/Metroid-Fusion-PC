@@ -158,7 +158,7 @@ void stamp_anchors(const gba::GbaBus* b, int sx, int sy, std::uint32_t frame_ptr
     std::uint16_t part_count = 0;
     if (!guest_read16(b, frame_ptr, part_count)) return;
     const int prev = r8(b->iwram_ptr() + (kNextOamSlot - kIwramBase));
-    if (part_count == 0 || prev + static_cast<int>(part_count) >= 128) return;
+    if (part_count == 0 || prev + static_cast<int>(part_count) > 128) return;
     const std::int16_t ax = static_cast<std::int16_t>(std::clamp(sx, -2048, 2048));
     const std::int16_t ay = static_cast<std::int16_t>(std::clamp(sy, -2048, 2048));
     for (int i = 0; i < static_cast<int>(part_count); ++i)
@@ -241,10 +241,11 @@ int world_obj_xy_provider(int oam_index, int raw_x, int raw_y, int* out_x, int* 
 // Extra draw-distance margins in subpixels (4 per pixel) for the active view.
 inline void active_margins_subpx(int& left, int& right, int& vert) {
     const bool wide = g_ws_active != 0u;
-    // +16px slack past the visible side margin so wide sprites/shots enter cleanly.
+    // +16px slack past the visible side & vertical margins so wide/tall sprites
+    // and shots enter cleanly without popping in (1.25x zoom adds 20px top/bottom).
     left = (wide && g_ws_extra_left > 0u) ? static_cast<int>(g_ws_extra_left + 16u) * 4 : 0;
     right = (wide && g_ws_extra_right > 0u) ? static_cast<int>(g_ws_extra_right + 16u) * 4 : 0;
-    vert = (g_mode.load(std::memory_order_relaxed) == kMfZoom125) ? (24 * 4) : 0;
+    vert = (g_mode.load(std::memory_order_relaxed) == kMfZoom125) ? ((20 + 16) * 4) : 0;
 }
 
 // Native replacement for SpriteCheckOnScreen (0x0800F568).

@@ -551,7 +551,8 @@ bool find_elevator_pad(uint16_t* out_x, uint16_t* out_y, uint8_t* out_dir) {
 bool pick_spawn(State& s) {
     ClipMap m;
     if (!load_clip_map(m)) return false;
-    const int samus_bx = r16(kSamusX) / 64, samus_by = r16(kSamusY) / 64;
+    const int samus_bx = r16(kSamusX) / 64;
+    const int samus_by = std::max(0, (int(r16(kSamusY)) - 1) / 64);
     int bx = 0, by = 0;
     if (!mf_sax_ai::choose_reachable_spawn(m, samus_bx, samus_by, kMinSpawnBlocks,
                                            next_random(s), &bx, &by))
@@ -881,7 +882,7 @@ void tick_hunter(State& s) {
 struct NavCache {
     uint32_t clip_map = 0;
     uint8_t area = 0xFF, room = 0xFF;
-    int sax_bx = -1, sax_by = -1;
+    int sax_qx = -1, sax_by = -1;  // quarter-block X so edge-triggers never hit stale cache
     int tgt_bx = -1, tgt_by = -1;
     bool facing_right = false;
     uint16_t frame = 0xFFFF;
@@ -1235,6 +1236,7 @@ int on_sax_ai(uint32_t, int, ArmCpuState*) {
             w16(gCurrentSprite + kY, static_cast<uint16_t>(cur_y));
             w8(gCurrentSprite + kPose, kPoseWaitingInDoor);
             pose = kPoseWaitingInDoor;
+            s.waiting = 1;
         }
     } else if (pose == kPoseWaitingInDoorChase) {
         // Hold it in the doorway until it has "caught up".
@@ -1323,30 +1325,36 @@ int on_sax_ai(uint32_t, int, ArmCpuState*) {
             if (cur_dist + 16 < s.last_dist) {
                 s.last_dist = cur_dist;
                 s.stuck_timer = 0;
+            } else if (cur_dist > s.last_dist + 48) {
+                // Samus moved farther away: re-anchor baseline so active pursuit
+                // closing the new gap is recognized as progress.
+                s.last_dist = cur_dist;
+                if (s.stuck_timer > 30) s.stuck_timer -= 30;
             } else if (pose == kPoseRunning || pose == kPoseMidAir || pose == kPoseRolling) {
                 if (s.stuck_timer < 600) ++s.stuck_timer;
             }
 
             if (pose == kPoseRunning) {
                 const int sax_bx = std::clamp(int(sax_x) / 64, 0, m.w - 1);
+                const int sax_qx = int(sax_x) >> 4;
                 const int sax_by = std::clamp((int(sax_y) - 1) / 64, 0, m.h - 1);
                 const int tgt_bx = std::clamp(int(tx) / 64, 0, m.w - 1);
                 const int tgt_by = std::clamp((int(ty) - 1) / 64, 0, m.h - 1);
                 const uint16_t fc = r16(gFrameCounter16);
                 const uint8_t cur_area = r8(gCurrentArea), cur_room = r8(gCurrentRoom);
                 const bool allow_turn = (s.turn_cooldown == 0);
-                const bool cache_hit = g_nav_cache.valid && g_nav_cache.clip_map == m.map &&
+                const bool cache_hit = allow_turn && g_nav_cache.valid &&
+                                       g_nav_cache.clip_map == m.map &&
                                        g_nav_cache.area == cur_area && g_nav_cache.room == cur_room &&
-                                       g_nav_cache.sax_bx == sax_bx && g_nav_cache.sax_by == sax_by &&
+                                       g_nav_cache.sax_qx == sax_qx && g_nav_cache.sax_by == sax_by &&
                                        g_nav_cache.tgt_bx == tgt_bx && g_nav_cache.tgt_by == tgt_by &&
                                        g_nav_cache.facing_right == facing_right &&
-                                       allow_turn &&
                                        static_cast<uint16_t>(fc - g_nav_cache.frame) < 4u;
                 mf_sax_ai::NavDecision nav = cache_hit
                     ? g_nav_cache.decision
                     : mf_sax_ai::plan_room_navigation(m, sax_x, sax_y, facing_right, tx, ty, allow_turn);
-                if (!cache_hit) {
-                    g_nav_cache = {m.map, cur_area, cur_room, sax_bx, sax_by, tgt_bx, tgt_by,
+                if (!cache_hit && allow_turn) {
+                    g_nav_cache = {m.map, cur_area, cur_room, sax_qx, sax_by, tgt_bx, tgt_by,
                                    facing_right, fc, nav, true};
                 }
 
@@ -1435,11 +1443,11 @@ int on_sax_ai(uint32_t, int, ArmCpuState*) {
                 // block (keeps straight-up platform jumps centered and prevents
                 // overshooting narrow ledges).
                 const int dx = lx - int(sax_x);
-                const bool vertical_jump = (std::abs(dx) <= 28) && (int(sax_y) > ly - 32);
+                const bool vertical_jump = (r8(gCurrentSprite + kWork3) == 0) && (int(sax_y) > ly - 32);
                 int nudge = 0;
                 if (vertical_jump) {
-                    // Counteract horizontal drift so straight-up jumps land cleanly.
-                    nudge = facing_right ? -3 : 3;
+                    // Gently pull toward planned landing center without drifting away.
+                    if (std::abs(dx) > 4) nudge = std::clamp(dx / 2, -4, 4);
                 } else if (w4 >= 12) {
                     const bool overshot = (facing_right && dx < -16) || (!facing_right && dx > 16);
                     const bool undershot = (facing_right && dx > 28) || (!facing_right && dx < -28);

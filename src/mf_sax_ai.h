@@ -314,14 +314,40 @@ NavDecision plan_room_navigation(const Grid& g, int sax_x, int sax_y,
     const int tgt_by = std::clamp((target_y - 1) / kSubPixelsPerBlock, 0, g.h - 1);
 
     constexpr int kMaxW = 48, kMaxH = 32;
-    const int min_x = std::clamp(std::min(sax_bx, tgt_bx) - 10, 0, std::max(0, g.w - 1));
-    const int max_x = std::clamp(std::max(sax_bx, tgt_bx) + 10, 0, std::max(0, g.w - 1));
-    const int min_y = std::clamp(std::min(sax_by, tgt_by) - 10, 0, std::max(0, g.h - 1));
-    const int max_y = std::clamp(std::max(sax_by, tgt_by) + 10, 0, std::max(0, g.h - 1));
-    const int ox = std::clamp(min_x, 0, std::max(0, g.w - 1));
-    const int oy = std::clamp(min_y, 0, std::max(0, g.h - 1));
-    const int ww = std::min(kMaxW, std::min(g.w - ox, max_x - ox + 1));
-    const int wh = std::min(kMaxH, std::min(g.h - oy, max_y - oy + 1));
+    int ox = 0, oy = 0, ww = 0, wh = 0;
+    if (g.w <= kMaxW) {
+        ox = 0;
+        ww = g.w;
+    } else {
+        const int span_min = std::clamp(std::min(sax_bx, tgt_bx) - 10, 0, g.w - 1);
+        const int span_max = std::clamp(std::max(sax_bx, tgt_bx) + 10, 0, g.w - 1);
+        if (span_max - span_min + 1 <= kMaxW) {
+            ox = span_min;
+            ww = span_max - span_min + 1;
+        } else {
+            // Long corridor: keep SA-X well inside the 48-block window and bias
+            // the remaining reach toward the target so BFS always stays active.
+            const int desired_ox = (tgt_bx >= sax_bx) ? (sax_bx - 12) : (sax_bx - (kMaxW - 13));
+            ox = std::clamp(desired_ox, 0, g.w - kMaxW);
+            ww = kMaxW;
+        }
+    }
+    if (g.h <= kMaxH) {
+        oy = 0;
+        wh = g.h;
+    } else {
+        const int span_min = std::clamp(std::min(sax_by, tgt_by) - 10, 0, g.h - 1);
+        const int span_max = std::clamp(std::max(sax_by, tgt_by) + 10, 0, g.h - 1);
+        if (span_max - span_min + 1 <= kMaxH) {
+            oy = span_min;
+            wh = span_max - span_min + 1;
+        } else {
+            // Tall shaft: keep SA-X inside the 32-block window, biased toward target.
+            const int desired_oy = (tgt_by >= sax_by) ? (sax_by - 8) : (sax_by - (kMaxH - 9));
+            oy = std::clamp(desired_oy, 0, g.h - kMaxH);
+            wh = kMaxH;
+        }
+    }
     if (ww <= 0 || wh <= 0) return out;
 
     auto in_win = [&](int x, int y) {
@@ -367,8 +393,10 @@ NavDecision plan_room_navigation(const Grid& g, int sax_x, int sax_y,
         return true;
     };
 
-    // Snap target down to nearest floor cell if Samus is mid-air.
-    int goal_x = tgt_bx, goal_y = tgt_by;
+    // Snap target into the BFS window and down to nearest floor cell if mid-air.
+    int goal_x = std::clamp(tgt_bx, ox, ox + ww - 1);
+    int goal_y = std::clamp(tgt_by, oy, oy + wh - 1);
+    const bool target_clamped = (goal_x != tgt_bx || goal_y != tgt_by);
     for (int d = 0; d <= 8 && goal_y + d < g.h - 1; ++d) {
         if (walkable_cell(goal_x, goal_y + d)) {
             goal_y += d;
@@ -379,23 +407,49 @@ NavDecision plan_room_navigation(const Grid& g, int sax_x, int sax_y,
     static constexpr int kCap = kMaxW * kMaxH;
     std::array<int16_t, kCap> dist{};
     dist.fill(-1);
+    std::array<uint8_t, kCap> in_queue{};
     std::array<uint16_t, kCap> queue{};
-    int qh = 0, qt = 0;
+    int qh = 0, qt = 0, qcount = 0;
 
     auto push = [&](int x, int y, int16_t d) {
         if (!in_win(x, y)) return;
         const int idx = (y - oy) * ww + (x - ox);
         if (dist[idx] >= 0 && dist[idx] <= d) return;
         dist[idx] = d;
-        if (qt < kCap) queue[qt++] = static_cast<uint16_t>(idx);
+        if (!in_queue[idx]) {
+            in_queue[idx] = 1;
+            queue[qt] = static_cast<uint16_t>(idx);
+            if (++qt == kCap) qt = 0;
+            ++qcount;
+        }
     };
 
     if (in_win(goal_x, goal_y) && passable(goal_x, goal_y)) {
         push(goal_x, goal_y, 0);
+    } else if (target_clamped) {
+        // If the clamped boundary point landed inside a wall, seed the nearest
+        // walkable cell along that window edge toward the true target.
+        int best_x = -1, best_y = -1, best_md = 1 << 20;
+        for (int y = oy; y < oy + wh; ++y) {
+            for (int x = ox; x < ox + ww; ++x) {
+                if (x != ox && x != ox + ww - 1 && y != oy && y != oy + wh - 1) continue;
+                if (!walkable_cell(x, y)) continue;
+                const int md = std::abs(x - tgt_bx) + std::abs(y - tgt_by);
+                if (md < best_md) {
+                    best_md = md;
+                    best_x = x;
+                    best_y = y;
+                }
+            }
+        }
+        if (best_x >= 0) push(best_x, best_y, 0);
     }
 
-    while (qh < qt) {
-        const int idx = queue[qh++];
+    while (qcount > 0) {
+        const int idx = queue[qh];
+        if (++qh == kCap) qh = 0;
+        --qcount;
+        in_queue[idx] = 0;
         const int x = ox + (idx % ww);
         const int y = oy + (idx / ww);
         const int16_t cur_d = dist[idx];

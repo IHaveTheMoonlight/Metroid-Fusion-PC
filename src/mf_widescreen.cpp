@@ -893,13 +893,28 @@ FillShift compute_horiz_fill(const GbaBus& bus, int hardware_x, int screen_y, st
     return {FillKind::kSolidMetatile, 0, 0};
 }
 
-std::uint32_t fill_stamp(int screen_y) {
-    return (g_fill_frame << 8 | std::uint32_t(screen_y & 0xFF)) + 1u;
+std::uint32_t fill_stamp(const GbaBus& bus, int screen_y) {
+    const auto* io = bus.io().raw();
+    const std::uint16_t bg1_vofs = read16(io + 0x16u);
+    const int tile_y = floor_div(screen_y + int(bg1_vofs), 8);
+    // Include BG0/BG2 scroll & BG1 fine-vofs parity so haze/water per-scanline
+    // scroll rooms automatically invalidate per scanline while normal rooms
+    // share one cache entry across all 8 scanlines of each tile row.
+    const std::uint32_t bg0_scroll = read32(io + 0x10u);
+    const std::uint32_t bg1_hofs = read16(io + 0x14u);
+    const std::uint32_t bg2_scroll = read32(io + 0x18u);
+    const std::uint32_t scroll_hash =
+        (bg0_scroll * 2654435761u) ^ (bg2_scroll * 2246822519u) ^ (bg1_hofs * 3266489917u);
+    const std::uint32_t tag =
+        ((g_fill_frame & 0xFFFFu) << 16) |
+        (std::uint32_t(tile_y & 0xFF) << 8) |
+        ((scroll_hash >> 24) & 0xFFu);
+    return tag ? tag : 1u;
 }
 
 FillShift margin_horiz_fill(const GbaBus& bus, int hardware_x, int screen_y) {
     if (hardware_x >= 0 && hardware_x < 240) return {};
-    const std::uint32_t stamp = fill_stamp(screen_y);
+    const std::uint32_t stamp = fill_stamp(bus, screen_y);
     if (hardware_x < kFillCacheMin || hardware_x >= kFillCacheMax)
         return compute_horiz_fill(bus, hardware_x, screen_y, stamp);
     const std::size_t slot = std::size_t(hardware_x - kFillCacheMin);
@@ -923,7 +938,7 @@ std::array<FillShift, kFillCacheSize> g_vfill{};
 
 FillShift edge_row_hfill(const GbaBus& bus, int hardware_x, int edge_row) {
     if (hardware_x >= 0 && hardware_x < 240) return {};
-    const std::uint32_t stamp = fill_stamp(edge_row);
+    const std::uint32_t stamp = fill_stamp(bus, edge_row);
     if (hardware_x < kFillCacheMin || hardware_x >= kFillCacheMax)
         return compute_horiz_fill(bus, hardware_x, edge_row, stamp);
     const int side = edge_row ? 1 : 0;
@@ -1025,7 +1040,7 @@ FillShift compute_vertical_fill(const GbaBus& bus, int hardware_x, int screen_y)
 FillShift vertical_fill(const GbaBus& bus, int hardware_x, int screen_y) {
     if (hardware_x < kFillCacheMin || hardware_x >= kFillCacheMax)
         return compute_vertical_fill(bus, hardware_x, screen_y);
-    const std::uint32_t stamp = fill_stamp(screen_y);
+    const std::uint32_t stamp = fill_stamp(bus, screen_y);
     const std::size_t slot = std::size_t(hardware_x - kFillCacheMin);
     if (g_vfill_stamp[slot] != stamp) {
         g_vfill_stamp[slot] = stamp;

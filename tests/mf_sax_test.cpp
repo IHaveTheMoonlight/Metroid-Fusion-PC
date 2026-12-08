@@ -340,6 +340,45 @@ void test_roaming_isolation_and_super_missile_combo() {
     gbarecomp::set_active_bus(nullptr);
 }
 
+void test_long_corridor_and_tall_shaft_bfs() {
+    // 1) Long 70-block corridor where SA-X (x=4) and Samus (x=64) are >48 blocks
+    //    apart with an overhanging wall at x=12 requiring a jump. BFS must keep
+    //    SA-X inside the window and project the goal to the window edge instead
+    //    of dropping out with reachable=false.
+    TestGrid g(70, 14);
+    for (int x = 0; x < 70; ++x) g.set(x, 12, mf_sax_ai::kClipSolid);
+    // 2-block-high step wall at x=12 (y=11, y=10)
+    g.set(12, 11, mf_sax_ai::kClipSolid);
+    g.set(12, 10, mf_sax_ai::kClipSolid);
+    auto nav = mf_sax_ai::plan_room_navigation(
+        g, 11 * 64 + 32, 12 * 64, true, 64 * 64 + 32, 12 * 64);
+    CHECK(nav.reachable);
+    CHECK(nav.action == mf_sax_ai::NavAction::kJump);
+    CHECK(nav.land_bx == 12);
+    CHECK(nav.land_by == 9);
+
+    // 2) Reverse direction: SA-X at x=64 facing right while Samus is at x=4
+    //    must still use BFS and turn around toward the left edge.
+    auto nav_rev = mf_sax_ai::plan_room_navigation(
+        g, 64 * 64 + 32, 12 * 64, true, 4 * 64 + 32, 12 * 64);
+    CHECK(nav_rev.reachable);
+    CHECK(nav_rev.action == mf_sax_ai::NavAction::kTurnAround);
+
+    // 3) Tall 44-block shaft with staggered pass-through platforms where SA-X is
+    //    at bottom (y=41) and Samus is at top (y=4): >32 blocks apart vertically.
+    TestGrid shaft(16, 44);
+    for (int x = 0; x < 16; ++x) shaft.set(x, 42, mf_sax_ai::kClipSolid);
+    for (int y = 4; y <= 40; y += 3) {
+        for (int x = 4; x <= 11; ++x) shaft.set(x, y, mf_sax_ai::kClipPlatform);
+    }
+    auto nav_up = mf_sax_ai::plan_room_navigation(
+        shaft, 7 * 64 + 32, 42 * 64, true, 7 * 64 + 32, 4 * 64);
+    CHECK(nav_up.reachable);
+    CHECK(nav_up.action == mf_sax_ai::NavAction::kJump ||
+          nav_up.action == mf_sax_ai::NavAction::kClimb);
+    CHECK(nav_up.land_by < 41);
+}
+
 }  // namespace
 
 int main() {
@@ -348,6 +387,7 @@ int main() {
     test_room_platforming_brain();
     test_reachable_spawn_selection();
     test_roaming_isolation_and_super_missile_combo();
+    test_long_corridor_and_tall_shaft_bfs();
     std::puts("mf_sax_tests PASS");
     return 0;
 }

@@ -62,6 +62,7 @@ constexpr uint32_t gSamusData = 0x03001244;          // pose +1, x +0x16, y +0x1
 constexpr uint32_t gEquipment = 0x03001310;          // securityHatchLevel +0x0D
 constexpr uint32_t gTilemapPointers = 0x03004DDC;    // pClipCollisions +0x04
 constexpr uint32_t gHatchData = 0x03004DEC;          // 6 x 4
+constexpr uint32_t gColorFadingStage = 0x03004E59;   // non-zero during door/room fade-in/out
 
 constexpr int kSpriteCount = 24, kSpriteSize = 0x38;
 constexpr int kParticleCount = 16, kParticleSize = 0x0C;
@@ -443,9 +444,14 @@ void mf_lighting_overlay(gbarecomp::HostOverlay* ov) {
     // smoothly for in-room message banners. Ignore g_ws_pillarbox on a native
     // 240x160 view because mf_widescreen_frame does not run to clear it after
     // savestate loads.
+    static uint8_t last_area = 0xFF, last_room = 0xFF;
+    static float room_darkness = 0.0f;
+    static bool room_darkness_locked = false;
+
     const bool expanded_view = ov->view_width() > 240 || ov->view_height() > 160;
     if (!in_room || (expanded_view && gba::g_ws_pillarbox)) {
         g_fade = 0.0f;
+        room_darkness_locked = false;
     } else {
         g_fade += std::clamp(target - g_fade, -0.08f, 0.08f);
     }
@@ -486,17 +492,14 @@ void mf_lighting_overlay(gbarecomp::HostOverlay* ov) {
     const bool native_dark_room = bg0_prop == 0x43u;
 
     // Track per-room natural darkness smoothly (snapping on room entry once
-    // non-black frames arrive, ignoring Power Bomb flashes).
-    static uint8_t last_area = 0xFF, last_room = 0xFF;
-    static float room_darkness = 0.0f;
-    static bool room_darkness_locked = false;
+    // door color-fading completes, ignoring Power Bomb flashes).
     const uint8_t cur_area = r8(gCurrentArea), cur_room = r8(gCurrentRoom);
     if (cur_area != last_area || cur_room != last_room) {
         last_area = cur_area;
         last_room = cur_room;
         room_darkness_locked = false;
     }
-    if (!native_dark_room && r8(gCurrentPowerBomb) == 0) {
+    if (!native_dark_room && r8(gCurrentPowerBomb) == 0 && r8(gColorFadingStage) == 0) {
         const float measured = measure_room_darkness(
             ov->frame_rgb(), ov->obj_ids(), ivw, ivh,
             static_cast<int>(ox), static_cast<int>(oy), bg0_prop, b);

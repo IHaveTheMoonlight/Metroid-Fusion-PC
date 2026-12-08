@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.17 — 2026-12-08
+
+- **Roaming SA-X AI: long-corridor & tall-shaft pathfinding fixes.** Fixed the 48×32 room BFS window truncating targets in long corridors and tall shafts, replaced the linear BFS queue with a ring buffer so weighted edges can never overflow, keyed the navigation cache on quarter-blocks (and `allow_turn`) so edge-triggered jumps/drops/morphs never fire late, re-anchored the anti-camp stuck timer when Samus retreats so active pursuit never triggers false Power Bombs, improved mid-air vertical jump steering, and aligned spawn reachability flood-fill on pass-through platforms.
+- **Lighting & Camera Zoom polish.** Prevented Moody and Retro lighting from locking a dark ambient reading during door fade-in transitions (and reset room darkness on savestate loads), fixed an off-by-one when stamping the final OAM unwrap slot (slot 127), and widened vertical draw-distance slack in 1.25× zoom to match horizontal margins.
+- **Single-core 60 FPS performance optimizations.** Specialized the linear lighting composite loop for Moody vs Retro (removing per-pixel `floorf`, reusing quantized `sqrt` and co-located shadow raycasts, and processing pixel pairs with vertical-average carry), fused the bloom/emissive pass, cached widescreen/zoom margin fills per 8px tile row with scroll-aware invalidation, and checked function-hook addresses before atomic loads.
+
 ## 1.3.16 — 2026-12-08
 
 - **Roaming SA-X AI: no more spinning, plus jumping, climbing and elevators.** Replaced the turnaround heuristic with true edge-based room BFS and hooked `unk_15dd4` natively so SA-X never spins on the spot under overhanging platforms. SA-X now jumps directly up through pass-through platforms, chains Space-Jump climbs up tall vertical shafts, emerges cleanly from open vertical passages, and follows Samus across both deck and sector elevators (riding the elevator smoothly into the destination room before resuming pursuit).
