@@ -1,4 +1,4 @@
-# Metroid Fusion PC — Samus Skin Pack Format (`MFS1` / `MFS2` / `MFS3`)
+# Metroid Fusion PC — Samus Skin Pack Format (`MFS1` / `MFS2` / `MFS3` / `MFS4`)
 
 `samus.mfs` overrides Samus's 4bpp sprite tiles and RGB555 palette banks at presentation time without modifying the GBA ROM, guest RAM, or save states.
 
@@ -36,6 +36,29 @@
   - `uint8 replace_tile_end` (`1..128`; the full-body renderer blanks/replaces this many body tiles)
 - **Tile & Palette Records:** the remaining bytes are `MFS2`-format records (tile and palette overrides) used for Morph Ball, Screw Attack, Arm Cannon, palettes, and fallback. `MFS3` renders Samus's body without GBA tile-grid cropping while keeping the real GBA Arm Cannon OAM layer intact.
 
+### `MFS4` (`MFS3` with per-pose bindings and arm-cannon hiding)
+Identical to `MFS3` (header magic `"MFS4"`) except each frame binding is 20 bytes:
+  - `uint32 oam_rom_offset` (as `MFS3`)
+  - `uint32 body_gfx_rom_offset`, `uint32 legs_gfx_rom_offset`: the ROM offsets the game streams Samus's body and legs tiles from for this frame (`gSamusGraphicsInfo` +0x04 and +0x14). Each is `0` (match any) or `0x280000..0x31ffff`. Many animations share one OAM layout but use different art, so these tell those poses apart.
+  - `uint16 sprite_id`, `int16 offset_x`, `int16 offset_y`, `uint8 flags`, `uint8 replace_tile_end` (as `MFS3`)
+
+Bindings are sorted strictly ascending by the tuple `(oam, body, legs, armed)`, where `armed` is flags bit 4. Lookup tries `(oam, body, legs)`, then `(oam, body, 0)`, then `(oam, 0, 0)`; while missiles are armed (`gSamusData.weaponHighlighted` bit 0) each step prefers the armed binding over the plain one. `MFS4` flag bits:
+
+- bit 2 (`4`): hide the arm cannon layer (OBJ tiles 64–79 and 96–111) while that frame is shown, for art that draws its own cannon.
+- bit 3 (`8`): while missiles are armed, show the game's arm cannon (its open missile tip) over the art even if bit 2 is set. A fallback for frames with no armed art.
+- bit 4 (`16`): armed variant. The binding is used instead of the plain binding with the same key while missiles are armed. It must follow that key's plain binding, if one exists.
+
+Bits 5–7 must be zero. A pack holds at most 1024 sprites. `frames.json` bindings take optional `"body"`, `"legs"` (hex strings), `"hide_arm_cannon": true`, `"armed_cannon": true` and `"armed": true`; `samus_sheets.py` writes `MFS4` only when a binding uses them, `MFS3` otherwise.
+
+## SA-X enemy (`sax.mfs`)
+By default the SA-X enemy is drawn as the cartridge Samus, in the SA-X suit colours (bank `0x28dddc`), whatever `samus.mfs` holds: each SA-X frame is replaced by the matching base-game Samus frame (body, legs and arm cannon, read from the ROM). A custom Samus pack never shows on the SA-X. `sax.mfs` beside the EXE changes that look (Sprites page, **Sprite for: SA-X**):
+
+- **Colours:** saving colours on the page writes a colours-only `sax.mfs` holding the SA-X suit bank record (`0x28dddc`), applied to the cartridge Samus frames and faded with the game's own SA-X palette.
+- **Art:** **Install pack...** takes a full-body `MFS3`/`MFS4` pack. Tile-only `MFS1`/`MFS2` packs are refused for the SA-X. Removing `sax.mfs` brings back the cartridge Samus look.
+- Each SA-X frame is looked up first as a binding keyed by the SA-X's own OAM frame (`oam`) and graphics (`body` = the frame's `pGraphics + 2`, `legs` = `0`), so a pack can draw SA-X frames directly.
+- Otherwise the frame goes through a built-in pose map (`src/mf_sax_frames.inc`, generated from the decompilation) to the closest Samus frame (running, standing, aiming, spin jump and so on) and its arm cannon frame, and that frame's Samus binding is used. A mapped Samus binding is used only if it hides the arm cannon (flag bit 2) or is a morph-ball frame, because the SA-X's own cannon is hidden while the art is drawn. Otherwise the cartridge Samus frame shows.
+- The SA-X poses with no Samus equivalent (the Restricted Lab cutscene, being covered by Metroids, transforming) keep the SA-X's own sprite.
+
 ## Validation Rules (Enforced by Both C++ Loader and Online Lobby Server)
 - Maximum pack size: **4 MiB** (`4,194,304` bytes).
 - File must end cleanly on a record boundary (non-empty packs with at least one record are required by local skin loading and the online lobby server).
@@ -55,7 +78,7 @@ python3 tools/samus/samus_sheets.py compile work/samus.bmp --palettes work/palet
 # Or author at 2x/3x/4x and downsample directly into a native 1x MFS1 pack
 python3 tools/samus/samus_sheets.py compile work/samus.bmp --palettes work/palettes.txt --downscale-1x -o samus.mfs
 
-# Compile a full-body MFS3 pack from a frames.json manifest
+# Compile a full-body MFS3/MFS4 pack from a frames.json manifest
 python3 tools/samus/samus_sheets.py compile work/samus.bmp --palettes work/palettes.txt --frames work/frames.json -o samus.mfs
 ```
 
@@ -63,7 +86,7 @@ python3 tools/samus/samus_sheets.py compile work/samus.bmp --palettes work/palet
 Open **Controller Settings → Custom Sprites** (the button sits under
 **Custom Music**).
 
-- **Browse pack...** installs any `MFS1`/`MFS2`/`MFS3` file as `samus.mfs`
+- **Browse pack...** installs any `MFS1`/`MFS2`/`MFS3`/`MFS4` file as `samus.mfs`
   beside the EXE. The previous pack is kept as `samus.mfs.bak`.
 - **Atlas from ROM...** decodes the cartridge tiles into a 2x `samus.bmp`,
   writes `palettes.txt` with the Fusion, Varia, Gravity and SA-X banks
@@ -77,9 +100,11 @@ Open **Controller Settings → Custom Sprites** (the button sits under
   transparent, so a partially painted tile can use magenta for transparent
   pixels.
 - **Remove pack** restores the cartridge sprites and keeps a backup.
+- **Sprite for** switches the page between Samus (`samus.mfs`) and the SA-X
+  enemy (`sax.mfs`, see above).
 
 The clean per-frame PNGs in `samus_sprites/` are art references and palette
 swatches. To turn a full-body PNG sheet into `samus.mfs`, author a
 `frames.json` manifest that binds each frame to a Samus OAM offset and compile
 it with the `--frames` command above; the launcher can then install the
-resulting `MFS3` pack.
+resulting `MFS3`/`MFS4` pack.

@@ -176,7 +176,9 @@ void mf_solo_rom_init(const uint8_t* rom, std::size_t size, bool, bool, const ch
     intro_supported = size >= 0x8777E &&
         gba::sha1(rom + 0x87760, 0x8777E - 0x87760).hex() == intro_sha1;
     mf_radar_init(rom, size);
-    mf_sax_init(rom, size, roaming_sax, sax_frequency, sax_monitor);
+    // Retail-layout ROMs follow the story's events; randomizers and hacks don't.
+    mf_sax_init(rom, size, roaming_sax, sax_frequency, sax_monitor,
+                mf_has_usa_coop_layout(rom, size));
     mf_infection_init(rom, size, infection, infection_radar);
     mf_fast_load_init(rom, size, fast_save_loading);
     mf_skin_set_beta_hud(beta_life_bar);

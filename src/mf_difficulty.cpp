@@ -50,7 +50,8 @@ constexpr uint32_t kSlotMagic = 0x08582200;
 // The padding byte between the 0xD6 byte and the 0xD8 halfword of the
 // SramWrite_ToEwram layout; it is in the slot's checksum range.
 constexpr uint32_t kSlotDifficulty = 0xD7;
-constexpr uint8_t kMarker = 0xA0;  // stored as 0xA0 + difficulty
+constexpr uint8_t kMarker = 0xA0;  // stored as 0xA0 + difficulty (+ 4 * SA-X kills)
+constexpr int kMaxSaXKills = 15;
 constexpr int kBoxCenter = 6;      // BOX_PART_CENTER == BOX_2_PART_CENTER
 
 // SramWrite_ToEwram, after the last field and before the checksum (r4 = slot).
@@ -389,15 +390,30 @@ bool slot_has_file(uint32_t slot) {
     return true;
 }
 
+// The byte is 0xA0 + difficulty + 4 * (roaming SA-X kills, 0-15).
+bool marker_valid(uint8_t v) {
+    return v >= kMarker && v <= kMarker + kMaxSaXKills * 4 + kMfHard &&
+           ((v - kMarker) & 3) <= kMfHard;
+}
+
 int read_marker(uint32_t slot) {
     if (!slot) return -1;
     const uint8_t v = r8(slot + kSlotDifficulty);
-    return v >= kMarker && v <= kMarker + kMfHard ? v - kMarker : -1;
+    return marker_valid(v) ? (v - kMarker) & 3 : -1;
 }
 
-void write_marker(uint32_t slot, int diff) {
-    if (slot) w8(slot + kSlotDifficulty, static_cast<uint8_t>(kMarker + diff));
+int read_kills(uint32_t slot) {
+    if (!slot) return 0;
+    const uint8_t v = r8(slot + kSlotDifficulty);
+    return marker_valid(v) ? (v - kMarker) >> 2 : 0;
 }
+
+void write_marker(uint32_t slot, int diff, int kills) {
+    if (!slot) return;
+    kills = std::clamp(kills, 0, kMaxSaXKills);
+    w8(slot + kSlotDifficulty, static_cast<uint8_t>(kMarker + diff + kills * 4));
+}
+void write_marker(uint32_t slot, int diff) { write_marker(slot, diff, read_kills(slot)); }
 
 // SramWrite_ToEwram: the file keeps its difficulty (before the checksum).
 int on_save_write(uint32_t, int, ArmCpuState* cpu) {
@@ -414,7 +430,7 @@ int on_load(uint32_t, int, ArmCpuState* cpu) {
     const uint32_t slot = current_slot();
     if (cpu->R[5] == 0) {
         g_file = g_new_file;
-        write_marker(slot, g_file);
+        write_marker(slot, g_file, 0);
     } else {
         const int stored = read_marker(slot);
         g_file = stored >= 0 ? stored : kMfNormal;
@@ -581,6 +597,19 @@ void mf_difficulty_init(const std::uint8_t* rom, std::size_t size, int new_file_
 }
 
 int mf_difficulty_current() { return effective(); }
+
+int mf_file_sax_kills() {
+    if (!g_active) return -1;
+    const uint32_t slot = current_slot();
+    if (!slot) return -1;
+    return read_kills(slot);
+}
+
+void mf_file_set_sax_kills(int kills) {
+    if (!g_active) return;
+    const uint32_t slot = current_slot();
+    if (slot) write_marker(slot, g_file, kills);
+}
 
 const void* mf_difficulty_menu_items(std::size_t* count) {
     if (count) *count = std::size(kMenuItems);

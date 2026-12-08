@@ -162,6 +162,109 @@ void test_mfs2_validation() {
     CHECK(!p3.load(make_mfs3(2, 24, 24, 0x2c0000u, 0, 0, 4, 64)));
     CHECK(!p3.load(make_mfs3(2, 24, 24, 0x2c0000u, 0, 0, 0, 0)));
 
+    // MFS4: bindings qualified by body/legs graphics, since several frames
+    // share one OAM layout. Most specific binding wins; 0 = any.
+    {
+        struct Bind { std::uint32_t oam, body, legs; std::uint16_t sprite; std::int16_t ox; int flags = -1; };
+        auto make_mfs4 = [](const std::vector<Bind>& binds) {
+            std::string b = "MFS4";
+            b.push_back(1);
+            b.push_back(0);
+            std::array<std::uint8_t, 2> sc{};
+            write16(sc.data(), 3);
+            b.append(reinterpret_cast<const char*>(sc.data()), 2);
+            for (std::uint16_t w : {2, 4, 6}) {
+                std::array<std::uint8_t, 4> wh{};
+                write16(wh.data(), w);
+                write16(wh.data() + 2, 1);
+                b.append(reinterpret_cast<const char*>(wh.data()), 4);
+                b.append(static_cast<std::size_t>(w / 2), '\x11');
+            }
+            std::array<std::uint8_t, 4> bc{};
+            write32(bc.data(), static_cast<std::uint32_t>(binds.size()));
+            b.append(reinterpret_cast<const char*>(bc.data()), 4);
+            for (const auto& x : binds) {
+                std::array<std::uint8_t, 20> rec{};
+                write32(rec.data(), x.oam);
+                write32(rec.data() + 4, x.body);
+                write32(rec.data() + 8, x.legs);
+                write16(rec.data() + 12, x.sprite);
+                write16(rec.data() + 14, static_cast<std::uint16_t>(x.ox));
+                write16(rec.data() + 16, 0);
+                rec[18] = x.flags >= 0 ? static_cast<std::uint8_t>(x.flags)
+                                       : (x.sprite == 2 ? MfSkinPack::flag_hide_arm_cannon : 0);
+                rec[19] = 128;
+                b.append(reinterpret_cast<const char*>(rec.data()), rec.size());
+            }
+            return b;
+        };
+        MfSkinPack p;
+        CHECK(p.load(make_mfs4({{0x2c0000u, 0, 0, 0, -1},
+                                {0x2c0000u, 0x2b6000u, 0, 1, -2},
+                                {0x2c0000u, 0x2b6000u, 0x2b7000u, 2, -3}})));
+        MfSkinPack::ResolvedFrame f{};
+        CHECK(p.find_frame(0x2c0000u, f, 0x2b6000u, 0x2b7000u) && f.width == 6 && f.offset_x == -3);
+        CHECK(f.hide_arm_cannon);
+        CHECK(p.find_frame(0x2c0000u, f, 0x2b6000u, 0x2b7100u) && f.width == 4 && f.offset_x == -2);
+        CHECK(!f.hide_arm_cannon);
+        CHECK(p.find_frame(0x2c0000u, f, 0x2b6200u, 0x2b7000u) && f.width == 2 && f.offset_x == -1);
+        CHECK(p.find_frame(0x2c0000u, f) && f.width == 2);
+        CHECK(f.replace_tile_end == 128);
+        CHECK(!p.find_frame(0x2c0002u, f, 0x2b6000u, 0x2b7000u));
+        // Unsorted keys and out-of-range graphics offsets are rejected.
+        CHECK(!p.load(make_mfs4({{0x2c0000u, 0x2b6000u, 0, 1, 0}, {0x2c0000u, 0, 0, 0, 0}})));
+        CHECK(!p.load(make_mfs4({{0x2c0000u, 0x100000u, 0, 0, 0}})));
+        CHECK(!p.load(make_mfs4({{0x2c0000u, 0, 0, 3, 0}})));
+
+        // SA-X enemy (sax.mfs): its frames resolve through the generated pose
+        // map to Samus bindings, but only to art that hides the cannon (the
+        // SA-X's own cannon OAM is hidden). A binding keyed by the SA-X's own
+        // OAM frame and graphics wins over the mapped Samus one.
+        {
+            const MfSaxFrameMap* m = mf_sax_frame_map(0x29a776u, 0x294fbau);
+            CHECK(m != nullptr);
+            CHECK(!mf_sax_frame_map(0x29a776u, 0x294fbcu));
+            if (m) {
+                MfSkinPack sax;
+                CHECK(sax.load(make_mfs4({{m->samus_oam, m->samus_body, m->samus_legs, 2, 10}})));
+                CHECK(mf_sax_resolve_frame(sax, 0x29a776u, 0x294fbau, false, f));
+                CHECK(f.width == 6 && f.offset_x == 10 - m->dx);
+                CHECK(sax.load(make_mfs4({{m->samus_oam, m->samus_body, m->samus_legs, 1, 10}})));
+                CHECK(!mf_sax_resolve_frame(sax, 0x29a776u, 0x294fbau, false, f));
+                CHECK(sax.load(make_mfs4({{0x29a776u, 0x294fbau, 0, 0, 5, 0},
+                                          {m->samus_oam, m->samus_body, m->samus_legs, 2, 10}})));
+                CHECK(mf_sax_resolve_frame(sax, 0x29a776u, 0x294fbau, false, f));
+                CHECK(f.width == 2 && f.offset_x == 5);
+                CHECK(!mf_sax_resolve_frame(sax, 0x29a776u, 0x294fbcu, false, f));
+            }
+        }
+
+        // Missile mode: an armed variant (flag 16) shares its plain binding's
+        // key and wins only when `armed`; plain-only keys still resolve.
+        constexpr int hide = MfSkinPack::flag_hide_arm_cannon;
+        constexpr int variant = MfSkinPack::flag_armed_variant;
+        CHECK(p.load(make_mfs4({{0x2c0000u, 0, 0, 0, -1, hide | MfSkinPack::flag_armed_cannon},
+                                {0x2c0000u, 0x2b6000u, 0, 1, -2, hide},
+                                {0x2c0000u, 0x2b6000u, 0, 2, -5, hide | variant}})));
+        CHECK(p.find_frame(0x2c0000u, f, 0x2b6000u, 0x2b7100u) && f.width == 4 && f.offset_x == -2);
+        CHECK(p.find_frame(0x2c0000u, f, 0x2b6000u, 0x2b7100u, true) && f.width == 6 && f.offset_x == -5);
+        CHECK(f.hide_arm_cannon && !f.armed_cannon);
+        CHECK(p.find_frame(0x2c0000u, f, 0x2b6200u, 0, true) && f.width == 2 && f.armed_cannon);
+        // A plain frame flagged armed_cannon shows the game's open cannon
+        // only while missiles are armed (gSamusData.weaponHighlighted bit 0).
+        std::array<unsigned char, 0x2000> iw{};
+        CHECK(mf_skin_hides_cannon(true, true, iw.data()));
+        iw[mf_samus_weapon_highlight_offset] = 1;
+        CHECK(!mf_skin_hides_cannon(true, true, iw.data()));
+        CHECK(mf_skin_hides_cannon(true, false, iw.data()));
+        CHECK(!mf_skin_hides_cannon(false, false, iw.data()));
+        // The variant must sort after its plain binding; two plain bindings
+        // with one key, or unknown flag bits, are rejected.
+        CHECK(!p.load(make_mfs4({{0x2c0000u, 0x2b6000u, 0, 2, 0, variant}, {0x2c0000u, 0x2b6000u, 0, 1, 0, 0}})));
+        CHECK(!p.load(make_mfs4({{0x2c0000u, 0x2b6000u, 0, 1, 0, 0}, {0x2c0000u, 0x2b6000u, 0, 2, 0, 0}})));
+        CHECK(!p.load(make_mfs4({{0x2c0000u, 0, 0, 0, 0, 32}})));
+    }
+
     // Render full-body sprite via GbaPpu: even when stock OAM is only 8x8 at (20,20),
     // the 24x24 (12x12 GBA px) full sprite at offset (-12, -12) draws cleanly OUTSIDE the 8x8 box!
     {

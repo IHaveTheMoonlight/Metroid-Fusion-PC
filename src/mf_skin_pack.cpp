@@ -4,17 +4,26 @@
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <memory>
+#include <mutex>
+#include <tuple>
 
 namespace {
 constexpr std::string_view magic_v1 = "MFS1";
 constexpr std::string_view magic_v2 = "MFS2";
 constexpr std::string_view magic_v3 = "MFS3";
+constexpr std::string_view magic_v4 = "MFS4";
 constexpr std::uint32_t oam_offset_min = 0x280000u;
 constexpr std::uint32_t oam_offset_max = 0x320000u;
 constexpr std::size_t palette_bytes = 32;
 MfSkinPack local_skin;
 std::string local_bytes;
 std::array<MfSkinPack, 4> peers;
+MfSkinPack local_sax_skin;
+
+constexpr MfSaxFrameMap sax_frames[] = {
+#include "mf_sax_frames.inc"
+};
 
 std::uint16_t read_u16_le(const std::uint8_t* p) {
     return static_cast<std::uint16_t>(p[0] | (static_cast<unsigned>(p[1]) << 8));
@@ -87,7 +96,10 @@ bool MfSkinPack::load(std::string_view bytes) {
             data[5] != 0 || data[6] != 0 || data[7] != 0)
             return false;
         pos = 8;
-    } else if (std::equal(magic_v3.begin(), magic_v3.end(), bytes.begin())) {
+    } else if (std::equal(magic_v3.begin(), magic_v3.end(), bytes.begin()) ||
+               std::equal(magic_v4.begin(), magic_v4.end(), bytes.begin())) {
+        const bool v4 = bytes[3] == '4';
+        const std::size_t binding_bytes = v4 ? 20u : 12u;
         if (bytes.size() < 8) return false;
         parsed_scale = data[4];
         if (parsed_scale < 1 || parsed_scale > max_scale || data[5] != 0)
@@ -117,25 +129,39 @@ bool MfSkinPack::load(std::string_view bytes) {
         const std::uint32_t binding_count = read_u32_le(data + pos);
         pos += 4;
         if (binding_count > max_bindings) return false;
-        if (bytes.size() - pos < static_cast<std::size_t>(binding_count) * 12u) return false;
+        if (bytes.size() - pos < static_cast<std::size_t>(binding_count) * binding_bytes)
+            return false;
         parsed_bindings.reserve(binding_count);
+        auto gfx_ok = [](std::uint32_t off) {
+            return off == 0 || (off >= oam_offset_min && off < oam_offset_max);
+        };
         for (std::uint32_t i = 0; i < binding_count; ++i) {
             FrameBinding b{};
             b.oam_offset = read_u32_le(data + pos);
-            b.sprite_id = read_u16_le(data + pos + 4);
-            b.offset_x = read_s16_le(data + pos + 6);
-            b.offset_y = read_s16_le(data + pos + 8);
-            b.flags = data[pos + 10];
-            b.replace_tile_end = data[pos + 11];
-            pos += 12;
+            std::size_t at = pos + 4;
+            if (v4) {
+                b.body_gfx = read_u32_le(data + at);
+                b.legs_gfx = read_u32_le(data + at + 4);
+                at += 8;
+            }
+            b.sprite_id = read_u16_le(data + at);
+            b.offset_x = read_s16_le(data + at + 2);
+            b.offset_y = read_s16_le(data + at + 4);
+            b.flags = data[at + 6];
+            b.replace_tile_end = data[at + 7];
+            pos += binding_bytes;
+            const auto key = [](const FrameBinding& f) {
+                return std::make_tuple(f.oam_offset, f.body_gfx, f.legs_gfx,
+                                       (f.flags & flag_armed_variant) ? 1 : 0);
+            };
             if (b.oam_offset < oam_offset_min || b.oam_offset >= oam_offset_max ||
-                (b.oam_offset & 1u) != 0 ||
+                (b.oam_offset & 1u) != 0 || !gfx_ok(b.body_gfx) || !gfx_ok(b.legs_gfx) ||
                 b.sprite_id >= sprite_count ||
                 b.offset_x < -512 || b.offset_x > 512 ||
                 b.offset_y < -512 || b.offset_y > 512 ||
-                (b.flags & ~3u) != 0 ||
+                (b.flags & (v4 ? ~31u : ~3u)) != 0 ||
                 b.replace_tile_end == 0 || b.replace_tile_end > 128 ||
-                (!parsed_bindings.empty() && parsed_bindings.back().oam_offset >= b.oam_offset))
+                (!parsed_bindings.empty() && key(parsed_bindings.back()) >= key(b)))
                 return false;
             parsed_bindings.push_back(b);
         }
@@ -195,10 +221,30 @@ bool MfSkinPack::load(std::string_view bytes) {
     return true;
 }
 
-bool MfSkinPack::find_frame(std::uint32_t oam_offset, ResolvedFrame& out) const {
-    const auto it = std::lower_bound(bindings_.begin(), bindings_.end(), oam_offset,
-        [](const FrameBinding& b, std::uint32_t target) { return b.oam_offset < target; });
-    if (it == bindings_.end() || it->oam_offset != oam_offset) return false;
+bool MfSkinPack::find_frame(std::uint32_t oam_offset, ResolvedFrame& out,
+                            std::uint32_t body_gfx, std::uint32_t legs_gfx,
+                            bool armed) const {
+    using Key = std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, int>;
+    auto key_of = [](const FrameBinding& b) {
+        return std::make_tuple(b.oam_offset, b.body_gfx, b.legs_gfx,
+                               (b.flags & flag_armed_variant) ? 1 : 0);
+    };
+    auto lookup1 = [&](const Key& want) -> const FrameBinding* {
+        const auto it = std::lower_bound(bindings_.begin(), bindings_.end(), want,
+            [&](const FrameBinding& b, const Key& target) { return key_of(b) < target; });
+        if (it == bindings_.end() || key_of(*it) != want) return nullptr;
+        return &*it;
+    };
+    auto lookup = [&](std::uint32_t body, std::uint32_t legs) -> const FrameBinding* {
+        const FrameBinding* f = armed ? lookup1({oam_offset, body, legs, 1}) : nullptr;
+        return f ? f : lookup1({oam_offset, body, legs, 0});
+    };
+    const FrameBinding* found = nullptr;
+    if (body_gfx && legs_gfx) found = lookup(body_gfx, legs_gfx);
+    if (!found && body_gfx) found = lookup(body_gfx, 0);
+    if (!found) found = lookup(0, 0);
+    if (!found) return false;
+    const auto* it = found;
     const auto& sp = sprites_[it->sprite_id];
     out.pixels_4bpp = sprite_blob_.data() + sp.data_offset;
     out.width = sp.width;
@@ -207,6 +253,8 @@ bool MfSkinPack::find_frame(std::uint32_t oam_offset, ResolvedFrame& out) const 
     out.offset_y = it->offset_y;
     out.hflip = (it->flags & 1u) != 0;
     out.vflip = (it->flags & 2u) != 0;
+    out.hide_arm_cannon = (it->flags & flag_hide_arm_cannon) != 0;
+    out.armed_cannon = (it->flags & flag_armed_cannon) != 0;
     out.replace_tile_end = it->replace_tile_end;
     return true;
 }
@@ -246,5 +294,178 @@ void mf_load_local_skin(const std::filesystem::path& path) {
 const std::string& mf_local_skin_bytes() { return local_bytes; }
 const MfSkinPack& mf_local_skin() { return local_skin; }
 const MfSkinPack& mf_peer_skin(unsigned seat) { return peers.at(seat); }
+
+void mf_load_local_sax_skin(const std::filesystem::path& path) {
+    local_sax_skin = {};
+    mf_skin_invalidate_cache();
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) return;
+    const auto size = file.tellg();
+    if (size > 0 && size <= static_cast<std::streamoff>(MfSkinPack::max_bytes)) {
+        std::string bytes(static_cast<std::size_t>(size), '\0');
+        file.seekg(0);
+        if (file.read(bytes.data(), size) && local_sax_skin.load(bytes)) return;
+    }
+    local_sax_skin = {};
+    std::fprintf(stderr, "[mf] invalid sax.mfs, using the vanilla SA-X\n");
+}
+
+const MfSkinPack& mf_local_sax_skin() { return local_sax_skin; }
+
+const MfSaxFrameMap* mf_sax_frame_map(std::uint32_t sax_oam, std::uint32_t sax_gfx) {
+    const auto it = std::lower_bound(std::begin(sax_frames), std::end(sax_frames),
+        std::make_pair(sax_oam, sax_gfx), [](const MfSaxFrameMap& f, const auto& key) {
+            return std::make_pair(f.sax_oam, f.sax_gfx) < key;
+        });
+    if (it == std::end(sax_frames) || it->sax_oam != sax_oam || it->sax_gfx != sax_gfx)
+        return nullptr;
+    return it;
+}
+
+bool mf_sax_resolve_frame(const MfSkinPack& pack, std::uint32_t sax_oam,
+                          std::uint32_t sax_gfx, bool armed,
+                          MfSkinPack::ResolvedFrame& out) {
+    if (!pack.has_frames()) return false;
+    if (pack.find_frame(sax_oam, out, sax_gfx, 0, armed)) return true;
+    const auto* map = mf_sax_frame_map(sax_oam, sax_gfx);
+    if (!map) return false;
+    if (!pack.find_frame(map->samus_oam, out, map->samus_body, map->samus_legs,
+                         armed || (map->flags & mf_sax_frame_armed)))
+        return false;
+    if (!out.hide_arm_cannon && !(map->flags & mf_sax_frame_no_cannon)) return false;
+    const int k = static_cast<int>(pack.scale());
+    out.offset_x = static_cast<std::int16_t>(out.offset_x - map->dx * k);
+    out.offset_y = static_cast<std::int16_t>(out.offset_y - map->dy * k);
+    return true;
+}
+namespace {
+// Draws a ROM OAM list (count, then 3 halfwords per entry; lower entries in
+// front) over 2D-mapped 4bpp `vram` into `canvas` (palette indices).
+void draw_rom_oam(const std::uint8_t* rom, std::size_t rom_size, std::uint32_t oam,
+                  const std::uint8_t* vram, std::size_t vram_size, std::uint8_t* canvas,
+                  int cw, int ch, int ox, int oy) {
+    static const int ow[3][4] = {{8, 16, 32, 64}, {16, 32, 32, 64}, {8, 8, 16, 32}};
+    static const int oh[3][4] = {{8, 16, 32, 64}, {8, 8, 16, 32}, {16, 32, 32, 64}};
+    if (!oam || oam + 2 > rom_size) return;
+    const unsigned count = rom[oam];
+    if (count > 32 || oam + 2 + count * 6u > rom_size) return;
+    for (unsigned i = count; i > 0; --i) {
+        const std::uint8_t* e = rom + oam + 2 + (i - 1) * 6u;
+        const unsigned a0 = read_u16_le(e), a1 = read_u16_le(e + 2), a2 = read_u16_le(e + 4);
+        const unsigned shape = a0 >> 14;
+        if (shape == 3 || (a0 & 0x2000)) continue;
+        const int w = ow[shape][a1 >> 14], h = oh[shape][a1 >> 14];
+        int dx = a1 & 511; if (dx >= 256) dx -= 512;
+        int dy = a0 & 255; if (dy >= 128) dy -= 256;
+        const bool fx = a1 & 0x1000, fy = a1 & 0x2000;
+        for (int y = 0; y < h; ++y) {
+            const int sy = fy ? h - 1 - y : y;
+            const int qy = oy + dy + y;
+            if (qy < 0 || qy >= ch) continue;
+            for (int x = 0; x < w; ++x) {
+                const int sx = fx ? w - 1 - x : x;
+                const int qx = ox + dx + x;
+                if (qx < 0 || qx >= cw) continue;
+                const unsigned tile = (a2 & 0x3ffu) + (sy / 8) * 32u + sx / 8u;
+                const std::size_t at = tile * 32u + (sy & 7) * 4u + (sx & 7) / 2u;
+                if (at >= vram_size) continue;
+                const unsigned c = (vram[at] >> ((sx & 1) * 4)) & 15u;
+                if (c) canvas[qy * cw + qx] = static_cast<std::uint8_t>(c);
+            }
+        }
+    }
+}
+
+struct CartridgeFrame {
+    bool done = false, ok = false;
+    std::vector<std::uint8_t> pixels;
+    std::uint16_t width = 0, height = 0;
+    std::int16_t offset_x = 0, offset_y = 0;
+};
+std::mutex cartridge_mutex;
+const std::uint8_t* cartridge_rom = nullptr;
+std::size_t cartridge_rom_size = 0;
+std::unique_ptr<CartridgeFrame[]> cartridge_frames;
+
+// Builds the frame the way the game loads Samus: body top/bottom at OBJ
+// tiles 0/32, legs at 20/52, arm cannon at 64/96 (6 tiles each).
+void build_cartridge_frame(const std::uint8_t* rom, std::size_t size, const MfSaxFrameMap& m,
+                           CartridgeFrame& f) {
+    std::array<std::uint8_t, 128 * 32> vram{};
+    auto load = [&](std::uint32_t at, std::size_t n, unsigned tile) {
+        if (!at || at + n > size || tile * 32u + n > vram.size()) return false;
+        std::copy_n(rom + at, n, vram.data() + tile * 32u);
+        return true;
+    };
+    auto load_parts = [&](std::uint32_t gfx, unsigned tile) {
+        if (gfx < 2 || gfx > size) return false;
+        const std::size_t top = rom[gfx - 2] * 32u, bottom = rom[gfx - 1] * 32u;
+        return top <= 12 * 32u && bottom <= 12 * 32u && load(gfx, top, tile) &&
+               (bottom == 0 || load(gfx + top, bottom, tile + 32));
+    };
+    if (!load_parts(m.samus_body, 0) || !load_parts(m.samus_legs, 20)) return;
+    const bool armed = m.flags & mf_sax_frame_armed;
+    unsigned arm_order = 0;
+    if (m.arm_oam && m.arm_oam + 2 <= size &&
+        load(armed ? m.arm_top_armed : m.arm_top, 0xc0, 64) &&
+        load(armed ? m.arm_bottom_armed : m.arm_bottom, 0xc0, 96))
+        arm_order = read_u16_le(rom + m.arm_oam) & 0x3000u;
+    constexpr int cw = 128, ch = 128, ox = 64, oy = 96;
+    std::vector<std::uint8_t> canvas(cw * ch, 0);
+    // 0x1000: the cannon is listed after the body (behind it), 0x2000 before.
+    if (arm_order & 0x1000) draw_rom_oam(rom, size, m.arm_oam, vram.data(), vram.size(), canvas.data(), cw, ch, ox, oy);
+    draw_rom_oam(rom, size, m.samus_oam, vram.data(), vram.size(), canvas.data(), cw, ch, ox, oy);
+    if (arm_order & 0x2000) draw_rom_oam(rom, size, m.arm_oam, vram.data(), vram.size(), canvas.data(), cw, ch, ox, oy);
+    int x0 = cw, y0 = ch, x1 = -1, y1 = -1;
+    for (int y = 0; y < ch; ++y)
+        for (int x = 0; x < cw; ++x)
+            if (canvas[y * cw + x]) {
+                x0 = std::min(x0, x); x1 = std::max(x1, x);
+                y0 = std::min(y0, y); y1 = std::max(y1, y);
+            }
+    if (x1 < 0) return;
+    f.width = static_cast<std::uint16_t>(x1 - x0 + 1);
+    f.height = static_cast<std::uint16_t>(y1 - y0 + 1);
+    const std::size_t stride = (f.width + 1u) / 2u;
+    f.pixels.assign(stride * f.height, 0);
+    for (int y = 0; y < f.height; ++y)
+        for (int x = 0; x < f.width; ++x) {
+            const std::uint8_t c = canvas[(y0 + y) * cw + x0 + x];
+            f.pixels[y * stride + x / 2] |= static_cast<std::uint8_t>((x & 1) ? c << 4 : c);
+        }
+    f.offset_x = static_cast<std::int16_t>(x0 - ox - m.dx);
+    f.offset_y = static_cast<std::int16_t>(y0 - oy - m.dy);
+    f.ok = true;
+}
+}  // namespace
+
+bool mf_sax_cartridge_frame(const std::uint8_t* rom, std::size_t rom_size,
+                            std::uint32_t sax_oam, std::uint32_t sax_gfx,
+                            MfSkinPack::ResolvedFrame& out) {
+    const auto* map = mf_sax_frame_map(sax_oam, sax_gfx);
+    if (!rom || !map) return false;
+    std::lock_guard<std::mutex> lock(cartridge_mutex);
+    if (!cartridge_frames || cartridge_rom != rom || cartridge_rom_size != rom_size) {
+        cartridge_frames = std::make_unique<CartridgeFrame[]>(std::size(sax_frames));
+        cartridge_rom = rom;
+        cartridge_rom_size = rom_size;
+    }
+    auto& f = cartridge_frames[static_cast<std::size_t>(map - std::begin(sax_frames))];
+    if (!f.done) {
+        f.done = true;
+        build_cartridge_frame(rom, rom_size, *map, f);
+    }
+    if (!f.ok) return false;
+    out = {};
+    out.pixels_4bpp = f.pixels.data();
+    out.width = f.width;
+    out.height = f.height;
+    out.offset_x = f.offset_x;
+    out.offset_y = f.offset_y;
+    out.hide_arm_cannon = true;
+    out.replace_tile_end = 0;
+    return true;
+}
+
 void mf_set_peer_skin(unsigned seat, MfSkinPack pack) { peers.at(seat) = std::move(pack); }
 void mf_clear_peer_skins() { peers = {}; }

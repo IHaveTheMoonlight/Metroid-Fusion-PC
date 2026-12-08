@@ -9,6 +9,18 @@ namespace gba { class GbaBus; }
 class MfSkinPack;
 
 inline constexpr unsigned mf_samus_graphics_offset = 0x129c;
+// gSamusData.weaponHighlighted (bit 0: missiles armed, so the arm cannon is
+// drawn open).
+inline constexpr unsigned mf_samus_weapon_highlight_offset = 0x124c;
+
+// Whether a full-body frame hides the game's arm cannon right now: always for
+// hide_arm_cannon, except that armed_cannon frames show the game's open cannon
+// while missiles are armed.
+inline bool mf_skin_hides_cannon(bool hide_arm_cannon, bool armed_cannon,
+                                 const unsigned char* iwram) {
+    if (!hide_arm_cannon) return false;
+    return !(armed_cannon && iwram && (iwram[mf_samus_weapon_highlight_offset] & 1u));
+}
 // gSamusPalette (iwram): the suit colours before any screen fade.
 inline constexpr unsigned mf_samus_palette_offset = 0x4d28;
 using MfSamusTiles = std::array<std::uint8_t, 128 * 32>;

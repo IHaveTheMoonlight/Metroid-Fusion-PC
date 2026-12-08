@@ -497,14 +497,16 @@ def _valid_samus_skin(skin: bytes) -> bool:
             return False
         pos = 8
         tile_bytes = 32 * scale * scale
-    elif skin.startswith(b"MFS3"):
+    elif skin.startswith(b"MFS3") or skin.startswith(b"MFS4"):
+        v4 = skin.startswith(b"MFS4")
+        binding_bytes = 20 if v4 else 12
         if len(skin) < 8:
             return False
         scale = skin[4]
         if scale not in (1, 2, 3, 4) or skin[5] != 0:
             return False
         sprite_count = int.from_bytes(skin[6:8], "little")
-        if sprite_count > 512:
+        if sprite_count > 1024:
             return False
         pos = 8
         tile_bytes = 32 * scale * scale
@@ -524,23 +526,33 @@ def _valid_samus_skin(skin: bytes) -> bool:
             return False
         binding_count = int.from_bytes(skin[pos:pos + 4], "little")
         pos += 4
-        if binding_count > 4096 or len(skin) - pos < binding_count * 12:
+        if binding_count > 4096 or len(skin) - pos < binding_count * binding_bytes:
             return False
-        prev_oam = -1
+        prev_key = (-1, -1, -1, -1)
         for _ in range(binding_count):
             oam_off = int.from_bytes(skin[pos:pos + 4], "little")
-            sprite_id = int.from_bytes(skin[pos + 4:pos + 6], "little")
-            off_x = int.from_bytes(skin[pos + 6:pos + 8], "little", signed=True)
-            off_y = int.from_bytes(skin[pos + 8:pos + 10], "little", signed=True)
-            flags = skin[pos + 10]
-            rep_end = skin[pos + 11]
-            pos += 12
+            at = pos + 4
+            body = legs = 0
+            if v4:
+                # Optional body/legs graphics ROM offsets (0 = any frame art).
+                body = int.from_bytes(skin[at:at + 4], "little")
+                legs = int.from_bytes(skin[at + 4:at + 8], "little")
+                at += 8
+            sprite_id = int.from_bytes(skin[at:at + 2], "little")
+            off_x = int.from_bytes(skin[at + 2:at + 4], "little", signed=True)
+            off_y = int.from_bytes(skin[at + 4:at + 6], "little", signed=True)
+            flags = skin[at + 6]
+            rep_end = skin[at + 7]
+            pos += binding_bytes
+            # MFS4 missile-mode variants (flag 16) share a plain binding's key.
+            key = (oam_off, body, legs, 1 if v4 and flags & 16 else 0)
+            gfx_bad = any(g and not 0x280000 <= g < 0x320000 for g in (body, legs))
             if (oam_off < 0x280000 or oam_off >= 0x320000 or (oam_off & 1) != 0
-                    or oam_off <= prev_oam or sprite_id >= sprite_count
+                    or gfx_bad or key <= prev_key or sprite_id >= sprite_count
                     or off_x < -512 or off_x > 512 or off_y < -512 or off_y > 512
-                    or (flags & ~3) != 0 or rep_end == 0 or rep_end > 128):
+                    or (flags & (~31 if v4 else ~3)) != 0 or rep_end == 0 or rep_end > 128):
                 return False
-            prev_oam = oam_off
+            prev_key = key
         has_bindings = binding_count > 0
     else:
         return False

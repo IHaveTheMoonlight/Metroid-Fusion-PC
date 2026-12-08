@@ -296,6 +296,18 @@ addr = 0x08019894
 mode = "thumb"
 note = "SaXArcShootingBeamInit: directional Super Missile fire for the roaming SA-X only"
 
+# Fighting the roaming SA-X with the SA-X boss's rules. Its return trap at
+# 0x08000080 (header logo) is not a function and is not listed.
+[[mod_function_hook]]
+addr = 0x08082888
+mode = "thumb"
+note = "ProjectileCheckHittingSprite: projectiles hit the roaming SA-X like the SA-X boss (Wave Beam damage)"
+
+[[mod_function_hook]]
+addr = 0x08083474
+mode = "thumb"
+note = "ProjectileContactDamageHitSprite: Screw Attack / Speed Booster hit the roaming SA-X like the SA-X boss"
+
 [[mod_function_hook]]
 addr = 0x08020284
 mode = "thumb"
