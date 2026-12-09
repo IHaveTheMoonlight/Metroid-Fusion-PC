@@ -17,6 +17,9 @@ constexpr uint8_t kClipAir = 0;
 constexpr uint8_t kClipSolid = 1;
 constexpr uint8_t kClipLastSlope = 7;
 constexpr uint8_t kClipEnemyOnly = 8;
+constexpr uint8_t kClipStopEnemy = 9;
+constexpr uint8_t kClipTank = 10;
+constexpr uint8_t kClipDoor = 11;
 constexpr uint8_t kClipPlatform = 12;
 
 constexpr uint8_t kDiagNone = 0;
@@ -294,7 +297,7 @@ struct NavDecision {
 inline uint8_t select_jump_arc(int rise_blocks, int headroom_blocks) {
     if (rise_blocks <= 0) return headroom_blocks <= 2 ? 4u : 1u;
     if (rise_blocks == 1) return 1u;
-    if (rise_blocks <= 3) return 2u;
+    if (rise_blocks == 2) return 2u;
     return 3u;
 }
 
@@ -353,20 +356,31 @@ NavDecision plan_room_navigation(const Grid& g, int sax_x, int sax_y,
     auto in_win = [&](int x, int y) {
         return x >= ox && x < ox + ww && y >= oy && y < oy + wh;
     };
-    // Pass-through platforms (CLIPDATA_TYPE_PASS_THROUGH_BOTTOM = 12) and
-    // enemy-only blocks (8) do NOT block SA-X's body horizontally or upward.
+    // Floor slopes (2..7), pass-through platforms (12), enemy-only (8),
+    // stop-enemy markers (9), and uncollected tanks (10) are all passable to
+    // SA-X horizontally/upward; slopes also support standing directly inside
+    // their cell.
+    auto is_slope = [&](int x, int y) {
+        const uint8_t t = g.at(x, y);
+        return t > kClipSolid && t <= kClipLastSlope;
+    };
     auto passable = [&](int x, int y) {
         const uint8_t t = g.at(x, y);
-        return t == kClipAir || t == kClipPlatform || t == kClipEnemyOnly;
+        return t == kClipAir || t == kClipPlatform || t == kClipEnemyOnly ||
+               t == kClipStopEnemy || t == kClipTank ||
+               (t > kClipSolid && t <= kClipLastSlope);
+    };
+    auto has_support = [&](int x, int y) {
+        return is_slope(x, y) || g.floor(x, y + 1);
     };
     auto standable = [&](int x, int y) {
-        return passable(x, y) && passable(x, y - 1) && g.floor(x, y + 1);
+        return passable(x, y) && passable(x, y - 1) && has_support(x, y);
     };
     auto morphable = [&](int x, int y) {
-        return passable(x, y) && !passable(x, y - 1) && g.floor(x, y + 1);
+        return passable(x, y) && !passable(x, y - 1) && has_support(x, y);
     };
     auto walkable_cell = [&](int x, int y) {
-        return passable(x, y) && g.floor(x, y + 1);
+        return passable(x, y) && has_support(x, y);
     };
 
     // Check whether SA-X can jump or Space-Jump-climb from standable (fx, fy)
@@ -713,7 +727,7 @@ NavDecision plan_room_navigation(const Grid& g, int sax_x, int sax_y,
         // Turn around ONLY when an executable move behind us makes progress AND
         // either forward makes no progress or backward is meaningfully shorter.
         if (back.score < cur_d && (fwd.score >= cur_d || back.score + 2 < fwd.score)) {
-            if (allow_turn || wall1_near) {
+            if (allow_turn || (wall1_near && passable(sax_bx - dir, sax_by))) {
                 out.action = NavAction::kTurnAround;
                 return out;
             }
@@ -757,7 +771,8 @@ NavDecision plan_room_navigation(const Grid& g, int sax_x, int sax_y,
         return out;
     }
 
-    // Climb / jump over wall directly ahead (or turn around if impassable).
+    // Climb / jump over wall directly ahead (or turn around if impassable and
+    // cooldown allows with open space behind us — never swivel in 1-block niches).
     if (wall1_near) {
         if (wall1_h >= 1 && wall1_h <= 10 && headroom >= wall1_h) {
             out.action = (wall1_h <= 6) ? NavAction::kJump : NavAction::kClimb;
@@ -766,8 +781,10 @@ NavDecision plan_room_navigation(const Grid& g, int sax_x, int sax_y,
             out.land_by = sax_by - wall1_h;
             return out;
         }
-        out.action = NavAction::kTurnAround;
-        return out;
+        if (allow_turn && passable(sax_bx - dir, sax_by)) {
+            out.action = NavAction::kTurnAround;
+            return out;
+        }
     }
 
     // Pit ahead: drop down if target is lower, otherwise jump across.

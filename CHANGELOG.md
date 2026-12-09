@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.19 — 2026-12-09
+
+- **Roaming SA-X AI: fixed doorway & directional swiveling.** Fixed `SPRITE_STATUS_FACING_RIGHT` (`1<<9`) and `SPRITE_STATUS_X_FLIP` (`1<<6`) bitmasks (which previously caused SA-X to misread right-facing state and swivel on the spot, and spawned right-facing Super Missiles with mosaic instead of horizontal flip), fixed `SPOSE_USING_ELEVATOR` (`23`), decoded `CLIPDATA_TILEMAP_FLAG` (`0x8000`) dynamic tiles and live `gHatchData` state so SA-X steps cleanly through opened doors and broken blocks instead of getting trapped swiveling inside doorways, added slope/tank/stop-enemy passability and a room-edge doorway emergence guard, removed the `far_behind` cooldown bypass, and eliminated the 1-frame `kPoseRunningInit` fallthrough bounce.
+- **Roaming SA-X AI: overhang-safe vertical jumps & relentless closing.** Upward jumps next to solid overhanging platforms now climb vertically up the clear shaft column until SA-X's feet clear the platform top before boosting horizontally onto the ledge (preventing ceiling head-bonks and falls), with upgraded 3-block jump arcs, Space-Jump apex recovery boosts, and a brief 28-frame sprint window between Ice Beam shots so SA-X closes distance instead of standing still firing beams.
+
 ## 1.3.18 — 2026-12-08
 
 - **Roaming SA-X AI: eliminated shimmying & much more aggressive hunting.** Hooked `SaXArcCheckCollisionRunning` (`0x08019098`) natively for the roaming SA-X to remove stock's 1.875-block premature wall turnaround, premature ledge auto-jump, and hardcoded room-43 hijack (while preserving native slope alignment); added direction-commitment and overhang saddle-point hysteresis in room BFS so SA-X never oscillates beneath bridges or platforms; removed blind stock turnarounds after falling, jumping, and shooting; tightened sector hunting speed, bias (50%–92%), and multi-room door pursuit (up to 3 rooms, 7s gap); expanded vision/hearing ranges so weapon fire, Speed Booster, Shinespark, and Power Bombs immediately trigger active pursuit; and added fast-start sprint acceleration.

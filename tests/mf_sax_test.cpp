@@ -158,7 +158,7 @@ void test_room_platforming_brain() {
         g.fill_rect(12, 9, 18, 9, mf_sax_ai::kClipSolid);   // elevated platform 3 blocks up
         auto nav = mf_sax_ai::plan_room_navigation(
             g, 10 * 64 + 32, 12 * 64, true, 15 * 64 + 32, 9 * 64);
-        CHECK(nav.reachable && nav.action == mf_sax_ai::NavAction::kJump && nav.jump_arc == 2);
+        CHECK(nav.reachable && nav.action == mf_sax_ai::NavAction::kJump && nav.jump_arc == 3);
     }
 
     // 4) Morph Ball into a 1-block-tall floor tunnel leading to Samus!
@@ -201,11 +201,11 @@ void test_room_platforming_brain() {
         auto n3 = mf_sax_ai::plan_room_navigation(
             g, 13 * 64 + 32, 12 * 64, true, 11 * 64 + 32, 9 * 64);
         CHECK(n3.reachable && n3.action == mf_sax_ai::NavAction::kTurnAround);
-        // Now at x=13 facing LEFT: jump straight up onto the platform (arc 2)!
+        // Now at x=13 facing LEFT: jump straight up onto the platform (arc 3)!
         auto n4 = mf_sax_ai::plan_room_navigation(
             g, 13 * 64 + 32, 12 * 64, false, 11 * 64 + 32, 9 * 64);
         CHECK(n4.reachable && n4.action == mf_sax_ai::NavAction::kJump &&
-              n4.jump_arc == 2 && n4.land_by == 8);
+              n4.jump_arc == 3 && n4.land_by == 8);
     }
 
     // 7) Pass-through platform (CLIPDATA_TYPE_PASS_THROUGH_BOTTOM = 12):
@@ -535,6 +535,446 @@ void test_anti_shimmy_and_run_collision_hook() {
     }
 }
 
+void test_no_swivel_bit_constants_and_pursuit_loop() {
+    // 1) Guard exact GBA SPRITE_STATUS_* and SPOSE_* bit/enum values against
+    //    the Metroid Fusion decomp so constant typos can never silently break
+    //    both runtime and unit tests simultaneously.
+    CHECK(kStatusMosaic == (1u << 5));
+    CHECK(kStatusXFlip == (1u << 6));
+    CHECK(kStatusFacingRight == (1u << 9));
+    CHECK(kStatusDetected == (1u << 10));
+    CHECK(kStatusHidden == (1u << 13));
+    CHECK(kStatusIgnoreProjectiles == (1u << 15));
+    CHECK(kSamusPoseUsingElevator == 23u);
+
+    std::vector<uint8_t> fake_rom(0x300000u, 0);
+    fake_rom[0x200000u] = 0;  // air
+    fake_rom[0x200001u] = 1;  // solid
+    gba::GbaBus bus;
+    bus.set_rom(fake_rom.data(), fake_rom.size());
+    gbarecomp::set_active_bus(&bus);
+    g_enabled = true;
+    g_nav_cache = {};
+
+    constexpr uint32_t kClipAddr = 0x02026000u;
+    auto init_flat_room = [&](int w, int h, int floor_y) {
+        w32(gClipDecomp, kClipAddr);
+        w32(gClipCollisions, 0x08200000u);
+        w32(gClipBehaviors, 0x08200000u);
+        w16(gClipWidth, static_cast<uint16_t>(w));
+        w16(gClipHeight, static_cast<uint16_t>(h));
+        std::memset(bus.ewram_ptr() + 0x26000u, 0, static_cast<size_t>(w * h * 2));
+        for (int x = 0; x < w; ++x)
+            w16(kClipAddr + static_cast<uint32_t>(floor_y * w + x) * 2u, 1);
+    };
+
+    ArmCpuState cpu{};
+    cpu.R[14] = 0x080199B5u;
+
+    // 2) Multi-frame pursuit toward Samus on the RIGHT AND LEFT using real GBA
+    //    bit 9 (0x0200 = SPRITE_STATUS_FACING_RIGHT). Previously kStatusFacingRight
+    //    was 1<<6 so SA-X thought she always faced left and swiveled forever!
+    for (int dir_case = 0; dir_case < 2; ++dir_case) {
+        const bool samus_on_right = (dir_case == 0);
+        init_flat_room(24, 14, 12);
+        State s{};
+        reset(s, 0);
+        s.present = 1;
+        s.mode = kChasing;
+        save(s);
+
+        // Start facing AWAY from Samus so she must execute exactly ONE turn,
+        // then sprint straight to Samus without ever swiveling again.
+        const uint16_t start_x = samus_on_right ? (4 * 64 + 32) : (19 * 64 + 32);
+        const uint16_t target_x = samus_on_right ? (18 * 64 + 32) : (5 * 64 + 32);
+        uint16_t init_status = kStatusExists | kStatusOnScreen | (1u << 10);  // detected
+        if (!samus_on_right) init_status |= (1u << 9);  // facing right when Samus is left
+
+        w8(gCurrentSprite + kRoomSlot, kMarker);
+        w16(gCurrentSprite + kStatus, init_status);
+        w8(gCurrentSprite + kPose, kPoseRunning);
+        w16(gCurrentSprite + kX, start_x);
+        w16(gCurrentSprite + kY, 12 * 64);
+        w8(gCurrentSprite + kWork3, 0);
+        w16(kSamusX, target_x);
+        w16(kSamusY, 12 * 64);
+        w8(kSamusPose, 0);  // standing
+
+        int turns = 0;
+        for (int frame = 0; frame < 140; ++frame) {
+            w16(gFrameCounter16, static_cast<uint16_t>(frame));
+            on_sax_ai(kSaXArc, 1, &cpu);
+            const uint8_t pose = r8(gCurrentSprite + kPose);
+            if (pose == kPoseTurnChaseInit) {
+                ++turns;
+                // Simulate SaXArcTurningAroundChase flipping real GBA bit 9!
+                const uint16_t st = r16(gCurrentSprite + kStatus) ^ (1u << 9);
+                w16(gCurrentSprite + kStatus, st);
+                w8(gCurrentSprite + kPose, kPoseRunningInit);
+                continue;
+            }
+            if (pose == kPoseRunningInit) {
+                w8(gCurrentSprite + kPose, kPoseRunning);
+            }
+            if (r8(gCurrentSprite + kPose) == kPoseRunning) {
+                on_sax_run_collision(kSaXArcCheckCollisionRunning, 1, &cpu);
+                if (r8(gCurrentSprite + kPose) == kPoseRunning) {
+                    const bool fr = (r16(gCurrentSprite + kStatus) & (1u << 9)) != 0;
+                    const uint16_t cur_x = r16(gCurrentSprite + kX);
+                    w16(gCurrentSprite + kX, static_cast<uint16_t>(fr ? cur_x + 8 : cur_x - 8));
+                }
+            }
+            if (std::abs(int(r16(gCurrentSprite + kX)) - int(target_x)) <= 32) break;
+        }
+        CHECK(turns == 1);
+        CHECK(std::abs(int(r16(gCurrentSprite + kX)) - int(target_x)) <= 32);
+    }
+
+    // 3) Right-facing Super Missile spawn must set SPRITE_STATUS_X_FLIP (bit 6,
+    //    0x0040) and MUST NOT set SPRITE_STATUS_MOSAIC (bit 5, 0x0020).
+    {
+        std::memset(bus.iwram_ptr() + (gSpriteData - 0x03000000u), 0, kMaxSprites * kSpriteSize);
+        w8(gCurrentSprite + kRoomSlot, kMarker);
+        w8(gCurrentSprite + kRamSlot, 2);
+        w16(gCurrentSprite + kStatus, kStatusExists | kStatusOnScreen | (1u << 9) | (1u << 10));
+        w16(gCurrentSprite + kX, 6 * 64);
+        w16(gCurrentSprite + kY, 12 * 64);
+        w8(gCurrentSprite + kWork2, mf_sax_ai::kDiagNone);
+        CHECK(on_sax_frozen_shoot(kSaXArcShootingBeamInit, 1, &cpu) == 1);
+        const uint16_t m_status = r16(gSpriteData + kStatus);
+        CHECK((m_status & (1u << 6)) != 0);   // X_FLIP set
+        CHECK((m_status & (1u << 5)) == 0);   // MOSAIC not set
+    }
+
+    // 4) Blocked wall + Samus > 3.5 blocks behind wall: hitting wall sets
+    //    turn_cooldown and SA-X MUST run away instead of swiveling back into wall!
+    {
+        init_flat_room(24, 14, 12);
+        // Full-height solid wall at x=12 blocking Samus at x=18.
+        for (int y = 0; y <= 11; ++y)
+            w16(kClipAddr + static_cast<uint32_t>(y * 24 + 12) * 2u, 1);
+        State s{};
+        reset(s, 0);
+        s.present = 1;
+        s.mode = kChasing;
+        save(s);
+
+        w8(gCurrentSprite + kRoomSlot, kMarker);
+        w16(gCurrentSprite + kStatus, kStatusExists | kStatusOnScreen | (1u << 9) | (1u << 10));
+        w8(gCurrentSprite + kPose, kPoseRunning);
+        w16(gCurrentSprite + kX, 11 * 64 + 40);
+        w16(gCurrentSprite + kY, 12 * 64);
+        w16(kSamusX, 18 * 64 + 32);  // > 224 sub-px behind the wall!
+        w16(kSamusY, 12 * 64);
+
+        // Collision turns SA-X left and arms turn_cooldown = 32.
+        CHECK(on_sax_run_collision(kSaXArcCheckCollisionRunning, 1, &cpu) == 1);
+        CHECK(r8(gCurrentSprite + kPose) == kPoseTurnChaseInit);
+        // Complete the turn (now facing left, bit 9 = 0).
+        w16(gCurrentSprite + kStatus, kStatusExists | kStatusOnScreen | (1u << 10));
+        w8(gCurrentSprite + kPose, kPoseRunningInit);
+
+        // Over the next 20 frames SA-X must keep running left away from the wall
+        // without swiveling back right into the wall.
+        for (int f = 0; f < 20; ++f) {
+            w16(gFrameCounter16, static_cast<uint16_t>(200 + f));
+            on_sax_ai(kSaXArc, 1, &cpu);
+            CHECK(r8(gCurrentSprite + kPose) != kPoseTurnChaseInit);
+            w8(gCurrentSprite + kPose, kPoseRunning);
+            w16(gCurrentSprite + kX, static_cast<uint16_t>(r16(gCurrentSprite + kX) - 8));
+        }
+        CHECK(r16(gCurrentSprite + kX) < 10 * 64);
+    }
+
+    // 5) kPoseRunningInit (0x17) right in front of a 2-block jumpable step:
+    //    on_sax_ai must run BFS on 0x17 and jump BEFORE SaXRunningInit falls
+    //    through to on_sax_run_collision!
+    {
+        init_flat_room(20, 14, 12);
+        // 2-block step at x=10..15, y=10..11.
+        for (int x = 10; x <= 15; ++x) {
+            w16(kClipAddr + static_cast<uint32_t>(11 * 20 + x) * 2u, 1);
+            w16(kClipAddr + static_cast<uint32_t>(10 * 20 + x) * 2u, 1);
+        }
+        State s{};
+        reset(s, 0);
+        s.present = 1;
+        s.mode = kChasing;
+        save(s);
+
+        w8(gCurrentSprite + kRoomSlot, kMarker);
+        w16(gCurrentSprite + kStatus, kStatusExists | kStatusOnScreen | (1u << 9) | (1u << 10));
+        w8(gCurrentSprite + kPose, kPoseRunningInit);
+        w16(gCurrentSprite + kX, 9 * 64 + 36);
+        w16(gCurrentSprite + kY, 12 * 64);
+        w16(kSamusX, 13 * 64 + 32);
+        w16(kSamusY, 10 * 64);
+        w16(gFrameCounter16, 400);
+
+        on_sax_ai(kSaXArc, 1, &cpu);
+        CHECK(r8(gCurrentSprite + kPose) == kPoseMidAirInit);
+    }
+
+    g_enabled = false;
+    gbarecomp::set_active_bus(nullptr);
+}
+
+void test_doorway_tilemap_and_slope_emergence() {
+    // Reproduces the exact bug where SA-X followed Samus through a door,
+    // opened the hatch (writing 0x8000 | CLIPDATA_TILEMAP_DOOR_*_OPEN into
+    // pClipDecomp), and got trapped swiveling left/right inside col 1 because
+    // ClipMap::at() returned 0xFF for all 0x8000 tilemap entries.
+    std::vector<uint8_t> fake_rom(0x300000u, 0);
+    fake_rom[0x200000u] = 0;  // air
+    fake_rom[0x200001u] = 1;  // solid
+    fake_rom[0x200002u] = 2;  // left steep floor slope
+    fake_rom[0x200003u] = 4;  // left upper slight slope
+    fake_rom[0x200004u] = 5;  // left lower slight slope
+    gba::GbaBus bus;
+    bus.set_rom(fake_rom.data(), fake_rom.size());
+    gbarecomp::set_active_bus(&bus);
+    g_enabled = true;
+    g_nav_cache = {};
+
+    constexpr uint32_t kClipAddr = 0x02026000u;
+    constexpr int W = 20, H = 14;
+    w32(gClipDecomp, kClipAddr);
+    w32(gClipCollisions, 0x08200000u);
+    w32(gClipBehaviors, 0x08200000u);
+    w16(gClipWidth, W);
+    w16(gClipHeight, H);
+    std::memset(bus.ewram_ptr() + 0x26000u, 0, W * H * 2);
+    auto set_tile = [&](int x, int y, uint16_t v) {
+        w16(kClipAddr + static_cast<uint32_t>(y * W + x) * 2u, v);
+    };
+
+    // Room layout matching the Sector 2 screenshot:
+    // - col 0: solid room border
+    // - col 1: door tunnel (floor at y=8, ceiling at y=3)
+    // - col 2: OPEN left door hatch (0x8000 | 25, 41, 57, 73 at y=4..7)
+    // - col 3: flat ledge at y=8
+    // - col 4..6: downward slope (y=8, 9, 10)
+    // - col 7..18: lower floor at y=11
+    for (int y = 0; y < H; ++y) set_tile(0, y, 1);
+    for (int x = 0; x <= 3; ++x) set_tile(x, 3, 1);
+    for (int x = 0; x <= 3; ++x) set_tile(x, 8, 1);
+    set_tile(2, 4, 0x8000u | 25u);  // DOOR_LEFT_TOP_OPEN
+    set_tile(2, 5, 0x8000u | 41u);  // DOOR_LEFT_MIDDLE_TOP_OPEN
+    set_tile(2, 6, 0x8000u | 57u);  // DOOR_LEFT_MIDDLE_BOTTOM_OPEN
+    set_tile(2, 7, 0x8000u | 73u);  // DOOR_LEFT_BOTTOM_OPEN
+    // Broken shot block at (3, 7): 0x8000 | 0 -> must decode as AIR!
+    set_tile(3, 7, 0x8000u | 0u);
+    // Closed blue hatch at (18, 7) -> slot 0 (idx = 198 = 12*16 + 6 -> col 6 % 6 = 0)
+    set_tile(18, 7, 0x8000u | 198u);
+    // Floor slopes at col 4..6
+    set_tile(4, 8, 2);
+    set_tile(5, 9, 2);
+    set_tile(6, 10, 2);
+    for (int x = 7; x < W; ++x) set_tile(x, 11, 1);
+
+    ClipMap m;
+    CHECK(load_clip_map(m));
+    CHECK(m.at(2, 6) == kClipAir && m.at(2, 7) == kClipAir);
+    CHECK(m.at(3, 7) == kClipAir);
+    // Closed hatch is solid when gHatchData[0].state == 0, air when state == 2.
+    w8(gHatchData + 1, 0);
+    CHECK(m.at(18, 7) == kClipSolid);
+    w8(gHatchData + 1, 2);
+    CHECK(m.at(18, 7) == kClipAir);
+    w8(gHatchData + 1, 0);
+
+    // Samus standing right on the slope at (5, 9); SA-X emerging from left door
+    // tunnel at x = 1*64 + 40, y = 8*64 facing right.
+    State s{};
+    reset(s, 0);
+    s.present = 1;
+    s.mode = kChasing;
+    save(s);
+
+    ArmCpuState cpu{};
+    cpu.R[14] = 0x080199B5u;
+    w8(gCurrentSprite + kRoomSlot, kMarker);
+    w16(gCurrentSprite + kStatus, kStatusExists | kStatusOnScreen | (1u << 9) | (1u << 10));
+    w8(gCurrentSprite + kPose, kPoseRunningInit);
+    w16(gCurrentSprite + kX, 1 * 64 + 40);
+    w16(gCurrentSprite + kY, 8 * 64);
+    w16(kSamusX, 5 * 64 + 32);
+    w16(kSamusY, 9 * 64 + 32);
+    w8(kSamusPose, 0);
+
+    // Step SA-X out of col 1 -> col 2 (open hatch) -> col 3 -> onto slope!
+    // Must execute ZERO turnarounds and reach x >= 4*64 cleanly.
+    for (int f = 0; f < 30; ++f) {
+        w16(gFrameCounter16, static_cast<uint16_t>(500 + f));
+        on_sax_ai(kSaXArc, 1, &cpu);
+        CHECK(r8(gCurrentSprite + kPose) != kPoseTurnChaseInit);
+        if (r8(gCurrentSprite + kPose) == kPoseRunningInit)
+            w8(gCurrentSprite + kPose, kPoseRunning);
+        if (r8(gCurrentSprite + kPose) == kPoseRunning) {
+            on_sax_run_collision(kSaXArcCheckCollisionRunning, 1, &cpu);
+            CHECK(r8(gCurrentSprite + kPose) != kPoseTurnChaseInit);
+            w16(gCurrentSprite + kX, static_cast<uint16_t>(r16(gCurrentSprite + kX) + 8));
+        }
+    }
+    CHECK(r16(gCurrentSprite + kX) >= 4 * 64);
+
+    // Also verify BFS reaches Samus standing directly on a slope cell!
+    auto nav_slope = mf_sax_ai::plan_room_navigation(
+        m, 3 * 64 + 32, 8 * 64, true, 5 * 64 + 32, 9 * 64 + 32, true);
+    CHECK(nav_slope.reachable && nav_slope.action == mf_sax_ai::NavAction::kContinue);
+
+    // Verify 1-block-wide niche never causes infinite fallback swiveling.
+    TestGrid niche(16, 12);
+    niche.fill_rect(0, 10, 15, 11, mf_sax_ai::kClipSolid);
+    niche.fill_rect(5, 0, 5, 9, mf_sax_ai::kClipSolid);
+    niche.fill_rect(7, 0, 7, 9, mf_sax_ai::kClipSolid);
+    auto nav_niche = mf_sax_ai::plan_room_navigation(
+        niche, 6 * 64 + 32, 10 * 64, true, 12 * 64 + 32, 10 * 64, true);
+    CHECK(nav_niche.action != mf_sax_ai::NavAction::kTurnAround);
+
+    g_enabled = false;
+    gbarecomp::set_active_bus(nullptr);
+}
+
+void test_overhang_jump_clears_platform() {
+    // Reproduces the Sector 2 shaft overhang screenshot:
+    // - Samus stands on a 2-tile-thick solid platform (cols 2..9, rows 6..7)
+    // - Open 2-block-wide shaft gap to the right (cols 10..11) + right wall col 12
+    // - Lower floor at row 11 (5 blocks below Samus's platform!)
+    // - SA-X starts below on the lower floor in col 11 (or col 10) facing LEFT.
+    // Simulates EXACT stock SaXMidAir physics (sSaXRunningSpeed, sSaXJumpYVelocity_1..3,
+    // wall probe at x+-32, ceiling bonk at y-88, landing check). SA-X MUST clear the
+    // overhang without bonking her head and land squarely on top of row 6!
+    std::vector<uint8_t> fake_rom(0x300000u, 0);
+    fake_rom[0x200000u] = 0;  // air
+    fake_rom[0x200001u] = 1;  // solid
+    gba::GbaBus bus;
+    bus.set_rom(fake_rom.data(), fake_rom.size());
+    gbarecomp::set_active_bus(&bus);
+    g_enabled = true;
+    g_nav_cache = {};
+
+    constexpr uint32_t kClipAddr = 0x02026000u;
+    constexpr int W = 16, H = 14;
+    w32(gClipDecomp, kClipAddr);
+    w32(gClipCollisions, 0x08200000u);
+    w32(gClipBehaviors, 0x08200000u);
+    w16(gClipWidth, W);
+    w16(gClipHeight, H);
+    std::memset(bus.ewram_ptr() + 0x26000u, 0, W * H * 2);
+    auto set_tile = [&](int x, int y, uint16_t v) {
+        w16(kClipAddr + static_cast<uint32_t>(y * W + x) * 2u, v);
+    };
+    for (int y = 0; y < H; ++y) { set_tile(0, y, 1); set_tile(1, y, 1); set_tile(12, y, 1); set_tile(13, y, 1); }
+    for (int x = 0; x < W; ++x) { set_tile(x, 0, 1); set_tile(x, 11, 1); set_tile(x, 12, 1); }
+    // 2-tile-thick overhanging platform at cols 2..9, rows 6..7 (top surface y = 6*64 = 384)
+    for (int x = 2; x <= 9; ++x) { set_tile(x, 6, 1); set_tile(x, 7, 1); }
+    // Upper ceiling overhang above Samus (rows 1..2, cols 2..8) matching screenshot
+    for (int x = 2; x <= 8; ++x) { set_tile(x, 1, 1); set_tile(x, 2, 1); }
+
+    ClipMap m;
+    CHECK(load_clip_map(m));
+
+    static constexpr int kRunSpeed[8] = {4, 6, 8, 8, 8, 10, 10, 12};
+    static constexpr int kJumpVel1[10] = {-8, -6, -4, 0, 4, 8, 12, 16, 16, 16};
+    static constexpr int kJumpVel2[10] = {-8, -12, -12, -8, -4, 0, 4, 8, 12, 16};
+    static constexpr int kJumpVel3[18] = {-8, -12, -16, -16, -16, -12, -8, -6, -4, -2, 0, 0, 0, 0, 4, 8, 12, 16};
+
+    auto sim_midair_frame = [&]() {
+        const bool fr = (r16(gCurrentSprite + kStatus) & (1u << 9)) != 0;
+        const int dir = fr ? 1 : -1;
+        int sx = r16(gCurrentSprite + kX);
+        int sy = r16(gCurrentSprite + kY);
+        const int mv = kRunSpeed[std::min<int>(7, r8(gCurrentSprite + kWork3) / 8)];
+        // Stock wall check at x +- 32, y - 72 and y - 16
+        const int wbx = std::clamp((sx + dir * 32) / 64, 0, W - 1);
+        const int wby_hi = std::clamp((sy - 72) / 64, 0, H - 1);
+        const int wby_lo = std::clamp((sy - 16) / 64, 0, H - 1);
+        if (!m.solid(wbx, wby_hi) && !m.solid(wbx, wby_lo)) sx += dir * mv;
+
+        const uint8_t w2 = r8(gCurrentSprite + kWork2);
+        uint8_t w4 = r8(gCurrentSprite + kWork4);
+        int yv = 0;
+        if (w2 == 1) { yv = kJumpVel1[std::min<int>(9, w4 / 4)]; if (w4 < 39) ++w4; }
+        else if (w2 == 2) { yv = kJumpVel2[std::min<int>(9, w4 / 4)]; if (w4 < 39) ++w4; }
+        else { yv = kJumpVel3[std::min<int>(17, w4 / 4)]; if (w4 < 71) ++w4; }
+        w8(gCurrentSprite + kWork4, w4);
+        sy += yv;
+        if (yv > 0) {
+            const int fbx = std::clamp(sx / 64, 0, W - 1);
+            const int fby = std::clamp(sy / 64, 0, H - 1);
+            if (m.solid(fbx, fby)) {
+                sy = fby * 64;
+                w8(gCurrentSprite + kWork0, 1);
+                w8(gSaXData + 0x01, kSaXPoseStanding);
+            }
+        } else if (yv < 0) {
+            // Exact stock ceiling bonk check at (xPosition, yPosition - 88)!
+            const int cbx = std::clamp(sx / 64, 0, W - 1);
+            const int cby = std::clamp((sy - 88) / 64, 0, H - 1);
+            if (m.solid(cbx, cby)) sy -= yv;
+        }
+        w16(gCurrentSprite + kX, static_cast<uint16_t>(sx));
+        w16(gCurrentSprite + kY, static_cast<uint16_t>(sy));
+    };
+
+    // Test launching from BOTH col 10 (right next to overhang!) and col 11 (2 blocks out).
+    for (int start_bx : {10, 11}) {
+        State s{};
+        reset(s, 0);
+        s.present = 1;
+        s.mode = kChasing;
+        save(s);
+        g_nav_cache = {};
+
+        ArmCpuState cpu{};
+        cpu.R[14] = 0x080199B5u;
+        w8(gCurrentSprite + kRoomSlot, kMarker);
+        w16(gCurrentSprite + kStatus, kStatusExists | kStatusOnScreen | (1u << 10));  // facing left
+        w8(gCurrentSprite + kPose, kPoseRunning);
+        w16(gCurrentSprite + kX, static_cast<uint16_t>(start_bx * 64 + 32));
+        w16(gCurrentSprite + kY, 11 * 64);
+        w8(gCurrentSprite + kWork0, 0);
+        w8(gCurrentSprite + kWork3, 24);
+        w16(kSamusX, 7 * 64 + 32);
+        w16(kSamusY, 6 * 64);
+        w8(kSamusPose, 0);
+
+        bool landed_on_platform = false;
+        for (int f = 0; f < 120; ++f) {
+            w16(gFrameCounter16, static_cast<uint16_t>(600 + f));
+            on_sax_ai(kSaXArc, 1, &cpu);
+            const uint8_t p = r8(gCurrentSprite + kPose);
+            if (p == kPoseMidAirInit) {
+                w8(gCurrentSprite + kPose, kPoseMidAir);
+                w8(gCurrentSprite + kWork4, 0);
+                w8(gCurrentSprite + kWork0, 0);
+                w16(gCurrentSprite + kY, static_cast<uint16_t>(r16(gCurrentSprite + kY) - 32));
+                sim_midair_frame();
+            } else if (p == kPoseMidAir && r8(gCurrentSprite + kWork0) == 0) {
+                sim_midair_frame();
+            } else if (p == kPoseMidAir && r8(gCurrentSprite + kWork0) != 0) {
+                if (r16(gCurrentSprite + kY) == 6 * 64 && r16(gCurrentSprite + kX) <= 10 * 64) {
+                    landed_on_platform = true;
+                    break;
+                }
+            } else if (p == kPoseRunning || p == kPoseRunningInit) {
+                if (r16(gCurrentSprite + kY) == 6 * 64 && r16(gCurrentSprite + kX) <= 10 * 64) {
+                    landed_on_platform = true;
+                    break;
+                }
+                const bool fr = (r16(gCurrentSprite + kStatus) & (1u << 9)) != 0;
+                w8(gCurrentSprite + kPose, kPoseRunning);
+                w16(gCurrentSprite + kX, static_cast<uint16_t>(r16(gCurrentSprite + kX) + (fr ? 8 : -8)));
+            }
+        }
+        CHECK(landed_on_platform);
+    }
+
+    g_enabled = false;
+    gbarecomp::set_active_bus(nullptr);
+}
+
 int main() {
     test_sector_bfs_detour_and_intercept();
     test_2d_vision_and_aiming();
@@ -544,6 +984,9 @@ int main() {
     test_long_corridor_and_tall_shaft_bfs();
     test_fight_health_and_kills();
     test_anti_shimmy_and_run_collision_hook();
+    test_no_swivel_bit_constants_and_pursuit_loop();
+    test_doorway_tilemap_and_slope_emergence();
+    test_overhang_jump_clears_platform();
     std::puts("mf_sax_tests PASS");
     return 0;
 }
