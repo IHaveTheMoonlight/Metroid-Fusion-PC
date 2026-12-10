@@ -1,5 +1,6 @@
 #include "runtime.h"
 #include "mf_hooks.h"
+#include "mf_skin.h"
 #include "mf_skin_pack.h"
 #include "mf_text_no_freeze.h"
 #include "mf_quit.h"
@@ -192,6 +193,8 @@ int main(int argc, char** argv) {
         if (!error) {
             mf_load_local_skin(exe.parent_path() / "samus.mfs");
             mf_load_local_sax_skin(exe.parent_path() / "sax.mfs");
+            mf_skin_set_sax_cartridge_look(mf_extras_cheat_read(
+                (exe.parent_path() / "config.ini").string().c_str(), "sax_cartridge_look"));
         }
     }
     // HD tile pack / tile dump (config.ini hd_pack, hd_dump).

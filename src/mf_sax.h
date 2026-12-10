@@ -20,6 +20,9 @@
 // `frequency`: 0 rare, 1 normal, 2 frequent, 3 relentless. `monitor` draws the
 // heart monitor next to the minimap. `story_gate` (the retail game) keeps it
 // away until the Main Deck elevator cutscene where the SA-X first appears.
+// `map_icon` marks where it is on the pause screen map with the file select
+// screen's Samus helmet.
 // Solo only: the netplay runner never calls this, so co-op is unaffected.
 void mf_sax_init(const std::uint8_t* rom, std::size_t size, bool roaming,
-                 int frequency = 1, bool monitor = true, bool story_gate = false);
+                 int frequency = 1, bool monitor = true, bool story_gate = false,
+                 bool map_icon = true);

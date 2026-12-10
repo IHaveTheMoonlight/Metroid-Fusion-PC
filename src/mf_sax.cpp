@@ -51,6 +51,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <vector>
 
 namespace {
 
@@ -2408,11 +2409,179 @@ void init_fight(const std::uint8_t* rom_bytes, std::size_t size) {
                  g_core_ok ? "" : "; no core-X graphics, it just disappears");
 }
 
+// --- The SA-X on the pause screen map ---------------------------------------------
+// The file select screen's front-facing Samus helmet marks where the SA-X is.
+// It is added after PauseScreenProcessOam has written the pause screen's OAM,
+// using OBJ tiles and a palette row the pause screen leaves empty. The pause
+// screen loads its own graphics over the game's, and the game reloads its own
+// when it unpauses.
+constexpr uint32_t kPauseOamEnd = 0x08078A4A;  // PauseScreenProcessOam: add sp (slot stored)
+constexpr uint16_t kPauseOamEndInsn = 0xB004;
+constexpr uint32_t kPauseScreenProcessOam = 0x080783F0;
+constexpr uint32_t kFileSelectObjGfx = 0x0873DC20;  // LZ77, 0x4000 bytes from OBJ tile 0
+constexpr uint32_t kFileSelectHelmetPal = 0x0873C544;  // its OBJ palette row 8
+constexpr uint32_t kHelmetFront = 0xDE;  // 16x16, 2D mapping: +1, +32, +33
+constexpr int kMapIconSize = 7;           // a little smaller than a map room block (8x8)
+constexpr uint16_t kMapIconTile = 0x080;  // row 4, column 0: empty on the pause screen
+constexpr uint32_t kMapIconPalRow = 15;   // unused on the pause screen
+constexpr uint32_t gMainGameMode = 0x03000BDE;
+constexpr uint32_t gPauseScreenFlag = 0x03000B84, gPausePhase = 0x03000B85;
+constexpr uint32_t gPauseScreen = 0x03001484;  // +0 screen type, +0x28 sub state, +0x212 area
+constexpr uint16_t kMainModePause = 3;
+
+bool g_map_icon = false;
+uint8_t g_map_icon_tile[32];  // the helmet shrunk into one 8x8 tile (4bpp)
+uint8_t g_helmet_pal[32];
+
+// The GBA BIOS's LZ77 format (type 0x10). Fails on anything malformed.
+bool lz77_decompress(const uint8_t* src, std::size_t avail, std::vector<uint8_t>& out) {
+    if (avail < 4 || src[0] != 0x10) return false;
+    const std::size_t size = src[1] | src[2] << 8 | static_cast<std::size_t>(src[3]) << 16;
+    out.clear();
+    out.reserve(size);
+    std::size_t i = 4;
+    while (out.size() < size) {
+        if (i >= avail) return false;
+        const uint8_t flags = src[i++];
+        for (int bit = 7; bit >= 0 && out.size() < size; --bit) {
+            if (!(flags >> bit & 1)) {
+                if (i >= avail) return false;
+                out.push_back(src[i++]);
+                continue;
+            }
+            if (i + 1 >= avail) return false;
+            const std::size_t count = (src[i] >> 4) + 3u;
+            const std::size_t distance = ((src[i] & 0xFu) << 8 | src[i + 1]) + 1u;
+            i += 2;
+            if (distance > out.size()) return false;
+            for (std::size_t k = 0; k < count && out.size() < size; ++k)
+                out.push_back(out[out.size() - distance]);
+        }
+    }
+    return true;
+}
+
+// Shrinks the helmet's drawn area to kMapIconSize pixels square (aspect kept,
+// centred) into the top-left of one 8x8 tile. Each pixel takes the colour
+// most of its source pixels have, or stays clear when most are clear.
+void shrink_icon(const uint8_t (&px)[16][16], uint8_t (&tile)[32]) {
+    int x0 = 16, y0 = 16, x1 = 0, y1 = 0;
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 16; ++x)
+            if (px[y][x]) {
+                x0 = std::min(x0, x); x1 = std::max(x1, x + 1);
+                y0 = std::min(y0, y); y1 = std::max(y1, y + 1);
+            }
+    std::memset(tile, 0, 32);
+    if (x1 <= x0) return;
+    constexpr int n = kMapIconSize;
+    const double w = x1 - x0, h = y1 - y0, scale = std::max(w, h) / n;
+    const double ox = (n - w / scale) / 2, oy = (n - h / scale) / 2;
+    int count[n][n][16] = {};
+    int first[n][n][16];  // scan order, to break ties
+    int seen = 0;
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            const int tx = static_cast<int>((x - x0 + 0.5) / scale + ox);
+            const int ty = static_cast<int>((y - y0 + 0.5) / scale + oy);
+            if (tx < 0 || ty < 0 || tx >= n || ty >= n) continue;
+            const int c = px[y][x];
+            if (count[ty][tx][c]++ == 0) first[ty][tx][c] = seen;
+            ++seen;
+        }
+    }
+    for (int ty = 0; ty < n; ++ty) {
+        for (int tx = 0; tx < n; ++tx) {
+            int total = 0, best = 0;
+            for (int c = 0; c < 16; ++c) total += count[ty][tx][c];
+            if (!total || count[ty][tx][0] * 2 > total) continue;
+            for (int c = 1; c < 16; ++c) {
+                if (!count[ty][tx][c]) continue;
+                if (!best || count[ty][tx][c] > count[ty][tx][best] ||
+                    (count[ty][tx][c] == count[ty][tx][best] && first[ty][tx][c] < first[ty][tx][best]))
+                    best = c;
+            }
+            tile[ty * 4 + tx / 2] |= static_cast<uint8_t>((tx & 1) ? best << 4 : best);
+        }
+    }
+}
+
+bool load_map_icon(const std::uint8_t* rom_bytes, std::size_t size) {
+    if (!is_thumb_push(rom_bytes, size, kPauseScreenProcessOam) ||
+        rom_u16_at(rom_bytes, size, kPauseOamEnd) != kPauseOamEndInsn)
+        return false;
+    const std::size_t gfx = kFileSelectObjGfx - 0x08000000u;
+    const std::size_t pal = kFileSelectHelmetPal - 0x08000000u;
+    if (gfx >= size || pal + sizeof(g_helmet_pal) > size) return false;
+    std::vector<uint8_t> tiles;
+    if (!lz77_decompress(rom_bytes + gfx, size - gfx, tiles) || tiles.size() != 0x4000) return false;
+    // Unpack the 16x16 helmet (2D mapping: tiles +0, +1, +32, +33).
+    uint8_t px[16][16];
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            const uint32_t tile = kHelmetFront + (y / 8) * 32 + x / 8;
+            const uint8_t b = tiles[tile * 32 + (y % 8) * 4 + (x % 8) / 2];
+            px[y][x] = (x & 1) ? b >> 4 : b & 0xF;
+        }
+    }
+    shrink_icon(px, g_map_icon_tile);
+    std::memcpy(g_helmet_pal, rom_bytes + pal, sizeof(g_helmet_pal));
+    return true;
+}
+
+// The map screen tile the SA-X is on in `area`, when it is somewhere on the
+// map: in Samus's room, lingering in its own, or walking the sector. Not
+// while it rests between hunts, before the story meets it, after it retired,
+// or once it is beaten.
+bool map_location(uint8_t area, int* x, int* y) {
+    State s{};
+    if (!load(s) || dormant(s) || s.fight >= kFightDying) return false;
+    if (!s.hunting || s.hunt_area != area || s.hunt_x >= kMapDim || s.hunt_y >= kMapDim) return false;
+    if (!s.present && s.mode == kNone && s.timer) return false;  // resting off the map
+    *x = s.hunt_x;
+    *y = s.hunt_y;
+    return true;
+}
+
+int signed9(uint16_t v) { v &= 0x1FF; return v >= 0x100 ? v - 0x200 : v; }
+
+int on_pause_oam_end(uint32_t, int, ArmCpuState*) {
+    if (!g_enabled || !g_map_icon) return 0;
+    // The normal map tab, past its fade-in (as the co-op teammate marker).
+    if (r16(gMainGameMode) != kMainModePause || r8(gPauseScreenFlag) != 2 ||
+        r8(gPausePhase) != 2 || r8(gPauseScreen) != 0 || r8(gPauseScreen + 0x28) != 0)
+        return 0;
+    int tx, ty;
+    if (!map_location(r8(gPauseScreen + 0x212), &tx, &ty)) return 0;
+    gba::GbaBus* bus = gbarecomp::active_bus();
+    const uint8_t slot = r8(gNextOamSlot);
+    if (!bus || slot >= 128) return 0;
+    // The map is BG3; its scroll moves the map under fixed OAM positions.
+    const int cx = tx * 8 + 4 - signed9(bus->read16(0x0400001Cu));
+    const int cy = ty * 8 + 4 - signed9(bus->read16(0x0400001Eu));
+    if (cx < -8 || cx >= 248 || cy < -8 || cy >= 168) return 0;
+    if (uint8_t* vram = ptr(0x06010000u + kMapIconTile * 32u, 32))
+        std::memcpy(vram, g_map_icon_tile, 32);
+    if (uint8_t* p = ptr(0x05000200u + kMapIconPalRow * 32u, 32)) std::memcpy(p, g_helmet_pal, 32);
+    // Inside the room block: its 8x8 cell starts at (cx - 4, cy - 4).
+    const int x = cx - 4, y = cy - 4;
+    const uint32_t entry = gOamData + slot * 8u;
+    w16(entry, static_cast<uint16_t>(y & 0xFF));  // square, 4bpp
+    w16(entry + 2, static_cast<uint16_t>(x & 0x1FF));  // 8x8
+    // Priority 1: over the map, under the frame. Later in OAM than the
+    // blinking square, so Samus's marker stays on top.
+    w16(entry + 4, static_cast<uint16_t>(kMapIconTile | 1u << 10 | kMapIconPalRow << 12));
+    w8(gNextOamSlot, static_cast<uint8_t>(slot + 1));
+    return 0;
+}
+
 }  // namespace
 
 void mf_sax_init(const std::uint8_t* rom_bytes, std::size_t size, bool roaming,
-                 int frequency, bool monitor, bool story_gate) {
+                 int frequency, bool monitor, bool story_gate, bool map_icon) {
     g_enabled = false;
+    g_map_icon = false;
+    gba_mod_set_function_hook_enabled("mf-sax-map-icon", 0);
     g_story_gate = story_gate;
     g_roaming = roaming;
     g_pace = &kPaces[std::clamp(frequency, 0, 3)];
@@ -2456,9 +2625,15 @@ void mf_sax_init(const std::uint8_t* rom_bytes, std::size_t size, bool roaming,
         gba_mod_set_function_hook_enabled(id, 1);
     init_fight(rom_bytes, size);
     mf_radar_set_source(kMfRadarSaX, monitor ? &danger : nullptr);
+    if (map_icon && load_map_icon(rom_bytes, size)) {
+        gba_mod_register_function_entry_plugin("mf-sax-map-icon", kPauseOamEnd, 1, &on_pause_oam_end);
+        gba_mod_set_function_hook_enabled("mf-sax-map-icon", 1);
+        g_map_icon = true;
+    }
     g_enabled = true;
     static const char* const kNames[4] = {"rare", "normal", "frequent", "relentless"};
-    std::fprintf(stderr, "roaming SA-X: enabled (%s, heart monitor %s%s)\n",
+    std::fprintf(stderr, "roaming SA-X: enabled (%s, heart monitor %s, map icon %s%s)\n",
                  kNames[std::clamp(frequency, 0, 3)], monitor ? "on" : "off",
+                 g_map_icon ? "on" : map_icon ? "unavailable" : "off",
                  story_gate ? ", after the elevator cutscene" : "");
 }

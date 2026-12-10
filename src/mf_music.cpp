@@ -133,6 +133,13 @@ void close_effect_device() {
     g_effect_device = 0;
 }
 int g_preview_track = -1;
+// What the preview device is playing (the visualizer reads the playhead).
+struct PreviewPcm {
+    std::vector<int16_t> pcm;  // mono, at the device's rate
+    int rate = 0;
+    int latency = 0;           // frames in the device buffer, still to be heard
+};
+PreviewPcm g_preview_pcm;
 std::string g_rom_hint;
 std::atomic<int> g_preview_pending{-1};
 std::atomic<int> g_preview_ready{-1};
@@ -275,6 +282,9 @@ bool play_audio_mono(const std::vector<int16_t>& mono, int rate, int index) {
     SDL_PauseAudioDevice(device, 0);
     g_preview_device = device;
     g_preview_track = index;
+    g_preview_pcm.pcm = std::move(pcm);
+    g_preview_pcm.rate = static_cast<int>(got.freq);
+    g_preview_pcm.latency = static_cast<int>(got.samples);
     return true;
 }
 
@@ -472,6 +482,87 @@ void stop_preview_impl() {
         g_preview_device = 0;
     }
     g_preview_track = -1;
+    g_preview_pcm = PreviewPcm{};
+}
+
+// ---- Visualizer ------------------------------------------------------------------
+// The spectrum of what the preview device is playing right now: the samples at
+// the playhead (queued minus still waiting, minus the device's own buffer),
+// Hann-windowed through a 4096-point FFT, summed into log-spaced bands from
+// 40 Hz up and scaled from -60 dBFS (0) to 0 dBFS (1).
+constexpr int kFftSize = 4096;
+
+void fft_in_place(std::vector<double>& re, std::vector<double>& im) {
+    const std::size_t n = re.size();
+    for (std::size_t i = 1, j = 0; i < n; ++i) {
+        std::size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            std::swap(re[i], re[j]);
+            std::swap(im[i], im[j]);
+        }
+    }
+    for (std::size_t len = 2; len <= n; len <<= 1) {
+        const double angle = -2.0 * 3.14159265358979323846 / static_cast<double>(len);
+        const double wr = std::cos(angle), wi = std::sin(angle);
+        for (std::size_t i = 0; i < n; i += len) {
+            double cr = 1.0, ci = 0.0;
+            for (std::size_t k = 0; k < len / 2; ++k) {
+                const std::size_t a = i + k, b = a + len / 2;
+                const double tr = re[b] * cr - im[b] * ci;
+                const double ti = re[b] * ci + im[b] * cr;
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] += tr;
+                im[a] += ti;
+                const double next = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = next;
+            }
+        }
+    }
+}
+
+int preview_levels_impl(void*, float* out, int count) {
+    if (!out || count <= 0) return 0;
+    for (int b = 0; b < count; ++b) out[b] = 0.0f;
+    const PreviewPcm& p = g_preview_pcm;
+    if (!g_preview_device || g_preview_track < 0 || p.pcm.empty() || p.rate <= 0) return 0;
+    const long long total = static_cast<long long>(p.pcm.size());
+    const long long waiting =
+        static_cast<long long>(SDL_GetQueuedAudioSize(g_preview_device) / sizeof(int16_t));
+    const long long head = total - waiting - p.latency;
+    if (head <= 0) return count;  // still in the device buffer: silence so far
+    std::vector<double> re(kFftSize), im(kFftSize, 0.0);
+    for (int i = 0; i < kFftSize; ++i) {
+        const long long at = head - kFftSize + i;
+        const double s = at >= 0 && at < total ? p.pcm[static_cast<std::size_t>(at)] / 32768.0 : 0.0;
+        const double hann = 0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 * i / (kFftSize - 1));
+        re[static_cast<std::size_t>(i)] = s * hann;
+    }
+    fft_in_place(re, im);
+    // A full-scale sine peaks at kFftSize / 4 through the Hann window.
+    const double full = kFftSize / 4.0;
+    const double nyquist = p.rate / 2.0;
+    const double lo = 40.0, hi = std::min(16000.0, nyquist);
+    const double bin_hz = static_cast<double>(p.rate) / kFftSize;
+    for (int b = 0; b < count; ++b) {
+        const double f0 = lo * std::pow(hi / lo, static_cast<double>(b) / count);
+        const double f1 = lo * std::pow(hi / lo, static_cast<double>(b + 1) / count);
+        int k0 = static_cast<int>(std::floor(f0 / bin_hz));
+        int k1 = static_cast<int>(std::ceil(f1 / bin_hz));
+        k0 = std::clamp(k0, 1, kFftSize / 2 - 1);
+        k1 = std::clamp(k1, k0 + 1, kFftSize / 2);
+        double power = 0.0;
+        for (int k = k0; k < k1; ++k) {
+            const double mag = std::hypot(re[static_cast<std::size_t>(k)], im[static_cast<std::size_t>(k)]) / full;
+            power += mag * mag;
+        }
+        const double db = 10.0 * std::log10(std::max(power, 1e-12));
+        out[b] = static_cast<float>(std::clamp((db + 60.0) / 60.0, 0.0, 1.0));
+    }
+    return count;
 }
 
 int previewing_impl() {
@@ -574,12 +665,14 @@ int play_effect_impl(void*, int index) {
     // slot, leaving any music preview state as it was.
     const SDL_AudioDeviceID prev_device = g_preview_device;
     const int prev_track = g_preview_track;
+    PreviewPcm prev_pcm = std::move(g_preview_pcm);
     close_effect_device();
     g_preview_device = 0;
     const bool ok = play_audio_file(cached, index);
     if (ok) g_effect_device = g_preview_device;
     g_preview_device = prev_device;
     g_preview_track = prev_track;
+    g_preview_pcm = std::move(prev_pcm);
     if (ok) {
         ensure_exit_hook();
         return 1;
@@ -663,6 +756,7 @@ extern "C" const void* mf_music_launcher_provider(void) {
         208,                    // Normal Missile Explode (Zack's exit)
         prepare_effect_impl,
         play_effect_impl,
+        preview_levels_impl,
     };
     return &provider;
 }

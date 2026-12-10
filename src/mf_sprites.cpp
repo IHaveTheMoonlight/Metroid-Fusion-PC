@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "common/launcher_gl.h"
+#include "common/launcher_ini.h"
 #include "mf_skin_pack.h"
 #include "recomp_launcher.h"
 
@@ -103,7 +104,8 @@ std::filesystem::path exe_dir() {
 
 // The Sprites page edits one character's pack at a time: Samus (samus.mfs) or
 // the SA-X enemy (sax.mfs, full-body packs only; without one the SA-X keeps
-// its vanilla sprite).
+// its vanilla sprite, or with the cartridge Samus look is drawn as the
+// cartridge Samus in SA-X colours).
 constexpr int kTargetSamus = 0, kTargetSaX = 1, kTargetCount = 2;
 int g_target = kTargetSamus;
 const char* pack_name(int target = g_target) {
@@ -111,6 +113,34 @@ const char* pack_name(int target = g_target) {
 }
 std::filesystem::path pack_path(int target) { return exe_dir() / pack_name(target); }
 std::filesystem::path pack_path() { return pack_path(g_target); }
+
+// The SA-X's cartridge Samus look: config.ini [MetroidFusion]
+// sax_cartridge_look (off by default), read by the game at boot.
+constexpr const char* kSaxLookKey = "sax_cartridge_look";
+std::filesystem::path config_path() { return exe_dir() / "config.ini"; }
+bool sax_cartridge_look() {
+    std::ifstream f(config_path());
+    std::string line;
+    bool in_section = false;
+    auto trim = [](std::string s) {
+        const auto a = s.find_first_not_of(" \t\r\n");
+        const auto b = s.find_last_not_of(" \t\r\n");
+        return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+    };
+    while (std::getline(f, line)) {
+        if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF) line.erase(0, 3);
+        line = trim(line);
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        if (line[0] == '[') {
+            in_section = line == "[MetroidFusion]";
+            continue;
+        }
+        const auto eq = line.find('=');
+        if (in_section && eq != std::string::npos && trim(line.substr(0, eq)) == kSaxLookKey)
+            return trim(line.substr(eq + 1)) == "1";
+    }
+    return false;
+}
 
 std::filesystem::path find_resource(const char* relative) {
     std::error_code ec;
@@ -735,8 +765,11 @@ int pack_status(char* out, size_t cap, int target = g_target) {
     const auto path = pack_path(target);
     const char* name = pack_name(target);
     if (!std::filesystem::exists(path, ec)) {
-        std::snprintf(out, cap, target == kTargetSaX ? "Cartridge Samus sprite (no %s)"
-                                                     : "Cartridge sprites (no %s)", name);
+        if (target == kTargetSaX)
+            std::snprintf(out, cap, sax_cartridge_look() ? "Cartridge Samus in SA-X colours (no %s)"
+                                                         : "Vanilla SA-X sprite (no %s)", name);
+        else
+            std::snprintf(out, cap, "Cartridge sprites (no %s)", name);
         return 0;
     }
     char magic[4] = {};
@@ -973,9 +1006,15 @@ void default_bank(int bank, std::uint16_t out[16]) {
     }
 }
 
+MfSkinPack load_pack(int target);
+
 // The suit banks the page edits: Samus's four, or the SA-X's own one (the
-// Samus-layout SA-X bank its full-body art is drawn in).
-int bank_count() { return g_target == kTargetSaX ? 1 : 4; }
+// Samus-layout SA-X bank its full-body art or cartridge Samus look is drawn
+// in). The vanilla SA-X sprite has no suit bank to edit.
+int bank_count() {
+    if (g_target != kTargetSaX) return 4;
+    return sax_cartridge_look() || load_pack(kTargetSaX).has_frames() ? 1 : 0;
+}
 int suit_of(int bank) {
     if (bank < 0 || bank >= bank_count()) return -1;
     return g_target == kTargetSaX ? 3 : bank;
@@ -1276,8 +1315,28 @@ int render_pose(const char* rom_path, int pose, unsigned char* out, size_t cap,
     return canvas.crop(out, cap, out_w, out_h, out_scale);
 }
 
-// The SA-X: its pack's art for the frame, else the cartridge Samus frame the
-// game draws it as (both in the SA-X suit bank's colour indices).
+// The vanilla SA-X frame from the ROM: its top and bottom gfx rows load at OBJ
+// tiles 0x200/0x220 (the tiles its OAM lists use), in its own palette.
+constexpr std::uint16_t kVanillaSaxPalette[16] = {
+    0x42c0, 0x1405, 0x579f, 0x3be0, 0x21a8, 0x00bc, 0x0074, 0x000d,
+    0x031f, 0x01de, 0x00d3, 0x0252, 0x0108, 0x5314, 0x4290, 0x1104,
+};
+int render_vanilla_sax_pose(const std::string& rom, const SaxPose& p, unsigned char* out,
+                            size_t cap, int* out_w, int* out_h, int* out_scale) {
+    const std::size_t top = static_cast<std::uint8_t>(rom[p.gfx - 2]) * 32u;
+    const std::size_t bottom = static_cast<std::uint8_t>(rom[p.gfx - 1]) * 32u;
+    if (top > 32 * 32u || bottom > 32 * 32u || p.gfx + top + bottom > rom.size()) return 0;
+    std::vector<std::uint8_t> vram(0x240u * 32u, 0);
+    std::copy_n(rom.data() + p.gfx, top, vram.data() + 0x200u * 32u);
+    std::copy_n(rom.data() + p.gfx + top, bottom, vram.data() + 0x220u * 32u);
+    PoseCanvas canvas(1);
+    canvas.draw_oam(rom, p.oam, vram.data(), vram.size());
+    return canvas.crop(out, cap, out_w, out_h, out_scale);
+}
+
+// The SA-X: its pack's art for the frame, else (with the cartridge Samus
+// look) the cartridge Samus frame the game draws it as, both in the SA-X suit
+// bank's colour indices; else its vanilla sprite.
 int render_sax_pose(const char* rom_path, int pose, unsigned char* out, size_t cap,
                     int* out_w, int* out_h, int* out_scale) {
     if (pose < 0 || pose >= kPoseCount || !rom_path || !rom_path[0] || !out) return 0;
@@ -1292,6 +1351,8 @@ int render_sax_pose(const char* rom_path, int pose, unsigned char* out, size_t c
         canvas.draw_full(full);
         return canvas.crop(out, cap, out_w, out_h, out_scale);
     }
+    if (!pack.has_frames() && !sax_cartridge_look())
+        return render_vanilla_sax_pose(rom, p, out, cap, out_w, out_h, out_scale);
     // No pack art: the cartridge Samus frame the game draws for this pose.
     if (!mf_sax_cartridge_frame(reinterpret_cast<const std::uint8_t*>(rom.data()), rom.size(),
                                 p.oam, p.gfx, full) || !full.pixels_4bpp)
@@ -1342,6 +1403,29 @@ void set_target_cb(void*, int target) {
     sprites_provider().palette_count = bank_count();
 }
 
+const char* look_name_cb(void*) {
+    return g_target == kTargetSaX ? "Cartridge Samus look" : nullptr;
+}
+
+const char* look_help_cb(void*) {
+    return "Draw the SA-X with the cartridge Samus sprites in SA-X colours instead of its "
+           "own sprite (a full-body SA-X pack still comes first). Recolour it here once on.";
+}
+
+int look_get_cb(void*) { return sax_cartridge_look() ? 1 : 0; }
+
+void look_set_cb(void*, int on) {
+    launcher_ini_kv_write(config_path().string().c_str(), "MetroidFusion", kSaxLookKey,
+                          on ? "1" : "0");
+    sprites_provider().palette_count = bank_count();
+}
+
+int preview_palette_cb(void*, std::uint16_t out[16]) {
+    if (g_target != kTargetSaX || !out) return 0;
+    std::copy_n(kVanillaSaxPalette, 16, out);
+    return 1;
+}
+
 }  // namespace
 
 extern "C" const void* mf_sprites_launcher_provider(void) {
@@ -1370,6 +1454,11 @@ RecompLauncherCSprites& sprites_provider() {
         kTargetCount,
         target_name_cb,
         set_target_cb,
+        look_name_cb,
+        look_help_cb,
+        look_get_cb,
+        look_set_cb,
+        preview_palette_cb,
     };
     return provider;
 }

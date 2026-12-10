@@ -288,7 +288,7 @@ gba::ObjPresentationView beta_hud_only_view(const Byte* vram, std::uint32_t key)
     return view;
 }
 
-// ---- SA-X enemy (sax.mfs, else the cartridge Samus) ----
+// ---- SA-X enemy (sax.mfs, else the cartridge Samus look, else vanilla) ----
 // gSaXData (iwram): the SA-X's Samus-style body. +0 is on screen when > 1,
 // +1 pose, +4 missiles armed, +0x14 top gfx and +0x20 OAM list pointers.
 constexpr unsigned sax_data_offset = 0x1458;
@@ -298,6 +298,7 @@ constexpr unsigned sax_palette_offset = 0x4d90;
 constexpr unsigned sax_suit_bank = 0x28dddc;
 
 bool g_sax_enabled = false;
+bool g_sax_cartridge_look = false;
 
 struct SaxScaled {
     std::vector<Byte> pixels;
@@ -570,12 +571,18 @@ void mf_skin_begin_rom(const Byte* rom, std::size_t size) {
     const bool usa_based = rom && size >= 0xB0 && std::memcmp(rom + 0xAC, "AMTE", 4) == 0;
     g_skin_enabled = !mf_local_skin().empty() &&
         (mf_has_usa_coop_layout(rom, size) || mf_is_mars_rom(rom, size) || usa_based);
-    // The SA-X is always drawn as Samus-style art (the cartridge Samus unless
-    // sax.mfs has its own), in the USA layout the frame table is keyed on.
-    g_sax_enabled = mf_has_usa_coop_layout(rom, size) || usa_based;
+    // The SA-X is drawn as Samus-style art (sax.mfs's full-body frames, else
+    // the cartridge Samus) when it has a pack or the cartridge Samus look, in
+    // the USA layout the frame table is keyed on. Otherwise it keeps its own.
+    g_sax_enabled = (mf_has_usa_coop_layout(rom, size) || usa_based) &&
+        (g_sax_cartridge_look || mf_local_sax_skin().has_frames());
     mf_beta_hud_set_enabled(false);
     gba::g_obj_presentation_provider =
         g_skin_enabled || g_sax_enabled ? samus_obj_view : nullptr;
+}
+
+void mf_skin_set_sax_cartridge_look(bool on) {
+    g_sax_cartridge_look = on;
 }
 
 void mf_skin_set_beta_hud(bool enabled) {

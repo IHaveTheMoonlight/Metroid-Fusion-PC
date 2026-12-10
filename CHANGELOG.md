@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **The SA-X keeps its normal sprite again, and the cartridge Samus look is now an option.** 1.3.18 always drew the SA-X with the cartridge Samus sprites. Now it keeps its own SA-X sprite out of the box. To draw it as the cartridge Samus in SA-X colours, set **Sprite for** on the Sprites page to **SA-X** and turn on **Cartridge Samus look** (its colours can be edited there once it's on). A full-body SA-X pack (`sax.mfs`) still comes first.
+- **Camera zoom-out: no more water at the top of the screen.** In rooms with water or other liquids (Sector 4, Sector 5 and others), the extra rows the zoom adds above the screen showed the liquid while its surface was far below you, or just above the screen's normal top edge. Those rows now show only what's really above the surface.
+- **Camera zoom-out: enemies no longer flash at the bottom of the screen when you shoot.** Firing a shot shifts which sprite slot each enemy uses, and for a frame the zoomed view could place a sprite part using another sprite's position. Enemies just above the screen (like a Gadora) then showed up at the bottom, and parts of Samus could be drawn out of place. Each part now only uses a position that matches it.
+- **See the SA-X on the map.** With Roaming SA-X on, the pause screen map now marks where the SA-X is with the front-facing Samus helmet from the file select screen: the room it's walking through, waiting in, or chasing you from. It isn't shown while it rests between hunts, before the story meets it, or after it's beaten. It's the **Roaming SA-X map icon** checkbox under Roaming SA-X on the Extras page (on by default).
+- **Roaming SA-X and Infection levels are dropdowns.** On the Extras page, pressing the Roaming SA-X or Infection row now opens a list of its levels to pick from, instead of stepping through them with arrows (Left/Right still step).
+- **Single wall jump works with Screw Attack.** Once you have Space Jump, the game stops letting you wall jump, so with Screw Attack the **Single wall jump** Q.O.L option did nothing. With the option on, you can now wall jump during a Screw Attack (and climb one wall). Space Jumping works as before.
+- **The Music/SFX page's level meter shows the real sound.** While a song or sound effect previews, the bars used to bounce on their own. They now show the spectrum of what you're actually hearing, from bass on the left to treble on the right (40 Hz to 16 kHz), measured in decibels at the moment it plays, with peak marks that settle after a moment. Silence is flat, and short sound effects rise and fade with the sound.
+- **New cheat: Warp keeps progress (randomizer seeds).** The randomizer's **Warp to start** (in place of Sleep on the pause screen) loads your last save at the starting room, so everything since that save is lost. With this cheat on, the warp takes you to the starting room with your items, ammo, map, beaten bosses, clock and everything else kept, even if you haven't saved yet. Nothing is written to the save file until you save, and a Game Over still goes back to your last save. It's on the Cheats page and in the in-game menu's Cheats section (needs Cheats on; greyed out on ROMs without the randomizer's warp).
+
 ## 1.3.19 — 2026-12-09
 
 - **Roaming SA-X AI: fixed doorway & directional swiveling.** Fixed `SPRITE_STATUS_FACING_RIGHT` (`1<<9`) and `SPRITE_STATUS_X_FLIP` (`1<<6`) bitmasks (which previously caused SA-X to misread right-facing state and swivel on the spot, and spawned right-facing Super Missiles with mosaic instead of horizontal flip), fixed `SPOSE_USING_ELEVATOR` (`23`), decoded `CLIPDATA_TILEMAP_FLAG` (`0x8000`) dynamic tiles and live `gHatchData` state so SA-X steps cleanly through opened doors and broken blocks instead of getting trapped swiveling inside doorways, added slope/tank/stop-enemy passability and a room-edge doorway emergence guard, removed the `far_behind` cooldown bypass, and eliminated the 1-frame `kPoseRunningInit` fallthrough bounce.
@@ -34,7 +45,6 @@
 - **Lighting upgrades and Retro mode.** Added a fourth **Retro** lighting setting (6-band pixel-art quantized shading over the Moody model), alongside linear-space cool-shadow hue shifting and an HDR highlight shoulder in **Moody** and **Retro** modes.
 - **Widescreen & zoom: seamless structural wall fill.** Margin fill now samples each room's deep-interior solid BG1 wall/rock blocks and tiles full 16x16 blocks past room edges, never duplicating walkable floor surfaces, ceiling trim, emissive lights, or BG2-framed artwork such as the Docking Bay and Save/Navigation rooms.
 - **Camera zoom polish.** Added native OAM X/Y unwrapping for sprites in all zoom margins, dark-room spotlight clamping so visibility stays centered at 1.25x, and automatic sharp pixel-art prescaling on non-integer zoom ratios.
-
 
 ## 1.3.14 — 2026-12-07
 
