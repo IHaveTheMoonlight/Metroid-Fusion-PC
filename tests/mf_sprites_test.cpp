@@ -112,9 +112,11 @@ int check_full_pack(const RecompLauncherCSprites* p,
     return 0;
 }
 
-// The SA-X enemy target edits sax.mfs. Without one the SA-X is drawn as the
-// cartridge Samus in SA-X colours; saving colours writes a colours-only
-// sax.mfs, and installing needs full-body art (colour/tile packs are refused).
+// The SA-X enemy target edits sax.mfs. With the cartridge Samus look on (and
+// no pack) it is drawn as the cartridge Samus in SA-X colours; saving colours
+// writes a colours-only sax.mfs, and installing needs full-body art
+// (colour/tile packs are refused). With the look off there is no suit bank to
+// edit until a full-body pack is installed.
 int check_sax_target(const RecompLauncherCSprites* p, const std::filesystem::path& dir,
                      const char* full, const char* rom) {
     if (p->target_count < 2 || !p->set_target || !p->target_name) return 1;
@@ -123,11 +125,19 @@ int check_sax_target(const RecompLauncherCSprites* p, const std::filesystem::pat
     std::filesystem::remove(sax, ec);
     p->set_target(p->ctx, 1);
     char msg[256] = {};
+    // Look off (the default): the vanilla SA-X sprite has no suit bank.
+    if (p->look_set) p->look_set(p->ctx, 0);
+    const int st_off = p->status(p->ctx, msg, sizeof(msg));
+    std::printf("sax: look off status=%d (%s) banks=%d\n", st_off, msg,
+                p->palette_count);
+    int failed = st_off != 0 || p->palette_count != 0;
+    // Look on: the SA-X suit bank appears for editing.
+    if (p->look_set) p->look_set(p->ctx, 1);
     const int st = p->status(p->ctx, msg, sizeof(msg));
     const char* bank_name = p->palette_name(p->ctx, 0);
     std::printf("sax: target=%s status=%d (%s) banks=%d bank0=%s\n", p->target_name(p->ctx, 1), st,
                 msg, p->palette_count, bank_name ? bank_name : "-");
-    int failed = st != 0 || p->palette_count != 1 || !bank_name || std::strcmp(bank_name, "SA-X") != 0;
+    failed |= st != 0 || p->palette_count != 1 || !bank_name || std::strcmp(bank_name, "SA-X") != 0;
     std::uint16_t bank[16] = {}, orig[16] = {};
     p->palette_get(p->ctx, 0, orig);
     std::memcpy(bank, orig, sizeof(bank));
@@ -178,16 +188,21 @@ int check_sax_target(const RecompLauncherCSprites* p, const std::filesystem::pat
             std::printf("sax: save=%d colour1=%04x (%s)\n", saved, check[1], msg);
             if (!saved || check[1] != 0x001f) failed = 1;
             if (rom && rom[0]) {
+                // A native SA-X pack renders at its own scale; a Samus pack
+                // installed here resolves through the cartridge Samus frame
+                // at 1x unless its frames hide the arm cannon, so only
+                // require a rendered pose, not the pack's scale.
                 for (int i = 0; i < p->pose_count; ++i) {
                     int w = 0, h = 0, k = 0;
                     const int ok = p->pose_pixels_scaled(p->ctx, rom, i, px, sizeof(px), &w, &h, &k);
                     std::printf("sax: pack pose %d ok=%d %dx%d scale=%d\n", i, ok, w, h, k);
-                    if (!ok || k < 2) failed = 1;
+                    if (!ok || k < 1 || w < 8 || h < 8) failed = 1;
                 }
             }
         }
         p->clear_pack(p->ctx);
     }
+    if (p->look_set) p->look_set(p->ctx, 0);
     p->set_target(p->ctx, 0);
     if (p->palette_count != 4) failed = 1;
     std::filesystem::remove(sax, ec);

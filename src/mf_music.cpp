@@ -313,6 +313,10 @@ struct RomSounds {
 };
 RomSounds g_rom_sounds;
 bool g_rom_sounds_scanned = false;
+// The hint the last scan ran with. The list asks for names/categories for
+// every row on every frame; without this each ask rebuilt the effective ROM
+// path (and read rom.cfg from disk whenever no hint was set yet).
+std::string g_scan_hint;
 
 std::string current_rom_path() {
     return g_rom_hint.empty() ? read_first_line("rom.cfg") : g_rom_hint;
@@ -349,7 +353,12 @@ void sync_preview_cache(std::uint64_t key) {
 }
 
 void scan_rom_sounds() {
+    if (g_rom_sounds_scanned &&
+        (g_rom_hint == g_scan_hint ||
+         (!g_rom_hint.empty() && g_rom_hint == g_rom_sounds.path)))
+        return;
     const std::string path = current_rom_path();
+    g_scan_hint = g_rom_hint;
     if (g_rom_sounds_scanned && g_rom_sounds.path == path) return;
     g_rom_sounds_scanned = true;
     g_rom_sounds = RomSounds{};
@@ -534,12 +543,22 @@ int preview_levels_impl(void*, float* out, int count) {
         static_cast<long long>(SDL_GetQueuedAudioSize(g_preview_device) / sizeof(int16_t));
     const long long head = total - waiting - p.latency;
     if (head <= 0) return count;  // still in the device buffer: silence so far
-    std::vector<double> re(kFftSize), im(kFftSize, 0.0);
+    // Reused buffers and a precomputed Hann window: this runs every frame
+    // the meter is visible, so it must not allocate or re-cosine per call.
+    static thread_local std::vector<double> re, im;
+    re.assign(kFftSize, 0.0);
+    im.assign(kFftSize, 0.0);
+    static const std::array<double, kFftSize> hann = [] {
+        std::array<double, kFftSize> window{};
+        for (int i = 0; i < kFftSize; ++i)
+            window[static_cast<std::size_t>(i)] =
+                0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 * i / (kFftSize - 1));
+        return window;
+    }();
     for (int i = 0; i < kFftSize; ++i) {
         const long long at = head - kFftSize + i;
         const double s = at >= 0 && at < total ? p.pcm[static_cast<std::size_t>(at)] / 32768.0 : 0.0;
-        const double hann = 0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 * i / (kFftSize - 1));
-        re[static_cast<std::size_t>(i)] = s * hann;
+        re[static_cast<std::size_t>(i)] = s * hann[static_cast<std::size_t>(i)];
     }
     fft_in_place(re, im);
     // A full-scale sine peaks at kFftSize / 4 through the Hann window.
@@ -723,11 +742,13 @@ int provider_track_category(void*, int index) {
 
 const char* provider_path(void*, int index) {
     if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return nullptr;
+    load_locked();
     return g_paths[static_cast<std::size_t>(index)].c_str();
 }
 
 void provider_set(void*, int index, const char* path) {
     if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return;
+    load_locked();
     std::string value = path ? trim(path) : std::string();
     if (g_paths[static_cast<std::size_t>(index)] == value) return;
     if (g_preview_track == index) stop_preview_impl();

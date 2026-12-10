@@ -606,9 +606,18 @@ void start_voice(Voice& v, int id, const char* path, uint32_t header) {
     v.path = path;
     v.loop = header_loops(header);
     v.waiting = true;
-    std::fprintf(stderr, "[mf_music] sound %d -> %s (%s)\n", id, path,
-                 v.loop ? "loop" : "once");
-    std::fflush(stderr);
+    // Rapid-fire sounds retrigger their replacement many times a second;
+    // logging (and flushing) each restart would spam stderr and hitch the
+    // audio thread for no benefit. Log each sound/file pair once.
+    static int last_logged_id = -1;
+    static std::string last_logged_path;
+    if (id != last_logged_id || path != last_logged_path) {
+        last_logged_id = id;
+        last_logged_path = path;
+        std::fprintf(stderr, "[mf_music] sound %d -> %s (%s)\n", id, path,
+                     v.loop ? "loop" : "once");
+        std::fflush(stderr);
+    }
 }
 
 // Returns false when the voice should be dropped (decode failed).
@@ -946,9 +955,22 @@ void mix_active_voices(int16_t* samples, std::size_t frames) {
     // 65536 Hz) so level changes can be measured.
     static std::FILE* capture = [] {
         const char* path = std::getenv("MF_AUDIO_CAPTURE");
-        return path && path[0] ? std::fopen(path, "wb") : nullptr;
+        if (!path || !path[0]) return static_cast<std::FILE*>(nullptr);
+        std::FILE* f = std::fopen(path, "wb");
+        if (f) std::setvbuf(f, nullptr, _IOFBF, 1 << 16);
+        return f;
     }();
-    if (capture) std::fwrite(samples, sizeof(int16_t), frames, capture);
+    if (capture) {
+        std::fwrite(samples, sizeof(int16_t), frames, capture);
+        // Flush in chunks so a killed test keeps most of its capture
+        // instead of losing the stdio buffer.
+        static std::size_t captured = 0;
+        captured += frames;
+        if (captured >= 65536) {
+            std::fflush(capture);
+            captured = 0;
+        }
+    }
 }
 
 }  // namespace

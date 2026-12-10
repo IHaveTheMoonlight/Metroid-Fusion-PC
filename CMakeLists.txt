@@ -130,6 +130,11 @@ target_include_directories(mf_sprites_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${RECOMP_UI_ROOT}/src")
 target_link_libraries(mf_sprites_test PRIVATE game_launcher_ui)
+add_test(NAME mf_sprites_test COMMAND mf_sprites_test)
+# The test finds tools/samus/layout.tsv beside the EXE or in the working
+# directory; run it from the source tree so a fresh build dir works too.
+set_tests_properties(mf_sprites_test PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_executable(mf_music_playback_test tests/mf_music_playback_test.cpp
     src/mf_music_playback.cpp src/mf_audio_decode.cpp src/stb_vorbis.c)

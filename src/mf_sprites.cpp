@@ -114,11 +114,49 @@ const char* pack_name(int target = g_target) {
 std::filesystem::path pack_path(int target) { return exe_dir() / pack_name(target); }
 std::filesystem::path pack_path() { return pack_path(g_target); }
 
+// Identity of a file's contents for caching: existence, size and mtime. The
+// Sprites page asks for pack/config/ROM state every frame; a stat is cheap
+// where re-reading (and re-parsing) whole files is not.
+struct FileStamp {
+    std::filesystem::file_time_type mtime{};
+    std::uintmax_t size = 0;
+    bool exists = false;
+    bool operator==(const FileStamp& o) const {
+        return exists == o.exists && mtime == o.mtime && size == o.size;
+    }
+    bool operator!=(const FileStamp& o) const { return !(*this == o); }
+};
+
+FileStamp file_stamp(const std::filesystem::path& path) {
+    FileStamp stamp;
+    std::error_code ec;
+    stamp.mtime = std::filesystem::last_write_time(path, ec);
+    if (ec) return stamp;
+    stamp.size = std::filesystem::file_size(path, ec);
+    if (ec) return FileStamp{};
+    stamp.exists = true;
+    return stamp;
+}
+
 // The SA-X's cartridge Samus look: config.ini [MetroidFusion]
 // sax_cartridge_look (off by default), read by the game at boot.
 constexpr const char* kSaxLookKey = "sax_cartridge_look";
 std::filesystem::path config_path() { return exe_dir() / "config.ini"; }
+// The look flag is asked for on UI frames; cache the parsed value against the
+// config file's stamp so those calls are a stat, not a re-read. look_set
+// re-primes the cache (a same-size edit can land within one mtime tick).
+bool g_sax_look_cached_value = false;
+FileStamp g_sax_look_cached_stamp{};
+bool g_sax_look_cache_valid = false;
+void prime_sax_look_cache(bool on) {
+    g_sax_look_cached_value = on;
+    g_sax_look_cached_stamp = file_stamp(config_path());
+    g_sax_look_cache_valid = true;
+}
 bool sax_cartridge_look() {
+    const FileStamp stamp = file_stamp(config_path());
+    if (g_sax_look_cache_valid && stamp == g_sax_look_cached_stamp)
+        return g_sax_look_cached_value;
     std::ifstream f(config_path());
     std::string line;
     bool in_section = false;
@@ -136,9 +174,13 @@ bool sax_cartridge_look() {
             continue;
         }
         const auto eq = line.find('=');
-        if (in_section && eq != std::string::npos && trim(line.substr(0, eq)) == kSaxLookKey)
-            return trim(line.substr(eq + 1)) == "1";
+        if (in_section && eq != std::string::npos && trim(line.substr(0, eq)) == kSaxLookKey) {
+            const bool on = trim(line.substr(eq + 1)) == "1";
+            prime_sax_look_cache(on);
+            return on;
+        }
     }
+    prime_sax_look_cache(false);
     return false;
 }
 
@@ -488,6 +530,11 @@ void backup_existing_pack() {
                                ec);
 }
 
+// Defined with the pack cache below. Every write path here calls it after
+// replacing the pack: a same-size rewrite through a temp file can land on
+// the same mtime tick, which would otherwise leave the cache stale.
+void invalidate_pack_cache(int target);
+
 bool install_pack_file(const std::filesystem::path& source,
                        std::string& error) {
     std::error_code ec;
@@ -500,27 +547,26 @@ bool install_pack_file(const std::filesystem::path& source,
         error = "the selected pack is empty or larger than 4 MiB";
         return false;
     }
-    std::ifstream f(source, std::ios::binary);
-    char magic[4] = {};
-    f.read(magic, sizeof(magic));
-    if (std::memcmp(magic, "MFS1", 4) != 0 &&
-        std::memcmp(magic, "MFS2", 4) != 0 &&
-        std::memcmp(magic, "MFS3", 4) != 0 &&
-        std::memcmp(magic, "MFS4", 4) != 0) {
-        error = "the selected file is not an MFS1/MFS2/MFS3/MFS4 pack";
+    // Validate with the game's own loader before installing: a pack that
+    // only has the right magic would otherwise install "successfully" and
+    // then be silently ignored at boot.
+    std::ifstream in(source, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+    if (bytes.size() != size) {
+        error = "could not read the selected pack";
         return false;
     }
-    if (g_target == kTargetSaX) {
+    MfSkinPack pack;
+    if (!pack.load(bytes) || pack.empty()) {
+        error = "the selected file is not a valid MFS1/MFS2/MFS3/MFS4 pack";
+        return false;
+    }
+    if (g_target == kTargetSaX && !pack.has_frames()) {
         // The SA-X has no tile layer to recolour: only full-body art applies
         // (its colours are edited on this page).
-        std::ifstream in(source, std::ios::binary);
-        const std::string bytes((std::istreambuf_iterator<char>(in)),
-                                std::istreambuf_iterator<char>());
-        MfSkinPack pack;
-        if (!pack.load(bytes) || !pack.has_frames()) {
-            error = "the SA-X needs a full-body (MFS3/MFS4) pack";
-            return false;
-        }
+        error = "the SA-X needs a full-body (MFS3/MFS4) pack";
+        return false;
     }
     backup_existing_pack();
     std::filesystem::copy_file(source, pack_path(),
@@ -530,6 +576,7 @@ bool install_pack_file(const std::filesystem::path& source,
         error = std::string("could not write ") + pack_name() + " next to the EXE";
         return false;
     }
+    invalidate_pack_cache(g_target);
     return true;
 }
 
@@ -757,50 +804,13 @@ bool make_rom_template(const std::filesystem::path& rom,
 struct SplitPack;
 bool read_file(const std::filesystem::path& path, std::string& out);
 bool split_pack(const std::string& b, SplitPack& out);
-bool pack_is_colours_only(const std::filesystem::path& path);
 
-int pack_status(char* out, size_t cap, int target = g_target) {
-    if (!out || cap == 0) return 0;
-    std::error_code ec;
-    const auto path = pack_path(target);
-    const char* name = pack_name(target);
-    if (!std::filesystem::exists(path, ec)) {
-        if (target == kTargetSaX)
-            std::snprintf(out, cap, sax_cartridge_look() ? "Cartridge Samus in SA-X colours (no %s)"
-                                                         : "Vanilla SA-X sprite (no %s)", name);
-        else
-            std::snprintf(out, cap, "Cartridge sprites (no %s)", name);
-        return 0;
-    }
-    char magic[4] = {};
-    int scale = 1;
-    {
-        std::ifstream f(path, std::ios::binary);
-        f.read(magic, sizeof(magic));
-        if (std::memcmp(magic, "MFS2", 4) == 0 ||
-            std::memcmp(magic, "MFS3", 4) == 0 ||
-            std::memcmp(magic, "MFS4", 4) == 0) {
-            unsigned char s = 0;
-            f.read(reinterpret_cast<char*>(&s), 1);
-            if (s >= 1 && s <= 4) scale = s;
-        }
-    }
-    if (pack_is_colours_only(path)) {
-        std::snprintf(out, cap, "%s · suit colours only", name);
-        return 1;
-    }
-    const auto size = std::filesystem::file_size(path, ec);
-    std::snprintf(out, cap, "%s · %s · %dx · %.0f KB", name,
-                  (std::memcmp(magic, "MFS3", 4) == 0 || std::memcmp(magic, "MFS4", 4) == 0)
-                      ? "full-body"
-                      : (std::memcmp(magic, "MFS2", 4) == 0 ? "tile atlas"
-                                                             : "tile atlas"),
-                  scale, size / 1024.0);
-    return 1;
-}
+// Defined with the pack cache below; the modal asks for the status line
+// every frame, so it must not re-read the pack from disk to answer.
+int pack_status(char* out, size_t cap, int target);
 
 int status_cb(void*, char* out, size_t cap) {
-    return pack_status(out, cap);
+    return pack_status(out, cap, g_target);
 }
 
 int install_cb(void*, const char* path) {
@@ -813,6 +823,7 @@ void clear_cb(void*) {
     backup_existing_pack();
     std::error_code ec;
     std::filesystem::remove(pack_path(), ec);
+    invalidate_pack_cache(g_target);
 }
 
 int build_cb(void*, const char* sheet, const char* palettes, char* out,
@@ -824,7 +835,7 @@ int build_cb(void*, const char* sheet, const char* palettes, char* out,
         return 0;
     }
     if (!sheet || !sheet[0]) {
-        std::snprintf(out, cap, "Choose a 24-bit BMP sprite atlas first.");
+        std::snprintf(out, cap, "Choose a tile atlas image (BMP/PNG/JPEG) first.");
         return 0;
     }
     Layout layout;
@@ -859,6 +870,22 @@ int build_cb(void*, const char* sheet, const char* palettes, char* out,
         std::snprintf(out, cap, "%s", error.c_str());
         return 0;
     }
+    {
+        // Same guard as palette saves: never replace a working pack with
+        // one the game would reject at boot.
+        std::ifstream in(temp, std::ios::binary);
+        const std::string bytes((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+        MfSkinPack check;
+        if (!check.load(bytes) || check.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(temp, ec);
+            std::snprintf(out, cap,
+                          "The compiled pack did not validate, so samus.mfs "
+                          "was left as it was.");
+            return 0;
+        }
+    }
     backup_existing_pack();
     std::error_code ec;
     std::filesystem::rename(temp, pack_path(), ec);
@@ -871,6 +898,7 @@ int build_cb(void*, const char* sheet, const char* palettes, char* out,
         std::snprintf(out, cap, "Could not replace samus.mfs.");
         return 0;
     }
+    invalidate_pack_cache(kTargetSamus);
     std::snprintf(out, cap, "Built samus.mfs (%dx, %zu palette banks).", scale,
                   palette_records.size());
     return 1;
@@ -988,14 +1016,79 @@ bool split_pack(const std::string& b, SplitPack& out) {
     return true;
 }
 
-bool pack_is_colours_only(const std::filesystem::path& path) {
+// The installed pack, parsed once per on-disk version. The Sprites page
+// asks which pack is installed (and whether it has frames / colours-only
+// records) on every frame; without this each ask re-read the whole pack
+// (up to 4 MiB) and re-split every record. Keyed by the file's stamp, so
+// installs, builds and palette saves are picked up automatically.
+struct PackState {
+    bool checked = false;
+    bool exists = false;
+    bool valid = false;
+    bool colours_only = false;
+    FileStamp stamp{};
+    MfSkinPack pack;
+    SplitPack split;
+    bool split_ok = false;
+};
+
+PackState g_pack_states[kTargetCount];
+
+void invalidate_pack_cache(int target) {
+    if (target < 0 || target >= kTargetCount) return;
+    g_pack_states[target].checked = false;
+}
+
+const PackState& refreshed_pack_state(int target) {
+    PackState& state = g_pack_states[target];
+    const auto path = pack_path(target);
+    const FileStamp stamp = file_stamp(path);
+    if (state.checked && state.exists == stamp.exists &&
+        (!stamp.exists || stamp == state.stamp))
+        return state;
+    state = PackState{};
+    state.checked = true;
+    state.exists = stamp.exists;
+    state.stamp = stamp;
+    if (!stamp.exists) return state;
     std::string bytes;
-    SplitPack pack;
-    if (!read_file(path, bytes) || !split_pack(bytes, pack) || pack.has_frames)
-        return false;
-    for (const auto& r : pack.records)
-        if (!(r.first & 0x80000000u)) return false;
-    return !pack.records.empty();
+    if (!read_file(path, bytes)) return state;
+    state.valid = state.pack.load(bytes) && !state.pack.empty();
+    state.split_ok = split_pack(bytes, state.split);
+    if (state.split_ok && !state.split.has_frames &&
+        !state.split.records.empty()) {
+        state.colours_only = true;
+        for (const auto& r : state.split.records)
+            if (!(r.first & 0x80000000u)) state.colours_only = false;
+    }
+    return state;
+}
+
+int pack_status(char* out, size_t cap, int target) {
+    if (!out || cap == 0) return 0;
+    const char* name = pack_name(target);
+    const PackState& state = refreshed_pack_state(target);
+    if (!state.exists) {
+        if (target == kTargetSaX)
+            std::snprintf(out, cap, sax_cartridge_look() ? "Cartridge Samus in SA-X colours (no %s)"
+                                                         : "Vanilla SA-X sprite (no %s)", name);
+        else
+            std::snprintf(out, cap, "Cartridge sprites (no %s)", name);
+        return 0;
+    }
+    if (!state.valid) {
+        std::snprintf(out, cap, "%s could not be read (using the cartridge sprites)", name);
+        return 0;
+    }
+    if (state.colours_only) {
+        std::snprintf(out, cap, "%s · suit colours only", name);
+        return 1;
+    }
+    std::snprintf(out, cap, "%s · %s · %dx · %.0f KB", name,
+                  state.pack.has_frames() ? "full-body" : "tile atlas",
+                  state.pack.scale(),
+                  static_cast<double>(state.stamp.size) / 1024.0);
+    return 1;
 }
 
 void default_bank(int bank, std::uint16_t out[16]) {
@@ -1006,7 +1099,7 @@ void default_bank(int bank, std::uint16_t out[16]) {
     }
 }
 
-MfSkinPack load_pack(int target);
+const MfSkinPack& load_pack(int target);
 
 // The suit banks the page edits: Samus's four, or the SA-X's own one (the
 // Samus-layout SA-X bank its full-body art or cartridge Samus look is drawn
@@ -1035,11 +1128,10 @@ int palette_get_cb(void*, int page_bank, std::uint16_t out[16]) {
     const int bank = suit_of(page_bank);
     if (bank < 0 || !out) return 0;
     default_bank(bank, out);
-    std::string bytes;
-    SplitPack pack;
-    if (read_file(pack_path(), bytes) && split_pack(bytes, pack)) {
-        const auto it = pack.records.find(0x80000000u | kSuitBanks[bank]);
-        if (it != pack.records.end())
+    const PackState& state = refreshed_pack_state(g_target);
+    if (state.split_ok) {
+        const auto it = state.split.records.find(0x80000000u | kSuitBanks[bank]);
+        if (it != state.split.records.end())
             for (int i = 0; i < 16; ++i) out[i] = rd16(it->second, i * 2u) & 0x7fff;
     }
     return 1;
@@ -1086,6 +1178,7 @@ int palette_save_cb(void*, const std::uint16_t* banks, char* status, size_t cap)
             backup_existing_pack();
             std::filesystem::remove(path, ec);
         }
+        invalidate_pack_cache(g_target);
         say("Saved. All suits use the cartridge colours.");
         return 1;
     }
@@ -1124,6 +1217,7 @@ int palette_save_cb(void*, const std::uint16_t* banks, char* status, size_t cap)
         say(("Could not replace " + name + ".").c_str());
         return 0;
     }
+    invalidate_pack_cache(g_target);
     say(("Saved to " + name + ". The colours apply on the next PLAY.").c_str());
     return 1;
 }
@@ -1172,10 +1266,13 @@ const char* pose_name_cb(void*, int pose) {
 
 const std::string& cached_rom(const char* rom_path) {
     static std::string rom_cache_path;
+    static FileStamp rom_stamp;
     static std::string rom;
-    if (rom_cache_path != rom_path) {
+    const FileStamp stamp = file_stamp(rom_path);
+    if (rom_cache_path != rom_path || stamp != rom_stamp) {
         rom.clear();
         rom_cache_path = rom_path;
+        rom_stamp = stamp;
         std::ifstream f(rom_path, std::ios::binary | std::ios::ate);
         const std::streamoff size = f ? static_cast<std::streamoff>(f.tellg()) : -1;
         if (size > 0 && size <= 32 * 1024 * 1024) {
@@ -1271,11 +1368,8 @@ struct PoseCanvas {
     }
 };
 
-MfSkinPack load_pack(int target) {
-    MfSkinPack pack;
-    std::string bytes;
-    if (read_file(pack_path(target), bytes)) pack.load(bytes);
-    return pack;
+const MfSkinPack& load_pack(int target) {
+    return refreshed_pack_state(target).pack;
 }
 
 // Draws a pose as palette indices, cropped to the sprite. A full-body pack's
@@ -1291,7 +1385,7 @@ int render_pose(const char* rom_path, int pose, unsigned char* out, size_t cap,
     if (!in_rom(p.body_oam, 2) || static_cast<std::uint8_t>(rom[p.body_oam]) == 0 ||
         static_cast<std::uint8_t>(rom[p.body_oam]) > 32)
         return 0;
-    const MfSkinPack pack = load_pack(kTargetSamus);
+    const MfSkinPack& pack = load_pack(kTargetSamus);
     MfSkinPack::ResolvedFrame full{};
     const bool has_full = pack.has_frames() &&
                           pack.find_frame(p.body_oam, full, p.body_gfx, p.legs_gfx) &&
@@ -1343,7 +1437,7 @@ int render_sax_pose(const char* rom_path, int pose, unsigned char* out, size_t c
     const std::string& rom = cached_rom(rom_path);
     const SaxPose& p = kSaxPoses[pose];
     if (p.gfx < 2 || p.oam + 2 > rom.size()) return 0;
-    const MfSkinPack pack = load_pack(kTargetSaX);
+    const MfSkinPack& pack = load_pack(kTargetSaX);
     MfSkinPack::ResolvedFrame full{};
     if (mf_sax_resolve_frame(pack, p.oam, p.gfx, false, full) && full.pixels_4bpp &&
         full.width && full.height) {
@@ -1417,6 +1511,7 @@ int look_get_cb(void*) { return sax_cartridge_look() ? 1 : 0; }
 void look_set_cb(void*, int on) {
     launcher_ini_kv_write(config_path().string().c_str(), "MetroidFusion", kSaxLookKey,
                           on ? "1" : "0");
+    prime_sax_look_cache(on != 0);
     sprites_provider().palette_count = bank_count();
 }
 
