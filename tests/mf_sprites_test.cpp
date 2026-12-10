@@ -1,3 +1,4 @@
+#include "mf_music.h"
 #include "mf_sprites.h"
 #include "recomp_launcher.h"
 
@@ -244,6 +245,54 @@ int main(int argc, char** argv) {
     const char* full = std::getenv("MF_TEST_FULL_PACK");
     if (!failed && full && full[0]) failed = check_full_pack(p, pack, full, rom);
     if (!failed) failed = check_sax_target(p, pack.parent_path(), full, rom);
+
+    if (!failed) {
+        // Per-track trim persists in music.ini ([MusicTrim]) across a reload.
+        const auto ini = exe.parent_path() / "music.ini";
+        const bool ini_existed = std::filesystem::exists(ini, ec);
+        mf_music_set_track_trim(74, 55, 1200, 45000);
+        int volume = 0, loop_start = 0, loop_end = 0;
+        mf_music_track_trim(74, &volume, &loop_start, &loop_end);
+        mf_music_reload();
+        mf_music_track_trim(74, &volume, &loop_start, &loop_end);
+        std::printf("trim vol=%d loop=%d-%d\n", volume, loop_start, loop_end);
+        if (volume != 55 || loop_start != 1200 || loop_end != 45000) failed = 1;
+        mf_music_set_track_trim(74, 100, 0, 0);
+        if (!ini_existed) std::filesystem::remove(ini, ec);
+    }
+
+    if (!failed && rom && rom[0] && p->save_preview_sheet) {
+        char sheet_msg[256] = {};
+        const int ok = p->save_preview_sheet(p->ctx, rom, sheet_msg,
+                                             sizeof(sheet_msg));
+        const auto sheet = exe.parent_path() / "samus_preview.bmp";
+        const auto sheet_size = std::filesystem::file_size(sheet, ec);
+        std::printf("preview sheet=%d bytes=%llu (%s)\n", ok,
+                    static_cast<unsigned long long>(ec ? 0 : sheet_size),
+                    sheet_msg);
+        if (!ok || ec || sheet_size <= 54) failed = 1;
+        std::filesystem::remove(sheet, ec);
+        if (p->save_preview_sheet(p->ctx, nullptr, sheet_msg,
+                                  sizeof(sheet_msg)) != 0)
+            failed = 1;
+    }
+
+    if (!failed && rom && rom[0] && p->import_reference) {
+        const char* refdir = std::getenv("MF_TEST_REFERENCE_DIR");
+        if (refdir && refdir[0]) {
+            char import_msg[256] = {};
+            const int ok = p->import_reference(p->ctx, refdir, rom, import_msg,
+                                               sizeof(import_msg));
+            const auto pack_size = std::filesystem::file_size(pack, ec);
+            char status_msg[256] = {};
+            const int st = p->status(p->ctx, status_msg, sizeof(status_msg));
+            std::printf("reference import=%d bytes=%llu status=%d (%s / %s)\n",
+                        ok, static_cast<unsigned long long>(ec ? 0 : pack_size),
+                        st, import_msg, status_msg);
+            if (!ok || ec || pack_size < 100000 || st != 1) failed = 1;
+            if (!std::getenv("MF_TEST_KEEP")) std::filesystem::remove(pack, ec);
+        }
+    }
 
     if (std::getenv("MF_TEST_KEEP")) return failed ? 1 : 0;
     std::filesystem::remove_all(dir, ec);

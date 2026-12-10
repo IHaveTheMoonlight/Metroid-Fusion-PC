@@ -152,6 +152,9 @@ int main(int argc, char** argv) {
                        mf_zoom_ui_set(key, value)
                    ? 1 : 0;
     };
+    options.ui_get_text = [](const char* key, char* buf, std::size_t len) {
+        return mf_audio_levels_ui_get_text(key, buf, len);
+    };
     options.ui_enabled = [](const char* key) {
         return mf_audio_levels_ui_enabled(key) && mf_tracker_ui_enabled(key) &&
                        mf_extras_ui_enabled(key) && mf_difficulty_ui_enabled(key) &&

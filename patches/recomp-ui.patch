@@ -1,5 +1,5 @@
 diff --git a/src/common/backends/imgui/launcher_imgui.cpp b/src/common/backends/imgui/launcher_imgui.cpp
-index b041502..d884848 100644
+index b041502..e8c6292 100644
 --- a/src/common/backends/imgui/launcher_imgui.cpp
 +++ b/src/common/backends/imgui/launcher_imgui.cpp
 @@ -28,6 +28,17 @@
@@ -952,7 +952,7 @@ index b041502..d884848 100644
  
      // Pad-mode selector: only when the game supports pad modes AND the mode
      // is user-selectable (not locked to a single mode).
-@@ -3424,10 +4084,1017 @@ void draw_controllers_row(LauncherModel* m, const LauncherTheme& th) {
+@@ -3424,10 +4084,1050 @@ void draw_controllers_row(LauncherModel* m, const LauncherTheme& th) {
      }
  }
  
@@ -1420,6 +1420,39 @@ index b041502..d884848 100644
 +                      "Pack removed (backup saved as samus.mfs.bak).");
 +    }
 +    ImGui::EndDisabled();
++    if (m->sprites->save_preview_sheet) {
++        ImGui::SameLine(0, px(8));
++        if (ImGui::Button(ui_text("Save preview sheet"), ImVec2(px(170), px(30)))) {
++            const char* rom = launcher_model_effective_rom_path(m);
++            m->sprites->save_preview_sheet(m->sprites->ctx, rom ? rom : "",
++                                           g_sprite_pack_msg,
++                                           sizeof(g_sprite_pack_msg));
++        }
++        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
++            ImGui::SetTooltip("%s", ui_text(
++                "Save a picture of the preview poses next to the EXE."));
++    }
++    if (m->sprites->import_reference) {
++        ImGui::SameLine(0, px(8));
++        if (ImGui::Button(ui_text("Import reference sheets..."),
++                          ImVec2(px(200), px(30)))) {
++            const char* rom = launcher_model_effective_rom_path(m);
++            const std::string rom_path = rom ? rom : "";
++            ui_pick_folder(m, "Select a samus_sprites folder",
++                           [m, rom_path](const char* path) {
++                               if (!path) return;
++                               m->sprites->import_reference(
++                                   m->sprites->ctx, path, rom_path.c_str(),
++                                   g_sprite_pack_msg,
++                                   sizeof(g_sprite_pack_msg));
++                               g_sprite_reload = true;
++                           });
++        }
++        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
++            ImGui::SetTooltip("%s", ui_text(
++                "Build a pack from a samus_sprites folder (clean per-frame "
++                "sheets)."));
++    }
 +    if (g_sprite_pack_msg[0]) {
 +        ImGui::Dummy(ImVec2(0, px(2)));
 +        ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x);
@@ -1970,7 +2003,7 @@ index b041502..d884848 100644
  // The dashboard COMPOSES whichever panels this game's SystemProfile lists in
  // panels_dashboard — it does not hardcode a fixed set. GAME is always
  // present; the side column stacks CONTROLLERS plus any optional modules
-@@ -3563,6 +5230,8 @@ void draw_dashboard(LauncherModel* m, const LauncherTheme& th, int logical_w) {
+@@ -3563,6 +5263,8 @@ void draw_dashboard(LauncherModel* m, const LauncherTheme& th, int logical_w) {
          if (ident_p) { ImGui::Spacing(); ident_p->draw(m, &th); }
          if (save_p) { ImGui::Spacing(); save_p->draw(m, &th); }
      }
@@ -1979,7 +2012,7 @@ index b041502..d884848 100644
  }
  
  // Trim a path from the LEFT to fit max_w, prefixing "…" so the meaningful tail
-@@ -3582,7 +5251,8 @@ static const char* elide_left(const char* s, float max_w, char* out, size_t cap)
+@@ -3582,7 +5284,8 @@ static const char* elide_left(const char* s, float max_w, char* out, size_t cap)
  
  static bool has_display_aspect_row(const LauncherModel* m) {
      return m && ((m->aspect_labels && m->num_aspect_labels > 0) ||
@@ -1989,7 +2022,7 @@ index b041502..d884848 100644
  }
  
  static void draw_aspect_row(LauncherModel* m, const LauncherTheme& th) {
-@@ -3603,8 +5273,8 @@ static void draw_aspect_row(LauncherModel* m, const LauncherTheme& th) {
+@@ -3603,8 +5306,8 @@ static void draw_aspect_row(LauncherModel* m, const LauncherTheme& th) {
                          : "Aspect ratio",
                      th, ctrl_w);
      ImGui::PushID("aspect_ratio");
@@ -2000,7 +2033,7 @@ index b041502..d884848 100644
      if (m->aspect_experimental) {
          ImGui::SameLine(0, px(8));
          ImGui::AlignTextToFramePadding();
-@@ -3899,7 +5569,7 @@ void draw_display_controls(LauncherModel* m, const LauncherTheme& th) {
+@@ -3899,7 +5602,7 @@ void draw_display_controls(LauncherModel* m, const LauncherTheme& th) {
      }
  
      if (m->has_supersampling) {
@@ -2009,7 +2042,7 @@ index b041502..d884848 100644
          ImGui::PushID("supersampling");
          if (ImGui::Button(ui_text(launcher_model_supersampling_label(m)), ImVec2(px(SETTINGS_CTRL_W), px(30))))
              launcher_model_cycle_supersampling(m);
-@@ -3907,7 +5577,7 @@ void draw_display_controls(LauncherModel* m, const LauncherTheme& th) {
+@@ -3907,7 +5610,7 @@ void draw_display_controls(LauncherModel* m, const LauncherTheme& th) {
          if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
              ImGui::SetTooltip(
                  "Internal-resolution SSAA.\n"
@@ -2018,7 +2051,7 @@ index b041502..d884848 100644
                  "Netplay (OpenGL): present quality via GPU FBO;\n"
                  "CPU VRAM authority stays at 1x for snaps/digests.");
          }
-@@ -4058,7 +5728,7 @@ void draw_display_controls(LauncherModel* m, const LauncherTheme& th) {
+@@ -4058,7 +5761,7 @@ void draw_display_controls(LauncherModel* m, const LauncherTheme& th) {
      // Frame interpolation is only meaningful under OpenGL (Software has no
      // interpolation pass); Presentation target only matters once frame
      // interpolation is actually on.
@@ -2027,7 +2060,7 @@ index b041502..d884848 100644
          row_label_right("Frame interpolation", th, cb);
          bool fi = m->s.frame_interp != 0;
          if (ImGui::Checkbox("##fi", &fi)) launcher_model_toggle_frame_interp(m);
-@@ -4221,6 +5891,20 @@ void draw_audio_controls(LauncherModel* m, const LauncherTheme& th) {
+@@ -4221,6 +5924,20 @@ void draw_audio_controls(LauncherModel* m, const LauncherTheme& th) {
      row_label_right("Volume", th, px(SETTINGS_CTRL_W));
      int dv = 0; stepper("vol", m->s.volume, "%", &dv, px(SETTINGS_CTRL_W));
      if (dv) launcher_model_volume_delta(m, dv);
@@ -2048,7 +2081,7 @@ index b041502..d884848 100644
  
      // Output-device pick (host-enumerated names; N64/RT64 hosts) — "(system
      // default)" first, committing "" so an unplugged device degrades sanely.
-@@ -4978,12 +6662,12 @@ void draw_assist_binding_editor(LauncherModel* m, const LauncherTheme& th,
+@@ -4978,12 +6695,12 @@ void draw_assist_binding_editor(LauncherModel* m, const LauncherTheme& th,
      if (m->assist_binding_count <= 0 || !m->assist_binding_labels)
          return;
      ImGui::PushStyleColor(ImGuiCol_Text, col(th.accent2));
@@ -2063,7 +2096,7 @@ index b041502..d884848 100644
              : "Press a controller button or chord.");
      const bool pad_col = assist_pad_column_available(m);
      if (ImGui::BeginTable(table_id, pad_col ? 3 : 2,
-@@ -5039,34 +6723,38 @@ void draw_assist_binding_editor(LauncherModel* m, const LauncherTheme& th,
+@@ -5039,34 +6756,38 @@ void draw_assist_binding_editor(LauncherModel* m, const LauncherTheme& th,
      if (pad_col) draw_assist_pad_chord_hint(m, th);
      else         draw_assist_pad_unavailable_hint(m, th);
      if (show_reset && ImGui::Button(m->has_assist_tools
@@ -2111,7 +2144,7 @@ index b041502..d884848 100644
          ImGui::TableHeadersRow();
          for (int action = 0; action < m->assist_binding_count; ++action) {
              ImGui::PushID(action);
-@@ -5075,35 +6763,21 @@ void draw_controller_assist_shortcuts(LauncherModel* m,
+@@ -5075,35 +6796,21 @@ void draw_controller_assist_shortcuts(LauncherModel* m,
              ImGui::AlignTextToFramePadding();
              ImGui::TextUnformatted(m->assist_binding_labels[action]);
              ImGui::TableSetColumnIndex(1);
@@ -2157,7 +2190,7 @@ index b041502..d884848 100644
          ImGui::TextColored(col(th.warn), "Listening... (Esc cancels, Backspace unbinds)");
  }
  
-@@ -5112,9 +6786,9 @@ void draw_assist_tools(LauncherModel* m, const LauncherTheme& th) {
+@@ -5112,9 +6819,9 @@ void draw_assist_tools(LauncherModel* m, const LauncherTheme& th) {
          end_panel();
          return;
      }
@@ -2169,7 +2202,7 @@ index b041502..d884848 100644
          m->s.assist_tools = enabled ? 1 : 0;
      ImGui::Dummy(ImVec2(0, px(6)));
      ImGui::PushStyleColor(ImGuiCol_Text, col(th.text_muted));
-@@ -5144,7 +6818,25 @@ void draw_assist_tools(LauncherModel* m, const LauncherTheme& th) {
+@@ -5144,7 +6851,25 @@ void draw_assist_tools(LauncherModel* m, const LauncherTheme& th) {
                               m->assist_fast_forward_max, "%dx"))
              m->s.assist_fast_forward_multiplier = speed;
      }
@@ -2196,7 +2229,7 @@ index b041502..d884848 100644
          ImGui::Dummy(ImVec2(0, px(8)));
          draw_assist_binding_editor(m, th, "assist_binds", 0, true);
      }
-@@ -5193,6 +6885,7 @@ static void bind_row_label(const char* label, const ImVec4& colour,
+@@ -5193,6 +6918,7 @@ static void bind_row_label(const char* label, const ImVec4& colour,
  void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
      const int p = m->cfg_player;
      const SystemProfile* cfg_prof = (const SystemProfile*)m->profile;
@@ -2204,7 +2237,7 @@ index b041502..d884848 100644
      const bool cfg_psx = cfg_prof && cfg_prof->id && !strcmp(cfg_prof->id, "psx");
      const bool cfg_snes = cfg_prof && cfg_prof->id && !strcmp(cfg_prof->id, "snes");
      const bool cfg_n64 = cfg_prof && cfg_prof->id && !strcmp(cfg_prof->id, "n64");
-@@ -5980,7 +7673,7 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
+@@ -5980,7 +7706,7 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
          // controller changes every label on the page. Refreshing is a pure
          // read of whatever is on disk, so it is correct for every console and
          // there is no longer a case to special-case.
@@ -2213,7 +2246,7 @@ index b041502..d884848 100644
  
          // A pad-bind console (Genesis) offers a KEY chip AND a GAMEPAD chip per
          // row — the legacy launcher's "Set key" / "Set pad" pair. Otherwise the
-@@ -6000,13 +7693,20 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
+@@ -6000,13 +7726,20 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
          // Heading uses accent2 so each console's title tints in ITS logo colour
          // (N64 blue; single-accent consoles set accent2 == accent).
          ImGui::PushStyleColor(ImGuiCol_Text, col(th.accent2));
@@ -2236,7 +2269,7 @@ index b041502..d884848 100644
  
          // Label column width is sized to the WIDEST label this system's spec
          // actually uses (e.g. PSX's "Triangle") instead of a constant tuned
-@@ -6075,6 +7775,11 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
+@@ -6075,6 +7808,11 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
                  const int b = vertical
                      ? order[(cell % order_cols) * order_rows + (cell / order_cols)]
                      : cell;
@@ -2248,7 +2281,7 @@ index b041502..d884848 100644
                  ImGui::TableNextColumn();
                  ImGui::PushID(b);
                  bind_row_label(spec.buttons[b].label, col(th.text_muted),
-@@ -6300,6 +8005,11 @@ bool np_connected(LauncherModel* m) {
+@@ -6300,6 +8038,11 @@ bool np_connected(LauncherModel* m) {
      return np && np->connected && np->connected(np->ctx);
  }
  
@@ -2260,7 +2293,7 @@ index b041502..d884848 100644
  bool np_valid_port(const char* text) {
      if (!text || !text[0]) return false;
      unsigned value = 0;
-@@ -6311,7 +8021,12 @@ bool np_valid_port(const char* text) {
+@@ -6311,7 +8054,12 @@ bool np_valid_port(const char* text) {
      return value != 0;
  }
  
@@ -2274,7 +2307,7 @@ index b041502..d884848 100644
      if (launcher_udp_prepare_guest_bind(out, cap) != 0) {
          if (status && status_cap)
              std::snprintf(status, status_cap, "No free UDP port near 7778. Try again.");
-@@ -6569,9 +8284,9 @@ static bool np_name_refused(LauncherModel* m, const char* name) {
+@@ -6569,9 +8317,9 @@ static bool np_name_refused(LauncherModel* m, const char* name) {
  /* Signing in is optional, and this draws the whole of it.
   *
   * A build with no account callbacks, a lobby server whose operator never set
@@ -2286,7 +2319,7 @@ index b041502..d884848 100644
   * a lesser state here -- it is the original one.
   *
   * Returns true when the player is signed in, which is what decides whether the
-@@ -6580,7 +8295,7 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
+@@ -6580,7 +8328,7 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
      const auto* np = np_cb(m);
      if (!np || !np->account_state || !np->account_available) return false;
      /* The server answers 503 to a login start when its operator has not
@@ -2295,7 +2328,7 @@ index b041502..d884848 100644
       * offering none. */
      if (!np->account_available(np->ctx)) return false;
  
-@@ -6596,7 +8311,7 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
+@@ -6596,7 +8344,7 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
          ImGui::SameLine(0, px(6));
          ImGui::TextColored(col(th.good), "%s", disp);
          if (uname && uname[0]) {
@@ -2304,7 +2337,7 @@ index b041502..d884848 100644
               * tells two players with the same name apart. */
              ImGui::SameLine(0, px(6));
              ImGui::TextColored(col(th.text_muted), "@%s", uname);
-@@ -6606,7 +8321,7 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
+@@ -6606,7 +8354,7 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
              m->netplay_name_error[0] = '\0';
          }
      } else if (st == RECOMP_LAUNCHER_ACCOUNT_WAITING) {
@@ -2313,7 +2346,7 @@ index b041502..d884848 100644
          ImGui::PushTextWrapPos(px(360));
          ImGui::TextColored(col(th.text_muted),
                             "Finish signing in on the page that opened in your "
-@@ -6615,10 +8330,10 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
+@@ -6615,10 +8363,10 @@ static bool draw_account_section(LauncherModel* m, const LauncherTheme& th) {
      } else {
          ImGui::PushTextWrapPos(px(360));
          ImGui::TextColored(col(th.text_muted),
@@ -2326,7 +2359,7 @@ index b041502..d884848 100644
              np->account_login_begin) {
              if (np->account_login_begin(np->ctx) != 0) {
                  const char* e = np->account_error ? np->account_error(np->ctx) : nullptr;
-@@ -6825,22 +8540,10 @@ static int np_lobby_max_peer_rtt_ms(LauncherModel* m,
+@@ -6825,22 +8573,10 @@ static int np_lobby_max_peer_rtt_ms(LauncherModel* m,
      return max_rtt;
  }
  
@@ -2350,7 +2383,7 @@ index b041502..d884848 100644
      m->netplay_host_max_players = n;
      return n;
  }
-@@ -6938,7 +8641,7 @@ void draw_netplay_automatch_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -6938,7 +8674,7 @@ void draw_netplay_automatch_modal(LauncherModel* m, const LauncherTheme& th) {
          if (have) {
              np_draw_country_flag(th, f.country);
              ImGui::TextUnformatted(f.handle[0] ? f.handle : "Opponent");
@@ -2359,7 +2392,7 @@ index b041502..d884848 100644
               * disambiguator, which is the whole reason it is carried. */
              if (f.username[0])
                  ImGui::TextColored(col(th.text_muted), "@%s", f.username);
-@@ -7195,14 +8898,14 @@ void draw_netplay_direct_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7195,14 +8931,14 @@ void draw_netplay_direct_modal(LauncherModel* m, const LauncherTheme& th) {
                  std::snprintf(lobby_id, sizeof(lobby_id), "lan:%s:%s",
                                m->netplay_direct_ip[0] ? m->netplay_direct_ip : "127.0.0.1",
                                m->netplay_direct_port[0] ? m->netplay_direct_port : "7777");
@@ -2376,7 +2409,7 @@ index b041502..d884848 100644
                      m->netplay_status[0] = '\0';
                      m->netplay_direct_modal_open = false;
                      ImGui::CloseCurrentPopup();
-@@ -7286,6 +8989,7 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7286,6 +9022,7 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
          }
          ImGui::Spacing();
          const RecompLauncherCNetplayCallbacks* np_cb_host = np_cb(m);
@@ -2384,7 +2417,7 @@ index b041502..d884848 100644
          const bool link_supported =
              np_cb_host && np_cb_host->link_lobby_supported &&
              np_cb_host->link_lobby_supported(np_cb_host->ctx);
-@@ -7327,9 +9031,7 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7327,9 +9064,7 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
              ImGui::Spacing();
          }
          {
@@ -2395,7 +2428,7 @@ index b041502..d884848 100644
              const bool game_locked = sync_max <= 2 || link_supported;
              const int max_players = np_clamp_host_max_players(m);
              ImGui::TextColored(col(th.text_muted), "Max Players");
-@@ -7393,7 +9095,10 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7393,7 +9128,10 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
          /* Advertised IP/Port: which NIC + port peers should use for LAN RTT /
           * Direct IP. Online still STUNs for a public endpoint; this pick is the
           * preferred LAN advertise / bind address. */
@@ -2407,7 +2440,7 @@ index b041502..d884848 100644
              ImGui::TableSetupColumn("ip", ImGuiTableColumnFlags_WidthFixed, px(300));
              ImGui::TableSetupColumn("port", ImGuiTableColumnFlags_WidthFixed, px(120));
              ImGui::TableNextRow();
-@@ -7448,11 +9153,13 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7448,11 +9186,13 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
                  np_save_network_settings(m);
              ImGui::EndTable();
          }
@@ -2426,7 +2459,7 @@ index b041502..d884848 100644
          ImGui::Spacing();
          if (ImGui::Button("Cancel", ImVec2(px(120), 0))) {
              host_create_status[0] = '\0';
-@@ -7461,10 +9168,10 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7461,10 +9201,10 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
          }
          ImGui::SameLine();
          const bool can_create =
@@ -2441,7 +2474,7 @@ index b041502..d884848 100644
              launcher_model_netplay_disc_ok(m);
          ImGui::BeginDisabled(!can_create);
          if (ImGui::Button("Create Lobby", ImVec2(px(150), 0))) {
-@@ -7488,7 +9195,7 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7488,7 +9228,7 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
                  /* Online create needs the lobby WebSocket. LAN/Direct IP only
                   * publishes the local registry — do not connect or advertise
                   * there, or the same room would appear twice in the list. */
@@ -2450,7 +2483,7 @@ index b041502..d884848 100644
                      np_connect_and_list(m);
                  /* Selected NIC:port is the advertised / preferred bind address
                   * for both LAN-only and online (online may bump the port). */
-@@ -7502,7 +9209,9 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7502,7 +9242,9 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
                   * the preferred port is busy. */
                  const int want_port = launcher_endpoint_port(endpoint);
                  bool port_ok = true;
@@ -2461,7 +2494,7 @@ index b041502..d884848 100644
                      if (!launcher_udp_port_available(want_port)) {
                          std::snprintf(host_create_status, sizeof(host_create_status),
                                        "Port %s is already in use. Choose a "
-@@ -7549,21 +9258,24 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7549,21 +9291,24 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
                                            : "No free UDP port near %s. Try again.",
                                        port_label);
                      } else if (rc != 0) {
@@ -2496,7 +2529,7 @@ index b041502..d884848 100644
                          m->netplay_lobby_max_slots = max_slots;
                          host_create_status[0] = '\0';
                          /* LAN/Direct IP is a local room (file registry). Online
-@@ -7592,6 +9304,10 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7592,6 +9337,10 @@ void draw_netplay_host_modal(LauncherModel* m, const LauncherTheme& th) {
  }
  
  void draw_netplay_password_modal(LauncherModel* m, const LauncherTheme& th) {
@@ -2507,7 +2540,7 @@ index b041502..d884848 100644
      if (m->netplay_password_modal_open) ImGui::OpenPopup("Join Lobby");
      ImVec2 center = ImGui::GetMainViewport()->GetCenter();
      ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-@@ -7613,7 +9329,7 @@ void draw_netplay_password_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7613,7 +9362,7 @@ void draw_netplay_password_modal(LauncherModel* m, const LauncherTheme& th) {
              if (np && np->list_get && np->join &&
                  np->list_get(np->ctx, m->netplay_selected_lobby, &row)) {
                  char guest_bind[64];
@@ -2516,7 +2549,7 @@ index b041502..d884848 100644
                                            m->netplay_status, sizeof(m->netplay_status))) {
                  int rc = np->join(np->ctx, row.lobby_id, m->netplay_password, guest_bind);
                  if (rc == 0) {
-@@ -7628,7 +9344,7 @@ void draw_netplay_password_modal(LauncherModel* m, const LauncherTheme& th) {
+@@ -7628,7 +9377,7 @@ void draw_netplay_password_modal(LauncherModel* m, const LauncherTheme& th) {
                          m->netplay_host_endpoint[0] = '\0';
                      }
                      m->netplay_lobby_max_slots =
@@ -2525,7 +2558,7 @@ index b041502..d884848 100644
                      m->netplay_password_modal_open = false;
                      m->netplay_status[0] = '\0';
                      ImGui::CloseCurrentPopup();
-@@ -8285,7 +10001,7 @@ static void np_lobby_snapshot(LauncherModel* m,
+@@ -8285,7 +10034,7 @@ static void np_lobby_snapshot(LauncherModel* m,
      if (max_slots < 2)
          max_slots = m->netplay_lobby_max_slots > 0
                          ? m->netplay_lobby_max_slots
@@ -2534,7 +2567,7 @@ index b041502..d884848 100644
      if (max_slots < 2) max_slots = 2;
      if (max_slots > RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS)
          max_slots = RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS;
-@@ -9701,8 +11417,9 @@ static void draw_lobby_footer(LauncherModel* m, const LauncherTheme& th,
+@@ -9701,8 +11450,9 @@ static void draw_lobby_footer(LauncherModel* m, const LauncherTheme& th,
              s.seated_players < 2
                  ? "Waiting for another player to join"
                  : (s.peers_not_ready > 0
@@ -2546,7 +2579,7 @@ index b041502..d884848 100644
                         : nullptr);
          ImGui::SetCursorScreenPos(ImVec2(origin.x + fullw - play_w, cta_y));
          if (neon_cta("##lobby_play", ui_text("PLAY"), ImVec2(play_w, play_h),
-@@ -9737,10 +11454,19 @@ void np_join_selected(LauncherModel* m) {
+@@ -9737,10 +11487,19 @@ void np_join_selected(LauncherModel* m) {
      }
      if (row.has_password) {
          m->netplay_password[0] = '\0';
@@ -2567,7 +2600,7 @@ index b041502..d884848 100644
                                     m->netplay_status, sizeof(m->netplay_status)))
              return;
          const int rc = np->join(np->ctx, row.lobby_id, "", guest_bind);
-@@ -9754,7 +11480,7 @@ void np_join_selected(LauncherModel* m) {
+@@ -9754,7 +11513,7 @@ void np_join_selected(LauncherModel* m) {
                  m->netplay_host_endpoint[0] = '\0';
              }
              m->netplay_lobby_max_slots =
@@ -2576,7 +2609,7 @@ index b041502..d884848 100644
          } else if (rc == -3) {
              std::snprintf(m->netplay_status, sizeof(m->netplay_status),
                            "No LAN/Direct IP lobby at that address. If the host "
-@@ -9848,14 +11574,14 @@ static void draw_netplay_online_panel(LauncherModel* m, const LauncherTheme& th,
+@@ -9848,14 +11607,14 @@ static void draw_netplay_online_panel(LauncherModel* m, const LauncherTheme& th,
   * page used to show both to everyone and let them work it out.
   *
   * Signing in belongs on THIS side of the fork: it is only needed for online
@@ -2594,7 +2627,7 @@ index b041502..d884848 100644
   * the players-online panel and every chat line, because the server publishes
   * it rather than trusting whatever the client sent. On LAN there is no
   * account and no server, so it is the locally typed player name.
-@@ -9921,11 +11647,19 @@ static bool np_mode_card(const LauncherTheme& th, const char* id, const char* ti
+@@ -9921,11 +11680,19 @@ static bool np_mode_card(const LauncherTheme& th, const char* id, const char* ti
      ImDrawList* dl = ImGui::GetWindowDrawList();
      const bool pressed = ImGui::InvisibleButton("##card", ImVec2(w, h));
      const bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused();
@@ -2619,7 +2652,7 @@ index b041502..d884848 100644
      ImGui::SetCursorScreenPos(ImVec2(p.x + px(20), p.y + px(18)));
      ImGui::PushStyleColor(ImGuiCol_Text, col(accent ? th.accent2 : th.text));
      ImGui::PushFont(nullptr);
-@@ -9975,14 +11709,16 @@ void draw_netplay_mode_page(LauncherModel* m, const LauncherTheme& th) {
+@@ -9975,14 +11742,16 @@ void draw_netplay_mode_page(LauncherModel* m, const LauncherTheme& th) {
      ImGui::Dummy(ImVec2(0, px(18)));
  
      const ImVec2 row = ImGui::GetCursorScreenPos();
@@ -2638,7 +2671,7 @@ index b041502..d884848 100644
      const bool offered = np_account_offered(m);
      const auto* npa = np_cb(m);
      const int acct = (npa && npa->account_state) ? npa->account_state(npa->ctx)
-@@ -9992,7 +11728,7 @@ void draw_netplay_mode_page(LauncherModel* m, const LauncherTheme& th) {
+@@ -9992,7 +11761,7 @@ void draw_netplay_mode_page(LauncherModel* m, const LauncherTheme& th) {
       *
       * The pump above redeems a stored netplay_secret in the background, and
       * that takes a round-trip. Clicking during it read as "not signed in" and
@@ -2647,7 +2680,7 @@ index b041502..d884848 100644
       * machine that already had a valid credential and was a moment away from
       * using it. WAITING is exactly "an answer is coming"; GUEST after the
       * pump means there was no secret to redeem, and that needs no wait.
-@@ -10015,7 +11751,7 @@ void draw_netplay_mode_page(LauncherModel* m, const LauncherTheme& th) {
+@@ -10015,7 +11784,7 @@ void draw_netplay_mode_page(LauncherModel* m, const LauncherTheme& th) {
          !offered ? "Find players on the lobby server. This server does not "
                     "offer sign-in, so you will play as a guest."
          : hold_online ? "Checking your saved sign-in\u2026"
@@ -2656,7 +2689,7 @@ index b041502..d884848 100644
            "so your name is yours across sessions.";
  
      ImGui::BeginDisabled(hold_online);
-@@ -10062,7 +11798,7 @@ void draw_netplay_mode_page(LauncherModel* m, const LauncherTheme& th) {
+@@ -10062,7 +11831,7 @@ void draw_netplay_mode_page(LauncherModel* m, const LauncherTheme& th) {
  }
  
  /* The sign-in page. Only ever reached on the way to online play. */
@@ -2665,7 +2698,7 @@ index b041502..d884848 100644
   * out if it drags. Zero means "not waiting". */
  static double s_signin_waiting_since = 0.0;
  
-@@ -10087,7 +11823,7 @@ void draw_netplay_signin_page(LauncherModel* m, const LauncherTheme& th) {
+@@ -10087,7 +11856,7 @@ void draw_netplay_signin_page(LauncherModel* m, const LauncherTheme& th) {
      ImGui::Spacing();
      ImGui::PushTextWrapPos(wrap);
      ImGui::TextColored(col(th.text),
@@ -2674,7 +2707,7 @@ index b041502..d884848 100644
                         "across sessions and devices, on this server and any "
                         "other that uses it.");
      ImGui::Spacing();
-@@ -10106,7 +11842,7 @@ void draw_netplay_signin_page(LauncherModel* m, const LauncherTheme& th) {
+@@ -10106,7 +11875,7 @@ void draw_netplay_signin_page(LauncherModel* m, const LauncherTheme& th) {
          if (s_signin_waiting_since <= 0.0) s_signin_waiting_since = now;
          const bool stalled = now - s_signin_waiting_since > 10.0;
  
@@ -2683,7 +2716,7 @@ index b041502..d884848 100644
          ImGui::PushTextWrapPos(wrap);
          ImGui::TextColored(col(th.text_muted),
                             "Finish signing in on the page that opened in your "
-@@ -10120,7 +11856,7 @@ void draw_netplay_signin_page(LauncherModel* m, const LauncherTheme& th) {
+@@ -10120,7 +11889,7 @@ void draw_netplay_signin_page(LauncherModel* m, const LauncherTheme& th) {
          ImGui::PopTextWrapPos();
          if (stalled) {
              ImGui::Spacing();
@@ -2692,7 +2725,7 @@ index b041502..d884848 100644
                  np && np->account_login_begin) {
                  s_signin_waiting_since = now; /* the new attempt gets its own clock */
                  np->account_login_begin(np->ctx);
-@@ -10129,7 +11865,7 @@ void draw_netplay_signin_page(LauncherModel* m, const LauncherTheme& th) {
+@@ -10129,7 +11898,7 @@ void draw_netplay_signin_page(LauncherModel* m, const LauncherTheme& th) {
      } else {
          /* Not waiting: reset the clock so the next attempt starts fresh. */
          s_signin_waiting_since = 0.0;
@@ -2701,7 +2734,7 @@ index b041502..d884848 100644
              np && np->account_login_begin) {
              np->account_login_begin(np->ctx);
          }
-@@ -10146,7 +11882,7 @@ void draw_netplay_signin_page(LauncherModel* m, const LauncherTheme& th) {
+@@ -10146,7 +11915,7 @@ void draw_netplay_signin_page(LauncherModel* m, const LauncherTheme& th) {
  
      ImGui::Dummy(ImVec2(0, px(20)));
      /* No "continue as guest". Online play means signing in, when this server
@@ -2710,7 +2743,7 @@ index b041502..d884848 100644
       * reaches this page, because the chooser sends it straight through. Back
       * is the way out, and it leads to LAN, which needs no account. */
      if (ImGui::Button("Back", ImVec2(px(120), px(34))))
-@@ -11582,6 +13318,253 @@ const LauncherPanel kPanelRegistry[] = {
+@@ -11582,6 +13351,253 @@ const LauncherPanel kPanelRegistry[] = {
      { nullptr,              LNG_VIEW_DASHBOARD,  0,             nullptr,      nullptr },   // sentinel
  };
  
@@ -2964,7 +2997,7 @@ index b041502..d884848 100644
  // Footer: a fixed-height band with the neon divider pinned to its TOP and the
  // CTA vertically centred inside it. Laid out from an explicit origin (not the
  // running cursor) so it is pixel-identical on every view and the CTA's glow
-@@ -11590,9 +13573,20 @@ const LauncherPanel kPanelRegistry[] = {
+@@ -11590,9 +13606,20 @@ const LauncherPanel kPanelRegistry[] = {
  void draw_footer(LauncherModel* m, const LauncherTheme& th, float footer_h) {
      const ImVec2 origin = ImGui::GetCursorScreenPos();
      const float  fullw  = ImGui::GetContentRegionAvail().x;
@@ -2986,7 +3019,7 @@ index b041502..d884848 100644
      ImGui::GetWindowDrawList()->AddRectFilledMultiColor(
          origin, ImVec2(origin.x + fullw, origin.y + px(1.5f)),
          imcol(th.border, 0.2f), imcol(th.accent2, 0.7f),
-@@ -11604,18 +13598,164 @@ void draw_footer(LauncherModel* m, const LauncherTheme& th, float footer_h) {
+@@ -11604,18 +13631,164 @@ void draw_footer(LauncherModel* m, const LauncherTheme& th, float footer_h) {
      const float cta_y  = band_y + (band_h - play_h) * 0.5f;
  
      const ImVec2 win = ImGui::GetWindowPos();
@@ -3156,7 +3189,7 @@ index b041502..d884848 100644
      if (m->view == LNG_VIEW_LOBBY) {
          draw_lobby_footer(m, th, origin, cta_y, play_h, fullw);
          return;
-@@ -11719,8 +13859,10 @@ void draw_footer(LauncherModel* m, const LauncherTheme& th, float footer_h) {
+@@ -11719,8 +13892,10 @@ void draw_footer(LauncherModel* m, const LauncherTheme& th, float footer_h) {
               * lobby server would advertise the same room twice, once in the
               * file registry and once on the server. */
              m->netplay_lan_only = (m->netplay_mode == 1);
@@ -3169,7 +3202,7 @@ index b041502..d884848 100644
              if (!m->netplay_host_name[0]) {
                  std::snprintf(m->netplay_host_name, sizeof(m->netplay_host_name),
                                "%s's Lobby", np_effective_name(m));
-@@ -11841,28 +13983,238 @@ void draw_footer(LauncherModel* m, const LauncherTheme& th, float footer_h) {
+@@ -11841,28 +14016,238 @@ void draw_footer(LauncherModel* m, const LauncherTheme& th, float footer_h) {
      // submitted item — PLAY's button.
      // Not while the player is typing, and not over an open modal --
      // rui_nav_rehome_to_play() carries the why.
@@ -3417,7 +3450,7 @@ index b041502..d884848 100644
      }
      /* The netplay MODE picker is a fork in the road, not a launch screen: the
       * player is answering "LAN or online?", and a PLAY button there offers to
-@@ -11870,12 +14222,38 @@ void draw_footer(LauncherModel* m, const LauncherTheme& th, float footer_h) {
+@@ -11870,12 +14255,38 @@ void draw_footer(LauncherModel* m, const LauncherTheme& th, float footer_h) {
       * and the most prominent thing on the page. Every other view keeps it. */
      if (m->view == LNG_VIEW_NETPLAY_MODE) return;
  
@@ -3458,7 +3491,7 @@ index b041502..d884848 100644
          /* Prefer mismatch prompt over launch even if can_play races true. */
          if (bios_block)
              launcher_model_bios_play_prompt(m);
-@@ -13019,6 +15397,97 @@ void draw_skip_modal(LauncherModel* m) {
+@@ -13019,6 +15430,97 @@ void draw_skip_modal(LauncherModel* m) {
      }
  }
  
@@ -3556,7 +3589,7 @@ index b041502..d884848 100644
  void draw_restore_defaults_modal(LauncherModel* m) {
      if (m->defaults_modal_open) ImGui::OpenPopup("Restore default settings?");
      ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-@@ -13042,18 +15511,3538 @@ void draw_restore_defaults_modal(LauncherModel* m) {
+@@ -13042,18 +15544,3538 @@ void draw_restore_defaults_modal(LauncherModel* m) {
      }
  }
  
@@ -7096,7 +7129,7 @@ index b041502..d884848 100644
      ImGui::PopStyleColor();
  
      /* The lobby room is a full-screen view keyed to seat state: seated in a
-@@ -13077,13 +19066,41 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13077,13 +19099,41 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
          }
      }
  
@@ -7143,7 +7176,7 @@ index b041502..d884848 100644
      // Header brand mark. Drawn only when the profile ships one: a profile can
      // opt out (empty brand, e.g. N64 which leads with its wordmark), in which
      // case g_brand never loads and the title block starts flush-left with no
-@@ -13091,7 +19108,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13091,7 +19141,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
      // console that ships its OWN (typically wide) wordmark (SystemProfile.brand
      // — the NES pill, the Genesis logo) draws it larger, sized to a target
      // HEIGHT with proportional width so the logo reads clearly.
@@ -7152,7 +7185,7 @@ index b041502..d884848 100644
          const SystemProfile* hprof = (const SystemProfile*)m->profile;
          const bool own_brand = hprof && hprof->brand && hprof->brand[0];
          float brand_w = 44.0f, brand_h = 33.0f;
-@@ -13100,10 +19117,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13100,10 +19150,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
              brand_w = brand_h * (float)g_brand.w / (float)g_brand.h;   // preserve aspect
              if (brand_w > 130.0f) brand_w = 130.0f;                    // sane upper bound
          }
@@ -7164,7 +7197,7 @@ index b041502..d884848 100644
          float fit_h = px(brand_h);
          if (g_brand.h > 0) {
              float s = (px(brand_w) / g_brand.w < px(brand_h) / g_brand.h)
-@@ -13115,18 +19129,83 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13115,18 +19162,83 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
          ImGui::SetCursorPosY(hdr_top);
      }
      ImGui::BeginGroup();
@@ -7260,7 +7293,7 @@ index b041502..d884848 100644
          }
      ImGui::EndGroup();
      {   // right-aligned top-level navigation
-@@ -13139,8 +19218,34 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13139,8 +19251,34 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
              const int count = 1 + (m->mods ? 1 : 0) +
                                (m->has_assist_tools ? 1 : 0) +
                                ((m->credits_text && m->credits_text[0]) ? 1 : 0);
@@ -7296,7 +7329,7 @@ index b041502..d884848 100644
              ImGui::SetCursorPos(ImVec2(right - total, y));
              if (ImGui::Button(ui_text("Settings"), ImVec2(w, px(34))))
                  launcher_model_set_view(m, LNG_VIEW_SETTINGS);
-@@ -13151,7 +19256,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13151,7 +19289,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
              }
              if (m->has_assist_tools) {
                  ImGui::SameLine(0, gap);
@@ -7305,7 +7338,7 @@ index b041502..d884848 100644
                      launcher_model_set_view(m, LNG_VIEW_ASSIST_TOOLS);
              }
              if (m->credits_text && m->credits_text[0]) {
-@@ -13211,17 +19316,27 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13211,17 +19349,27 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
          ImVec2 u = ImGui::GetCursorScreenPos();
          float fw = ImGui::GetContentRegionAvail().x;
          ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -7334,7 +7367,7 @@ index b041502..d884848 100644
      float body_h = ImGui::GetContentRegionAvail().y - footer_h;
      if (body_h < px(80.0f)) body_h = px(80.0f);
      begin_container("body", ImVec2(0, body_h));
-@@ -13240,22 +19355,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13240,22 +19388,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
      end_container();
  
      draw_footer(m, th, footer_h);
@@ -7358,7 +7391,7 @@ index b041502..d884848 100644
      ImGui::End();
      (void)logical_h;
  }
-@@ -13350,7 +19450,7 @@ bool try_capture(LauncherModel* m, const SDL_Event& ev) {
+@@ -13350,7 +19483,7 @@ bool try_capture(LauncherModel* m, const SDL_Event& ev) {
      // axis push (past a dead threshold) commits. PSX only accepts events from
      // the player's selected Input source device.
      if (m->capturing && m->capture_pad) {
@@ -7367,7 +7400,7 @@ index b041502..d884848 100644
              if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
                  const int button = (int)LNG_EVGBTN(ev);
                  uint32_t mask = launcher_input_gamepad_button_mask(
-@@ -13564,7 +19664,7 @@ bool try_capture(LauncherModel* m, const SDL_Event& ev) {
+@@ -13564,7 +19697,7 @@ bool try_capture(LauncherModel* m, const SDL_Event& ev) {
          // the legacy setter — capture_slot is always 0 for them.
          const SystemProfile* prof = (const SystemProfile*)m->profile;
          const bool alt_slots = prof && prof->controller.binds_per_input >= 2;
@@ -7376,7 +7409,7 @@ index b041502..d884848 100644
              launcher_model_set_captured_key(m, (int)LNG_EVSCAN(ev));
          else if (alt_slots && prof->id && !strcmp(prof->id, "n64"))
              launcher_binds_set_field(m, m->cfg_player + 1, m->capture_btn, m->capture_slot,
-@@ -13651,6 +19751,8 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13651,6 +19784,8 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
       * KEY would have to be physically held, and the window would not have
       * focus to receive it. */
      s_pad_nav_armed = false;
@@ -7385,7 +7418,7 @@ index b041502..d884848 100644
  #if defined(__ANDROID__)
      io.ConfigFlags |= ImGuiConfigFlags_IsTouchScreen;
  #endif
-@@ -13677,6 +19779,12 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13677,6 +19812,12 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
  #endif
      g_th = th;
      LNG_ImplSDL_InitForOpenGL(p->window, p->gl);
@@ -7398,7 +7431,7 @@ index b041502..d884848 100644
  #ifdef LNG_GLES2
      ImGui_ImplOpenGL3_Init("#version 100");   // GLES 2 GLSL (host ANGLE backend)
  #else
-@@ -13689,6 +19797,22 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13689,6 +19830,22 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
      g_boxart = launcher_texture_load(
          asset(m->boxart_path && m->boxart_path[0] ? m->boxart_path
                                                    : "assets/img/boxart.tga").c_str());
@@ -7421,7 +7454,7 @@ index b041502..d884848 100644
      // Controller art comes from the active SystemProfile's ControllerSpec —
      // never hardcoded console filenames in this common backend. Conventions:
      // a 32-bit TGA carries real alpha -> the plain alpha-respecting loader;
-@@ -13737,7 +19861,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13737,7 +19894,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
          if (bprof && bprof->wordmark_image && bprof->wordmark_image[0])
              g_wordmark = launcher_texture_load(
                  asset((std::string("assets/img/") + bprof->wordmark_image).c_str()).c_str());
@@ -7436,7 +7469,7 @@ index b041502..d884848 100644
      // Transfer Pak cartridge art (only a console with accessory ports needs
      // it): real GB cart PNGs keyed by cart_kind, empty shell at index 0 (see
      // g_cart / draw_tpak_cart).
-@@ -13773,6 +19904,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13773,6 +19937,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
      launcher_boot_timing_mark("rui:textures_loaded");
  
      std::string font_path = asset("assets/fonts/LatoLatin-Regular.ttf");
@@ -7451,7 +7484,7 @@ index b041502..d884848 100644
      // Optional Japanese subset, merged over the Latin base when present (PMS-J).
      // Games that don't ship it stay Latin-only (fopen in apply_scale fails
      // silently), so this path is inert for every other console.
-@@ -13782,6 +19921,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13782,6 +19954,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
      std::string emoji_font_path =
          asset("assets/fonts/OpenMoji-black-glyf.ttf");
      float applied_scale = 0.0f;
@@ -7459,7 +7492,7 @@ index b041502..d884848 100644
      launcher_debug_init();
      /* The ignore/block list, from beside the executable. Loaded once here
       * rather than lazily on the netplay page: the file is the authority for
-@@ -13838,7 +19978,18 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13838,7 +20011,18 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
                   * motion and would arm this on the very first frame, which is
                   * precisely the case this exists to catch. A button press is
                   * unambiguous; an axis value is not. */
@@ -7478,7 +7511,7 @@ index b041502..d884848 100644
                  break;
              default:
                  break;
-@@ -13849,11 +20000,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13849,11 +20033,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
          launcher_platform_refresh_metrics(p);
          /* Also when a never-seen emoji was registered last frame: the atlas
           * is static, so it is rebuilt once here, before NewFrame. */
@@ -7494,7 +7527,7 @@ index b041502..d884848 100644
              if (!first_present_marked)
                  launcher_boot_timing_mark("rui:fonts_built");
          }
-@@ -13960,6 +20114,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13960,6 +20147,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
      launcher_input_shutdown();
      launcher_boot_timing_mark("rui:input_closed");
      launcher_texture_free(&g_boxart);
@@ -7502,7 +7535,7 @@ index b041502..d884848 100644
      launcher_texture_free(&g_pad);
      launcher_texture_free(&g_pad_analog);
      launcher_texture_free(&g_pad_digital);
-@@ -13970,6 +20125,8 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13970,6 +20158,8 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
      launcher_texture_free(&g_verdict_none);
      launcher_texture_free(&g_memcard);
      launcher_texture_free(&g_wordmark);
@@ -7513,10 +7546,10 @@ index b041502..d884848 100644
      ImGui_ImplOpenGL3_Shutdown();
 diff --git a/src/common/backends/imgui/launcher_status_pages.inc b/src/common/backends/imgui/launcher_status_pages.inc
 new file mode 100644
-index 0000000..b732c88
+index 0000000..14adc36
 --- /dev/null
 +++ b/src/common/backends/imgui/launcher_status_pages.inc
-@@ -0,0 +1,1871 @@
+@@ -0,0 +1,1972 @@
 +// launcher_status_pages.inc -- the Q.O.L/Extras, Controller, Music/SFX and
 +// Sprites pages in the status-screen style. Included by launcher_imgui.cpp
 +// after the shared status-screen pieces (st_*) and before the dashboard,
@@ -8760,7 +8793,7 @@ index 0000000..b732c88
 +
 +    // ---- the selected track ----
 +    {
-+        const float iy = 252.0f, ih = 36.0f;
++        const float iy = 252.0f, ih = 54.0f;
 +        st_note_box(s, tx, iy, tw, ih);
 +        const int i = (s_sel >= 0 && s_sel < mu->track_count) ? s_sel : (n > 0 ? list[s_first] : -1);
 +        if (i >= 0) {
@@ -8778,6 +8811,69 @@ index 0000000..b732c88
 +            const std::string f2 = st_fit(l2.c_str(), (tw - 16.0f - right_w) * s.S, s.S);
 +            s.T(tx + 7, iy + 18, f2.c_str(), has_file ? kStGreen : st_rgb(0x9fb4d8),
 +                has_file ? st_rgb(0x063b1c) : kStNavy);
++            if (mu->track_trim_get && mu->track_trim_set) {
++                // Trim strip: replacement volume and loop range for the
++                // selected track. Click / Right-click (or Left/Right while
++                // a segment is focused) steps the value; RESET restores.
++                int vol = 100, loop_s = 0, loop_e = 0;
++                mu->track_trim_get(mu->ctx, i, &vol, &loop_s, &loop_e);
++                auto fmt_ms = [](int ms) {
++                    char b[16];
++                    std::snprintf(b, sizeof(b), "%d:%02d", ms / 60000,
++                                  (ms / 1000) % 60);
++                    return std::string(b);
++                };
++                struct Seg { const char* id; float w; std::string text; int kind; };
++                Seg segs[4] = {
++                    { "##trim_vol", 92.0f, "VOL " + std::to_string(vol) + "%", 0 },
++                    { "##trim_ls", 104.0f, "LOOP> " + fmt_ms(loop_s), 1 },
++                    { "##trim_le", 104.0f, "LOOP< " + (loop_e ? fmt_ms(loop_e) : std::string("END")), 2 },
++                    { "##trim_reset", 84.0f, "RESET", 3 },
++                };
++                float sx = tx + 7.0f;
++                const float sy2 = iy + 34.0f;
++                for (const auto& seg : segs) {
++                    bool hov = false;
++                    const bool clicked = has_file && ready &&
++                        st_item(s, seg.id, sx, sy2, seg.w, 16, &hov);
++                    const bool rclicked = has_file && ready && hov &&
++                        ImGui::IsMouseClicked(ImGuiMouseButton_Right);
++                    const bool focused = has_file && ImGui::IsItemFocused();
++                    int dir = clicked ? 1 : rclicked ? -1 : 0;
++                    if (focused && keys && dir == 0) {
++                        if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true) ||
++                            ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, true))
++                            dir = -1;
++                        else if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, true) ||
++                                 ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, true))
++                            dir = 1;
++                    }
++                    if (dir != 0) {
++                        if (seg.kind == 0)
++                            vol = std::clamp(vol + dir * 5, 0, 200);
++                        else if (seg.kind == 1)
++                            loop_s = std::max(0, loop_s + dir * 1000);
++                        else if (seg.kind == 2)
++                            loop_e = std::max(0, loop_e + dir * 1000);
++                        else {
++                            vol = 100; loop_s = 0; loop_e = 0;
++                        }
++                        if (mu->stop_preview && playing) mu->stop_preview(mu->ctx);
++                        mu->track_trim_set(mu->ctx, i, vol, loop_s, loop_e);
++                    }
++                    s.R(sx, sy2, seg.w, 16,
++                        has_file ? (hov ? st_rgb(0x5a0046) : st_rgb(0x101a6a))
++                                 : st_rgb(0x0a1440));
++                    s.T(sx + 5, sy2 + 1, seg.text.c_str(),
++                        has_file ? kStWhite : st_rgb(0x5a6a90),
++                        has_file && hov ? st_rgb(0x5a0046) : st_rgb(0x101a6a));
++                    sx += seg.w + 4.0f;
++                }
++                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal) && !ImGui::GetIO().NavVisible)
++                    ImGui::SetTooltip("%s", ui_text(
++                        "Replacement volume and loop points for this track. "
++                        "Click or Right/Left steps; right-click steps down."));
++            }
 +            if (playing && mu->preview_levels) {
 +                // Spectrum of what is playing, low to high: bars rise at once
 +                // and fall back smoothly, each with a peak tick that settles
@@ -9077,6 +9173,44 @@ index 0000000..b732c88
 +        }, nullptr);
 +        rm.disabled = !installed;
 +        o.push_back(rm);
++        if (sp->save_preview_sheet) {
++            o.push_back(st_action_opt("Save preview sheet", nullptr,
++                                      [m, rom_now, sp] {
++                                          char buf[256] = {};
++                                          sp->save_preview_sheet(
++                                              sp->ctx, rom_now.c_str(), buf,
++                                              sizeof(buf));
++                                          std::snprintf(g_sprite_pack_msg,
++                                                        sizeof(g_sprite_pack_msg),
++                                                        "%s", buf);
++                                      },
++                                      "Save a picture of the preview poses "
++                                      "next to the EXE."));
++        }
++        if (sp->import_reference) {
++            StOpt imp = st_action_opt("Import reference sheets...", nullptr,
++                                      [m, rom_now, sp] {
++                                          ui_pick_folder(
++                                              m, "Select a samus_sprites folder",
++                                              [m, rom_now, sp](const char* path) {
++                                                  if (!path) return;
++                                                  char buf[256] = {};
++                                                  sp->import_reference(
++                                                      sp->ctx, path,
++                                                      rom_now.c_str(), buf,
++                                                      sizeof(buf));
++                                                  g_sprite_reload = true;
++                                                  std::snprintf(
++                                                      g_sprite_pack_msg,
++                                                      sizeof(g_sprite_pack_msg),
++                                                      "%s", buf);
++                                              });
++                                      },
++                                      "Build a pack from a samus_sprites "
++                                      "folder (clean per-frame sheets).");
++            imp.disabled = !samus;
++            o.push_back(imp);
++        }
 +        float y = -1.0f;
 +        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, pal_mode);
 +        st_opt_list(m, s, "pack", ui_text("SPRITE PACK"), lx, pack_y, lw, o,
@@ -11836,7 +11970,7 @@ index 16a1a2b..30da23f 100644
      // One battery save per cartridge: the runtime presents EEPROM/flash/SRAM
      // uniformly as a single .sav next to the ROM (or game.toml [save].path).
 diff --git a/src/recomp_launcher.h b/src/recomp_launcher.h
-index e936e9e..6e089a2 100644
+index e936e9e..e88c1db 100644
 --- a/src/recomp_launcher.h
 +++ b/src/recomp_launcher.h
 @@ -101,8 +101,19 @@ typedef struct RecompLauncherCNetplayLobby {
@@ -11904,7 +12038,7 @@ index e936e9e..6e089a2 100644
  /* Present since the account callbacks were added. A host guards its wiring
   * with `#ifdef RECOMP_LAUNCHER_HAS_ACCOUNT` so it builds against an older
   * recomp-ui too -- the runner and the UI then land in either order. */
-@@ -1453,6 +1486,187 @@ typedef struct RecompLauncherCDisc {
+@@ -1453,6 +1486,205 @@ typedef struct RecompLauncherCDisc {
      const char* path;
  } RecompLauncherCDisc;
  
@@ -12027,6 +12161,13 @@ index e936e9e..6e089a2 100644
 +     * playing at this moment, and returns the bands filled (0 when nothing
 +     * plays). Without it the launcher shows no level meter. */
 +    int  (*preview_levels)(void* ctx, float* out, int count);
++    /* Optional per-track trim for the replacement: playback volume percent
++     * (100 = as recorded) and a loop range in milliseconds (0/0 = the whole
++     * file; a loop range is used while the cartridge sound loops). */
++    int  (*track_trim_get)(void* ctx, int index, int* volume,
++                           int* loop_start_ms, int* loop_end_ms);
++    void (*track_trim_set)(void* ctx, int index, int volume,
++                           int loop_start_ms, int loop_end_ms);
 +} RecompLauncherCMusic;
 +#define RECOMP_LAUNCHER_HAS_CUSTOM_MUSIC 1
 +
@@ -12086,13 +12227,24 @@ index e936e9e..6e089a2 100644
 +    /* Optional colours for the pose previews while `palette_count` is 0
 +     * (a sprite with no editable suit colours). */
 +    int  (*preview_palette)(void* ctx, uint16_t out[16]);
++    /* Optional: render the pose previews into a sheet picture next to the
++     * EXE (samus_preview.bmp / sax_preview.bmp) so a pack can be shared or
++     * checked outside the launcher. `status` receives a short message. */
++    int  (*save_preview_sheet)(void* ctx, const char* rom, char* status,
++                               size_t cap);
++    /* Optional: build an MFS4 pack from a clean reference-sheet folder
++     * (Samus_Fusion_Unique.png + samus_fusion_index.csv) using the ROM and
++     * the generated reference bindings table. `status` receives a short
++     * message. */
++    int  (*import_reference)(void* ctx, const char* folder, const char* rom,
++                             char* status, size_t cap);
 +} RecompLauncherCSprites;
 +#define RECOMP_LAUNCHER_HAS_CUSTOM_SPRITES 1
 +
  typedef struct RecompLauncherCGameInfo {
      const char*    name;
      const char*    region;
-@@ -2021,7 +2235,53 @@ typedef struct RecompLauncherCGameInfo {
+@@ -2021,7 +2253,53 @@ typedef struct RecompLauncherCGameInfo {
      // is the native/default view; omit adaptive for games where it is unsafe.
      const char* const* netplay_view_labels;
      int num_netplay_view_labels;

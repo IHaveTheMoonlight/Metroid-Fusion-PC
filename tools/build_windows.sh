@@ -48,7 +48,7 @@ cp "$ROOT/packaging/licenses/SDL2-ZLIB.txt" "$DIST/SDL2-LICENSE.txt"
 cp "$ROOT/packaging/licenses/BIOS-SOURCE.md" "$DIST/BIOS-SOURCE.md"
 cp -a "$ROOT/packaging/licenses" "$DIST/licenses"
 mkdir -p "$DIST/tools/samus"
-cp "$ROOT/tools/samus/"{samus_sheets.py,layout.tsv} "$DIST/tools/samus/"
+cp "$ROOT/tools/samus/"{samus_sheets.py,layout.tsv,import_reference_frames.py,reference_bindings.tsv} "$DIST/tools/samus/"
 
 # Ship a zip with a top-level folder so extracting stays tidy.
 rm -rf "$ROOT/dist/package"

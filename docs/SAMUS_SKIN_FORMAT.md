@@ -106,11 +106,22 @@ Open **Controller Settings → Custom Sprites** (the button sits under
   transparent, so a partially painted tile can use magenta for transparent
   pixels.
 - **Remove pack** restores the cartridge sprites and keeps a backup.
+- **Save preview sheet** renders the page's preview poses (in the colours
+  shown) side by side to `samus_preview.bmp` / `sax_preview.bmp` next to the
+  EXE.
+- **Import reference sheets...** builds an `MFS4` pack from a
+  `samus_sprites` folder (`Samus_Fusion_Unique.png` +
+  `samus_fusion_index.csv`). Frames are bound to cartridge OAM frames via
+  `tools/samus/reference_bindings.tsv`, generated offline by
+  `tools/samus/import_reference_frames.py` (render each cartridge frame
+  from the ROM and match it against the reference crops). The reference
+  art includes the arm cannon, so imported bindings hide the game's
+  cannon layer; frames the matcher cannot align confidently keep the
+  cartridge art. Palette banks for every suit are copied from the ROM.
 - **Sprite for** switches the page between Samus (`samus.mfs`) and the SA-X
   enemy (`sax.mfs`, see above).
 
-The clean per-frame PNGs in `samus_sprites/` are art references and palette
-swatches. To turn a full-body PNG sheet into `samus.mfs`, author a
-`frames.json` manifest that binds each frame to a Samus OAM offset and compile
-it with the `--frames` command above; the launcher can then install the
-resulting `MFS3`/`MFS4` pack.
+To author a full-body PNG sheet by hand instead, write a `frames.json`
+manifest that binds each frame to a Samus OAM offset and compile it with
+the `--frames` command above; the launcher can then install the resulting
+`MFS3`/`MFS4` pack.

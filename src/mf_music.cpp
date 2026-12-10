@@ -37,6 +37,9 @@ namespace {
 
 
 std::array<std::string, MF_MUSIC_TRACK_COUNT> g_paths;
+std::array<int, MF_MUSIC_TRACK_COUNT> g_trim_volume{};
+std::array<int, MF_MUSIC_TRACK_COUNT> g_loop_start_ms{};
+std::array<int, MF_MUSIC_TRACK_COUNT> g_loop_end_ms{};
 bool g_loaded = false;
 
 std::string exe_dir();
@@ -77,31 +80,56 @@ void load_locked() {
     if (g_loaded) return;
     g_loaded = true;
     for (auto& path : g_paths) path.clear();
+    g_trim_volume.fill(100);
+    g_loop_start_ms.fill(0);
+    g_loop_end_ms.fill(0);
 
     const std::string path = ini_path();
     std::FILE* f = std::fopen(path.c_str(), "r");
     if (!f) return;
     char line[2048];
     bool in_music = false;
+    bool in_trim = false;
     while (std::fgets(line, sizeof(line), f)) {
         std::string text = trim(line);
         if (text.empty() || text[0] == ';' || text[0] == '#') continue;
         if (text.front() == '[' && text.back() == ']') {
             in_music = text == "[Music]";
+            in_trim = text == "[MusicTrim]";
             continue;
         }
-        if (!in_music) continue;
         const std::size_t eq = text.find('=');
         if (eq == std::string::npos) continue;
         const std::string key = trim(text.substr(0, eq));
-        if (key.empty() ||
-            !std::all_of(key.begin(), key.end(),
-                         [](unsigned char c) { return std::isdigit(c) != 0; }))
-            continue;
-        const long index = std::strtol(key.c_str(), nullptr, 10);
-        if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) continue;
-        std::string value = trim(text.substr(eq + 1));
-        if (!value.empty()) g_paths[static_cast<std::size_t>(index)] = value;
+        const std::string value = trim(text.substr(eq + 1));
+        if (in_music) {
+            if (key.empty() ||
+                !std::all_of(key.begin(), key.end(),
+                             [](unsigned char c) { return std::isdigit(c) != 0; }))
+                continue;
+            const long index = std::strtol(key.c_str(), nullptr, 10);
+            if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) continue;
+            if (!value.empty()) g_paths[static_cast<std::size_t>(index)] = value;
+        } else if (in_trim) {
+            const std::size_t dot = key.find('.');
+            if (dot == std::string::npos) continue;
+            const std::string id_text = key.substr(0, dot);
+            const std::string field = key.substr(dot + 1);
+            if (id_text.empty() ||
+                !std::all_of(id_text.begin(), id_text.end(),
+                             [](unsigned char c) { return std::isdigit(c) != 0; }))
+                continue;
+            const long index = std::strtol(id_text.c_str(), nullptr, 10);
+            if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) continue;
+            const long number = std::strtol(value.c_str(), nullptr, 10);
+            const auto slot = static_cast<std::size_t>(index);
+            if (field == "volume")
+                g_trim_volume[slot] = static_cast<int>(std::clamp(number, 0L, 200L));
+            else if (field == "loop_start")
+                g_loop_start_ms[slot] = static_cast<int>(std::max(number, 0L));
+            else if (field == "loop_end")
+                g_loop_end_ms[slot] = static_cast<int>(std::max(number, 0L));
+        }
     }
     std::fclose(f);
 }
@@ -118,6 +146,27 @@ void save_locked() {
         const std::string& path = g_paths[static_cast<std::size_t>(i)];
         if (path.empty()) continue;
         std::fprintf(f, "%d = %s\n", i, path.c_str());
+    }
+    bool any_trim = false;
+    for (int i = 0; i < MF_MUSIC_TRACK_COUNT; ++i) {
+        const auto slot = static_cast<std::size_t>(i);
+        if (g_trim_volume[slot] != 100 || g_loop_start_ms[slot] != 0 ||
+            g_loop_end_ms[slot] != 0)
+            any_trim = true;
+    }
+    if (any_trim) {
+        std::fputs("[MusicTrim]\n", f);
+        std::fputs("; Per-sound volume percent and loop range in milliseconds\n"
+                   "; (loop_start/loop_end of 0 = whole file).\n", f);
+        for (int i = 0; i < MF_MUSIC_TRACK_COUNT; ++i) {
+            const auto slot = static_cast<std::size_t>(i);
+            if (g_trim_volume[slot] != 100)
+                std::fprintf(f, "%d.volume = %d\n", i, g_trim_volume[slot]);
+            if (g_loop_start_ms[slot] != 0)
+                std::fprintf(f, "%d.loop_start = %d\n", i, g_loop_start_ms[slot]);
+            if (g_loop_end_ms[slot] != 0)
+                std::fprintf(f, "%d.loop_end = %d\n", i, g_loop_end_ms[slot]);
+        }
     }
     std::fclose(f);
 }
@@ -288,10 +337,15 @@ bool play_audio_mono(const std::vector<int16_t>& mono, int rate, int index) {
     return true;
 }
 
-bool play_audio_file(const std::string& path, int index) {
+bool play_audio_file(const std::string& path, int index, float gain = 1.0f) {
     std::vector<int16_t> mono;
     int rate = 0;
     if (!load_audio_mono(path, mono, rate)) return false;
+    if (gain != 1.0f) {
+        for (auto& sample : mono)
+            sample = static_cast<int16_t>(std::clamp(
+                std::lround(sample * gain), -32768L, 32767L));
+    }
     return play_audio_mono(mono, rate, index);
 }
 
@@ -625,8 +679,12 @@ int preview_track_impl(void*, int index) {
     stop_preview_impl();
 
     const std::string path = g_paths[static_cast<std::size_t>(index)];
-    if (!path.empty())
-        return play_audio_file(path, index) ? 1 : 0;
+    if (!path.empty()) {
+        // Audition the replacement as it will play in game, trim included.
+        const float gain =
+            static_cast<float>(g_trim_volume[static_cast<std::size_t>(index)]) / 100.0f;
+        return play_audio_file(path, index, gain) ? 1 : 0;
+    }
 
     const std::string cached = preview_cache_path(index);
     if (std::filesystem::exists(cached)) {
@@ -756,6 +814,35 @@ void provider_set(void*, int index, const char* path) {
     save_locked();
 }
 
+int trim_get_cb(void*, int index, int* volume, int* loop_start_ms,
+                int* loop_end_ms) {
+    if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return 0;
+    load_locked();
+    const auto slot = static_cast<std::size_t>(index);
+    if (volume) *volume = g_trim_volume[slot];
+    if (loop_start_ms) *loop_start_ms = g_loop_start_ms[slot];
+    if (loop_end_ms) *loop_end_ms = g_loop_end_ms[slot];
+    return 1;
+}
+
+void trim_set_cb(void*, int index, int volume, int loop_start_ms,
+                 int loop_end_ms) {
+    if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return;
+    load_locked();
+    const auto slot = static_cast<std::size_t>(index);
+    volume = std::clamp(volume, 0, 200);
+    loop_start_ms = std::max(loop_start_ms, 0);
+    loop_end_ms = std::max(loop_end_ms, 0);
+    if (g_trim_volume[slot] == volume && g_loop_start_ms[slot] == loop_start_ms &&
+        g_loop_end_ms[slot] == loop_end_ms)
+        return;
+    if (g_preview_track == index) stop_preview_impl();
+    g_trim_volume[slot] = volume;
+    g_loop_start_ms[slot] = loop_start_ms;
+    g_loop_end_ms[slot] = loop_end_ms;
+    save_locked();
+}
+
 }  // namespace
 
 extern "C" const void* mf_music_launcher_provider(void) {
@@ -778,6 +865,8 @@ extern "C" const void* mf_music_launcher_provider(void) {
         prepare_effect_impl,
         play_effect_impl,
         preview_levels_impl,
+        trim_get_cb,
+        trim_set_cb,
     };
     return &provider;
 }
@@ -804,4 +893,14 @@ extern "C" const char* mf_music_track_path(int index) {
 
 extern "C" void mf_music_set_track_path(int index, const char* path) {
     provider_set(nullptr, index, path);
+}
+
+extern "C" void mf_music_track_trim(int index, int* volume, int* loop_start_ms,
+                                    int* loop_end_ms) {
+    trim_get_cb(nullptr, index, volume, loop_start_ms, loop_end_ms);
+}
+
+extern "C" void mf_music_set_track_trim(int index, int volume, int loop_start_ms,
+                                        int loop_end_ms) {
+    trim_set_cb(nullptr, index, volume, loop_start_ms, loop_end_ms);
 }
