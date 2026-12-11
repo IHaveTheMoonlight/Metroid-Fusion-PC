@@ -97,7 +97,7 @@ constexpr Byte omega_hangar_room = 63;
 // Active multiplayer session options (agreed via lobby/handshake).
 std::uint32_t g_coop_options = 0;
 unsigned g_coop_local_seat = 0;
-bool g_local_coop_focus_gate = false;  // two-window co-op: pad drives the focused window only
+bool g_local_coop_active = false;  // two-window loopback session (per-player devices sampled by the runner)
 bool g_pickup_alerts_enabled = true;
 
 // Host-only pickup alert queue (presentation only; never enters guest state).
@@ -1851,7 +1851,7 @@ void compose_coop(GbaMultiplayerSession& session, unsigned seat, Byte* pixels, s
         // Loopback two-window co-op has no lobby skin exchange, but both
         // windows share this machine's pack file: use it for the remote
         // (hue-shifted below so the two Samuses stay distinguishable).
-        const bool fallback_pack = peer_skin.empty() && g_local_coop_focus_gate;
+        const bool fallback_pack = peer_skin.empty() && g_local_coop_active;
         const auto& skin = fallback_pack ? mf_local_skin() : peer_skin;
         mf_samus_tiles(remote, samus_sheet, skin);
         const unsigned pal_bytes = std::min<unsigned>(read16(r + samus_palette_length_offset), 96u);
@@ -1961,7 +1961,7 @@ int coop_music_playback_active() {
 void coop_session_init(std::uint32_t game_options, unsigned local_seat) {
     g_coop_options = game_options;
     g_coop_local_seat = local_seat;
-    g_local_coop_focus_gate = gbarecomp_seam::mf_local_coop_active();
+    g_local_coop_active = gbarecomp_seam::mf_local_coop_active();
     g_pickup_alerts_enabled = mf_coop_pickup_alerts_enabled();
     reset_pickup_alerts();
     mf_music_reload();

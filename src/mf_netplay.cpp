@@ -1298,7 +1298,7 @@ bool spawn_local_coop_peer(unsigned port, std::uint32_t session) {
         // different ROM/BIOS than the launcher selection). Local co-op
         // always launches with game options 0 on both sides.
         "--netplay-game-options", "0",
-        "--netplay-focus-gate",
+        "--netplay-per-player-input",
     };
     if (!g.local_rom_path.empty()) {
         argv.push_back("--rom");
@@ -1416,7 +1416,7 @@ int cb_fill_launch(void*, RecompLauncherCNetplayLaunch* out) {
         out->slot_port_valid = 1;
         out->slot_port[0] = 0;
         out->slot_port[1] = 1;
-        out->local_coop_focus_gate = 1;
+        out->local_coop_per_player_input = 1;
 #if defined(RECOMP_LAUNCHER_HAS_GAME_OPTIONS)
         out->game_options = 0;
 #endif
