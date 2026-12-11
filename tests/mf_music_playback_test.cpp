@@ -37,6 +37,9 @@ constexpr uint32_t kEntries = 0x080A8D3C;
 constexpr uint32_t kHeaders = 0x08300000;
 constexpr uint32_t kInitTrack = 0x080045A8;
 constexpr uint32_t kUpdateAudio = 0x080047A8;
+constexpr uint32_t kTrackVolumePan = 0x0800491C;
+
+int always_active() { return 1; }
 constexpr uint32_t kPlayerTrack[8] = {0x03005530, 0x03005470, 0x030055B0, 0x03005430,
                                       0x030054F0, 0x030055F0, 0x030054B0, 0x03005570};
 constexpr uint32_t kPlayerVars[8] = {0x03003E10, 0x03004130, 0x03004450, 0x030044F0,
@@ -360,6 +363,38 @@ int main(int argc, char** argv) {
     g_trim_volume[kTitle] = 100;
     play(0, kTitle);
     CHECK(wait_for_audio());
+
+    // 12. Netplay guard: the volume hook (solo-only levels) must not write
+    // guest RAM while a rollback session is active, and must scale again
+    // once solo play resumes.
+    mf_music_set_mix_volumes(50, 50);
+    const int bomb_player2 = group_of(kBombSet);
+    play(bomb_player2, kBombSet);
+    mf_music_netplay_begin(always_active);
+    {
+        const auto vhook = g_hooks.find(kTrackVolumePan);
+        CHECK(vhook != g_hooks.end());
+        if (vhook != g_hooks.end()) {
+            ArmCpuState cpu{};
+            cpu.R[0] = kPlayerVars[bomb_player2];
+            vhook->second(kTrackVolumePan, 1, &cpu);
+            CHECK(scale(bomb_player2) == 0x40);  // untouched in netplay
+        }
+    }
+    mf_music_netplay_end();
+    {
+        const auto vhook = g_hooks.find(kTrackVolumePan);
+        CHECK(vhook != g_hooks.end());
+        if (vhook != g_hooks.end()) {
+            ArmCpuState cpu{};
+            cpu.R[0] = kPlayerVars[bomb_player2];
+            vhook->second(kTrackVolumePan, 1, &cpu);
+            CHECK(scale(bomb_player2) == 0x20);  // solo: scaled by 50%
+            mf_music_set_mix_volumes(100, 100);
+            vhook->second(kTrackVolumePan, 1, &cpu);
+            CHECK(scale(bomb_player2) == 0x40);  // restored at 100
+        }
+    }
 
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

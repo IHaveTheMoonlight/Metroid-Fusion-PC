@@ -136,7 +136,10 @@ void load_locked() {
 
 void save_locked() {
     const std::string path = ini_path();
-    std::FILE* f = std::fopen(path.c_str(), "w");
+    // Write to a sibling temp file and rename over the target, so a crash
+    // mid-save cannot leave a truncated music.ini behind.
+    const std::string temp = path + ".tmp";
+    std::FILE* f = std::fopen(temp.c_str(), "w");
     if (!f) return;
     std::fputs("; Metroid Fusion custom music and sound effect replacements.\n", f);
     std::fputs("; Keys are sound ids: 0-99 songs, 100-744 sound effects.\n", f);
@@ -169,6 +172,17 @@ void save_locked() {
         }
     }
     std::fclose(f);
+    std::error_code ec;
+    std::filesystem::rename(temp, path, ec);
+    if (ec) {
+        // Some platforms refuse to rename over an existing file; fall back
+        // to remove + rename, and finally to a direct write is unnecessary
+        // because the temp copy still holds the only sane contents.
+        std::filesystem::remove(path, ec);
+        ec.clear();
+        std::filesystem::rename(temp, path, ec);
+        if (ec) std::filesystem::remove(temp, ec);
+    }
 }
 
 SDL_AudioDeviceID g_preview_device = 0;

@@ -261,6 +261,31 @@ int main(int argc, char** argv) {
         if (!ini_existed) std::filesystem::remove(ini, ec);
     }
 
+    if (!failed) {
+        // Installing the already-installed pack (same file) is a no-op
+        // success, not a copy onto itself.
+        const auto source = exe.parent_path() / "mf_sprite_test_source.mfs";
+        {
+            std::ofstream f(source, std::ios::binary);
+            const unsigned char rec[4] = {0x7c, 0xdd, 0x28, 0x80};
+            f.write("MFS1", 4);
+            f.write(reinterpret_cast<const char*>(rec), 4);
+            f.write(std::string(32, '\0').data(), 32);
+        }
+        std::filesystem::remove(pack, ec);
+        const int first = p->install_pack(p->ctx, source.string().c_str());
+        const auto installed_size = std::filesystem::file_size(pack, ec);
+        const int second = p->install_pack(p->ctx, pack.string().c_str());
+        const auto after_size = std::filesystem::file_size(pack, ec);
+        std::printf("same-file install first=%d second=%d bytes=%llu/%llu\n",
+                    first, second,
+                    static_cast<unsigned long long>(installed_size),
+                    static_cast<unsigned long long>(after_size));
+        if (!first || !second || installed_size != after_size || ec) failed = 1;
+        std::filesystem::remove(source, ec);
+        std::filesystem::remove(pack, ec);
+    }
+
     if (!failed && rom && rom[0] && p->save_preview_sheet) {
         char sheet_msg[256] = {};
         const int ok = p->save_preview_sheet(p->ctx, rom, sheet_msg,

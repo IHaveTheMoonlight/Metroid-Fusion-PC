@@ -728,7 +728,7 @@ void update_from_guest(bool mutate_guest) {
     const int generation = g_level_generation.load();
     if (generation != g_level_applied) {
         g_level_applied = generation;
-        request_volume_recompute();
+        if (mutate_guest) request_volume_recompute();
     }
     const bool lowered =
         (bus_read_u8(kMusicInfo + kMusicInfoVolumeDown) & 0x80) != 0;
@@ -815,6 +815,7 @@ void update_from_guest(bool mutate_guest) {
 // unk_491c entry: scale the track's volume scale by the player's level.
 int track_volume_hook(uint32_t, int, ArmCpuState* cpu) {
     if (!cpu) return 0;
+    if (g_netplay_mode) return 0;  // levels are solo-only; netplay never writes guest RAM
     const uint32_t v = cpu->R[0];
     if (!in_iwram(v)) return 0;
     const int p = player_of_variables(v);

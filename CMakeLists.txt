@@ -20,6 +20,36 @@ set(GBARECOMP_RUNTIME_UI_ROOT "${RECOMP_UI_ROOT}" CACHE PATH "In-game settings m
 set(GBARECOMP_SELFHEAL_RECOMPILE_DEFAULT OFF CACHE BOOL "Use interpreter fallback without a host compiler" FORCE)
 set(GBARECOMP_NETPLAY ON CACHE BOOL "Build the two-to-four-player netplay adapter" FORCE)
 add_subdirectory("${GBARECOMP_ROOT}" framework EXCLUDE_FROM_ALL)
+# EXCLUDE_FROM_ALL above keeps the framework's test and peer executables out
+# of the default build, which leaves ctest unable to find them. Put the
+# executables the registered tests run back into the default build (the
+# release build names its target explicitly and is unaffected).
+# The netplay view/launch tests exercise the runtime UI, whose ImGui core
+# lives in game_launcher_ui in this build configuration (defined below;
+# CMake resolves the later-created target at generate time).
+if(TARGET multiplayer_view_tests)
+    target_link_libraries(multiplayer_view_tests PRIVATE game_launcher_ui)
+endif()
+if(TARGET multiplayer_launch_tests)
+    target_link_libraries(multiplayer_launch_tests PRIVATE game_launcher_ui)
+endif()
+foreach(MF_TARGET IN ITEMS
+        armv4t_tests audio_drc_tests bus_tests codegen_shards_tests
+        codegen_tests color_lut_tests config_overlay_smoke decoder_smoke
+        diagnostic_capture_tests dma_tests function_finder_tests gpio_tests
+        heal_gate_tests interpreter_smoke irq_tests link_branch_tests
+        link_tests mod_audio_tests mod_state_tests multiplayer_launch_tests
+        multiplayer_match_peer multiplayer_netplay_peer
+        multiplayer_netplay_tests multiplayer_session_tests
+        multiplayer_view_tests ppu_smoke_tests presentation_layout_tests
+        recompile_config_tests rtc_tests save_config_tests
+        selfheal_cluster_test symbol_lookup_smoke thumb_tests timer_tests
+        touch_input_tests wireless_tests)
+    if(TARGET "${MF_TARGET}")
+        set_property(TARGET "${MF_TARGET}" PROPERTY EXCLUDE_FROM_ALL OFF)
+    endif()
+endforeach()
+unset(MF_TARGET)
 
 # Optimize calls between the interpreter, scheduler, and devices in GNU release builds.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU"

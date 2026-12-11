@@ -568,6 +568,14 @@ bool install_pack_file(const std::filesystem::path& source,
         error = "the SA-X needs a full-body (MFS3/MFS4) pack";
         return false;
     }
+    {
+        // Browsing to the already-installed pack must not copy it onto
+        // itself (that can truncate it on some platforms).
+        std::error_code eq_ec;
+        if (std::filesystem::exists(pack_path(), eq_ec) &&
+            std::filesystem::equivalent(source, pack_path(), eq_ec))
+            return true;
+    }
     backup_existing_pack();
     std::filesystem::copy_file(source, pack_path(),
                                std::filesystem::copy_options::overwrite_existing,
@@ -1033,10 +1041,14 @@ struct PackState {
 };
 
 PackState g_pack_states[kTargetCount];
+// Bumped on every pack write path so pose previews (keyed by file stamps,
+// which can collide on a same-tick rewrite) never serve stale art.
+int g_pack_epoch = 0;
 
 void invalidate_pack_cache(int target) {
     if (target < 0 || target >= kTargetCount) return;
     g_pack_states[target].checked = false;
+    ++g_pack_epoch;
 }
 
 const PackState& refreshed_pack_state(int target) {
@@ -1456,11 +1468,58 @@ int render_sax_pose(const char* rom_path, int pose, unsigned char* out, size_t c
     return canvas.crop(out, cap, out_w, out_h, out_scale);
 }
 
+// Pose previews are re-rendered from the ROM every UI frame; the render
+// depends only on the ROM and the installed pack, so cache it per pose
+// keyed by both files' stamps (and the pack epoch for same-tick rewrites).
+struct PoseCacheEntry {
+    bool valid = false;
+    int epoch = -1;
+    std::string rom_path;
+    FileStamp rom_stamp{};
+    FileStamp pack_stamp{};
+    int w = 0, h = 0, k = 1;
+    std::vector<unsigned char> px;
+};
+
 int pose_pixels_scaled_cb(void*, const char* rom_path, int pose, unsigned char* out,
                           size_t cap, int* out_w, int* out_h, int* out_scale) {
-    return g_target == kTargetSaX
-        ? render_sax_pose(rom_path, pose, out, cap, out_w, out_h, out_scale)
-        : render_pose(rom_path, pose, out, cap, out_w, out_h, out_scale);
+    if (!out || pose < 0 || pose >= kPoseCount) return 0;
+    static PoseCacheEntry caches[kTargetCount][kPoseCount];
+    PoseCacheEntry& entry = caches[g_target][pose];
+    const FileStamp rom_stamp = file_stamp(rom_path ? rom_path : "");
+    const FileStamp pack_stamp = file_stamp(pack_path(g_target));
+    const bool hit = entry.valid && entry.epoch == g_pack_epoch && rom_path &&
+                     entry.rom_path == rom_path &&
+                     entry.rom_stamp == rom_stamp &&
+                     entry.pack_stamp == pack_stamp;
+    if (!hit) {
+        std::vector<unsigned char> big(384u * 384u);
+        int w = 0, h = 0, k = 1;
+        const int ok = g_target == kTargetSaX
+                           ? render_sax_pose(rom_path, pose, big.data(),
+                                             big.size(), &w, &h, &k)
+                           : render_pose(rom_path, pose, big.data(), big.size(),
+                                         &w, &h, &k);
+        entry = PoseCacheEntry{};
+        entry.valid = ok != 0;
+        entry.epoch = g_pack_epoch;
+        entry.rom_path = rom_path ? rom_path : "";
+        entry.rom_stamp = rom_stamp;
+        entry.pack_stamp = pack_stamp;
+        if (ok) {
+            entry.w = w;
+            entry.h = h;
+            entry.k = k;
+            entry.px.assign(big.begin(),
+                            big.begin() + static_cast<std::size_t>(w) * h);
+        }
+    }
+    if (!entry.valid || cap < entry.px.size()) return 0;
+    std::memcpy(out, entry.px.data(), entry.px.size());
+    if (out_w) *out_w = entry.w;
+    if (out_h) *out_h = entry.h;
+    if (out_scale) *out_scale = entry.k;
+    return 1;
 }
 
 // 1x picture for launchers without pose_pixels_scaled: a full-body frame is

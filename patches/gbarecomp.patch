@@ -11,10 +11,25 @@ index 8e5dd43..6eab356 100644
      src/runtime/overlay_loader.cpp
      src/runtime/overlay_compile.cpp
 diff --git a/cmake/GbaNetplay.cmake b/cmake/GbaNetplay.cmake
-index cabc8b6..dbf51df 100644
+index cabc8b6..b070b47 100644
 --- a/cmake/GbaNetplay.cmake
 +++ b/cmake/GbaNetplay.cmake
-@@ -96,7 +96,7 @@ if(Python3_Interpreter_FOUND)
+@@ -69,6 +69,14 @@ add_test(NAME multiplayer_launch_tests COMMAND multiplayer_launch_tests)
+ add_executable(multiplayer_view_tests tests/link/view_test.cpp tools/bios_smoke/dispatch_stub.cpp)
+ target_link_gbarecomp_runtime_stack(multiplayer_view_tests gbarecomp_netplay)
+ add_test(NAME multiplayer_view_tests COMMAND multiplayer_view_tests)
++# On Windows these tests link the SDL2 runtime staged in the build root
++# (in the game build they live in this subdirectory, not the build root).
++if(WIN32)
++    foreach(_mf_test multiplayer_view_tests multiplayer_launch_tests)
++        set_tests_properties(${_mf_test} PROPERTIES
++            ENVIRONMENT "PATH=${CMAKE_BINARY_DIR}")
++    endforeach()
++endif()
+ add_executable(multiplayer_netplay_peer tests/link/netplay_peer.cpp tools/bios_smoke/dispatch_stub.cpp)
+ target_link_gbarecomp_runtime_stack(multiplayer_netplay_peer)
+ target_link_libraries(multiplayer_netplay_peer PRIVATE gbarecomp_netplay)
+@@ -96,7 +104,7 @@ if(Python3_Interpreter_FOUND)
              ${PROJECT_SOURCE_DIR}/tests/link/loopback.py $<TARGET_FILE:multiplayer_netplay_peer> ${use_rollback} ${scenario})
          set_tests_properties(multiplayer_${scenario}_loopback PROPERTIES TIMEOUT 120)
      endforeach()
@@ -72,6 +87,24 @@ index e624e49..4a0b27f 100644
  ## Game application
  
  Emerald and Mario Kart desktop builds enable `GBARECOMP_NETPLAY` by default;
+diff --git a/external/arm-recomp-core b/external/arm-recomp-core
+--- a/external/arm-recomp-core
++++ b/external/arm-recomp-core
+@@ -1 +1 @@
+-Subproject commit c626f4e53fcdca0c72d2a7d34d41663d87c7e175
++Subproject commit c626f4e53fcdca0c72d2a7d34d41663d87c7e175-dirty
+diff --git a/external/rbengine b/external/rbengine
+--- a/external/rbengine
++++ b/external/rbengine
+@@ -1 +1 @@
+-Subproject commit 2a03e73693acee0fb78076ea058642c931bef12e
++Subproject commit 2a03e73693acee0fb78076ea058642c931bef12e-dirty
+diff --git a/external/recomp-net b/external/recomp-net
+--- a/external/recomp-net
++++ b/external/recomp-net
+@@ -1 +1 @@
+-Subproject commit d3524c6fef49dcfd511d2de7df4ba5a6e7900732
++Subproject commit d3524c6fef49dcfd511d2de7df4ba5a6e7900732-dirty
 diff --git a/src/armv4t/runtime_arm.cpp b/src/armv4t/runtime_arm.cpp
 index a69176d..0625f3a 100644
 --- a/src/armv4t/runtime_arm.cpp
@@ -825,9 +858,6 @@ index ed4b6f7..5fe7ba0 100644
      std::size_t ring_head_ = 0;
      std::size_t ring_tail_ = 0;
      uint64_t    samples_generated_ = 0;
--
--    // Always-on capture ring (see CapSample / query_capture above). Indexed
--    // by (absolute sample index % kCapRingSize). Allocated lazily on reset.
 +    bool playback_enabled_ = true;
 +    bool playback_suppressed_ = false;
 +    // Host-only shadow DirectSound FIFOs (never serialized).
@@ -836,7 +866,9 @@ index ed4b6f7..5fe7ba0 100644
 +    bool host_fifo_a_valid_ = false;
 +    bool host_fifo_b_valid_ = false;
 +    void host_fifo_timer_step(DirectFifo& fifo, uint32_t start, uint32_t slots);
-+
+ 
+-    // Always-on capture ring (see CapSample / query_capture above). Indexed
+-    // by (absolute sample index % kCapRingSize). Allocated lazily on reset.
 +    // Optional diagnostic ring indexed by absolute sample index % kCapRingSize.
      std::vector<CapSample> cap_ring_;
      void cap_push(const CapSample& s);
@@ -2186,8 +2218,11 @@ index 2b220c9..8a46e7c 100644
 -    out[0] = static_cast<uint8_t>((r << 3) | (r >> 2));
 -    out[1] = static_cast<uint8_t>((g << 3) | (g >> 2));
 -    out[2] = static_cast<uint8_t>((b << 3) | (b >> 2));
--}
--
++    out[0] = kExpandedChannel[c & 31u];
++    out[1] = kExpandedChannel[(c >> 5) & 31u];
++    out[2] = kExpandedChannel[(c >> 10) & 31u];
+ }
+ 
 -inline uint16_t blend_alpha_gba555(uint16_t top,
 -                                   uint16_t bottom,
 -                                   uint32_t eva,
@@ -2195,27 +2230,16 @@ index 2b220c9..8a46e7c 100644
 -    if (eva > 16) eva = 16;
 -    if (evb > 16) evb = 16;
 -    const uint32_t tr = top & 31u;
-+    out[0] = kExpandedChannel[c & 31u];
-+    out[1] = kExpandedChannel[(c >> 5) & 31u];
-+    out[2] = kExpandedChannel[(c >> 10) & 31u];
-+}
-+
+-    const uint32_t tg = ((top >> 4) & 62u) | (top >> 15);
+-    const uint32_t tb = (top >> 10) & 31u;
+-    const uint32_t br = bottom & 31u;
+-    const uint32_t bg = ((bottom >> 4) & 62u) | (bottom >> 15);
+-    const uint32_t bb = (bottom >> 10) & 31u;
 +// Red and blue already start ten bits apart in a native color. Each
 +// weighted sum fits in its lane even with both coefficients at 16.
 +constexpr uint32_t kRedBlue = 0x7c1fu;
 +constexpr uint32_t kRoundRedBlue = (8u << 10) | 8u;
-+
-+inline uint16_t blend_alpha_gba555(uint16_t top, uint16_t bottom,
-+                                   uint32_t eva, uint32_t evb) {
-+    eva = std::min(eva, 16u);
-+    evb = std::min(evb, 16u);
-+    const uint32_t rb = (top & kRedBlue) * eva + (bottom & kRedBlue) * evb + kRoundRedBlue;
-     const uint32_t tg = ((top >> 4) & 62u) | (top >> 15);
--    const uint32_t tb = (top >> 10) & 31u;
--    const uint32_t br = bottom & 31u;
-     const uint32_t bg = ((bottom >> 4) & 62u) | (bottom >> 15);
--    const uint32_t bb = (bottom >> 10) & 31u;
--
+ 
 -    // The GBA blends in its native color domain, rounds to nearest (+8 before
 -    // the 4-bit division), and carries a sixth green precision bit in palette
 -    // bit 15. Only after blending is green reduced to the displayed 5 bits.
@@ -2224,6 +2248,13 @@ index 2b220c9..8a46e7c 100644
 -    const uint32_t g6 = std::min(63u, (tg * eva + bg * evb + 8u) >> 4);
 -    const uint32_t b = std::min(31u, (tb * eva + bb * evb + 8u) >> 4);
 -    return static_cast<uint16_t>((b << 10) | ((g6 >> 1) << 5) | r);
++inline uint16_t blend_alpha_gba555(uint16_t top, uint16_t bottom,
++                                   uint32_t eva, uint32_t evb) {
++    eva = std::min(eva, 16u);
++    evb = std::min(evb, 16u);
++    const uint32_t rb = (top & kRedBlue) * eva + (bottom & kRedBlue) * evb + kRoundRedBlue;
++    const uint32_t tg = ((top >> 4) & 62u) | (top >> 15);
++    const uint32_t bg = ((bottom >> 4) & 62u) | (bottom >> 15);
 +    const uint32_t rounded = rb >> 4;
 +    // Bit 5 in each rounded lane signals saturation. Spread each flag across
 +    // that channel's five output bits before masking out the gap.
@@ -2555,7 +2586,7 @@ index 2b220c9..8a46e7c 100644
 +    static constexpr uint32_t kTarget1 = 1u << 17;
 +    static constexpr uint32_t kTarget2 = 1u << 18;
 +    static constexpr uint32_t kValid = 1u << 19;
-+
+ 
 +    uint32_t value_;
 +};
 +
@@ -2568,7 +2599,7 @@ index 2b220c9..8a46e7c 100644
 +namespace {
 +
 +constexpr PixelCandidate kEmptyPixel{kEmptyPixelKey, 0, false, false, false, false};
- 
++
 +// Keep the frontmost OBJ pixel that is drawn at 1x (not by a hi-res draw):
 +// the tile-pack BG compositor stacks it with the BG layers.
 +inline void pack_note_obj(uint32_t& slot, int key, uint16_t color, bool t1, bool t2) {
@@ -3365,33 +3396,6 @@ index 2b220c9..8a46e7c 100644
              bool obj_target2 = (second_targets & (1u << 4)) != 0;
 -            auto emit_obj = [&](int tex_x, int tex_y, int screen_x) {
 -                if (screen_x < 0 || screen_x >= static_cast<int>(kScreenWidth)) return;
--                if (!layer_enabled(static_cast<uint32_t>(screen_x), 4)) return;
--                int tile_x_in_sprite = tex_x >> 3;
--                int tile_y_in_sprite = tex_y >> 3;
--                int px_in_tile = tex_x & 7;
--                int py_in_tile = tex_y & 7;
--                uint32_t this_tile;
--                if (obj_1d_mapping) {
--                    this_tile = tile_num + (tile_y_in_sprite * tiles_w + tile_x_in_sprite) *
--                                            (color256 ? 2u : 1u);
--                } else {
--                    this_tile = tile_num + (tile_y_in_sprite * 32u) +
--                                tile_x_in_sprite * (color256 ? 2u : 1u);
--                }
--                uint32_t tile_off = obj_tile_base + this_tile * 32u;
--                uint8_t pal_index;
--                if (color256) {
--                    uint32_t off = tile_off + py_in_tile * 8 + px_in_tile;
--                    if (off + 1 > 96u * 1024u) return;
--                    pal_index = vram[off];
--                    if (pal_index == 0) return;
--                } else {
--                    uint32_t off = tile_off + py_in_tile * 4 + (px_in_tile / 2);
--                    if (off + 1 > 96u * 1024u) return;
--                    uint8_t b = vram[off];
--                    pal_index = (px_in_tile & 1) ? (b >> 4) : (b & 0x0F);
--                    if (pal_index == 0) return;
--                    pal_index = static_cast<uint8_t>(pal_index | (palette_bank << 4));
 +            const bool is_hires_obj = hires_active && !color256 && tile_num * 32u < custom.tile_bytes;
 +            if (is_hires_obj) {
 +                HiresObjDraw d{};
@@ -3420,8 +3424,7 @@ index 2b220c9..8a46e7c 100644
 +                    d.pb = read_s16(ag, 0x0E);
 +                    d.pc = read_s16(ag, 0x16);
 +                    d.pd = read_s16(ag, 0x1E);
-                 }
--                const uint16_t color = load_u16_le(&obj_pal[pal_index * 2]);
++                }
 +                d.mosaic_w = static_cast<uint8_t>(mosaic.width);
 +                d.mosaic_h = static_cast<uint8_t>(mosaic.height);
 +                d.tile_snap_idx = tile_snap_idx;
@@ -3437,7 +3440,35 @@ index 2b220c9..8a46e7c 100644
 +            const bool hires_draw = is_hires_obj || is_pack_obj;
 +            [[maybe_unused]] int source_width = sw, source_height = sh;
 +            const auto emit_sample = [&](int screen_x, auto sample_index) {
-+                if (!layer_enabled(static_cast<uint32_t>(screen_x), 4)) return;
+                 if (!layer_enabled(static_cast<uint32_t>(screen_x), 4)) return;
+-                int tile_x_in_sprite = tex_x >> 3;
+-                int tile_y_in_sprite = tex_y >> 3;
+-                int px_in_tile = tex_x & 7;
+-                int py_in_tile = tex_y & 7;
+-                uint32_t this_tile;
+-                if (obj_1d_mapping) {
+-                    this_tile = tile_num + (tile_y_in_sprite * tiles_w + tile_x_in_sprite) *
+-                                            (color256 ? 2u : 1u);
+-                } else {
+-                    this_tile = tile_num + (tile_y_in_sprite * 32u) +
+-                                tile_x_in_sprite * (color256 ? 2u : 1u);
+-                }
+-                uint32_t tile_off = obj_tile_base + this_tile * 32u;
+-                uint8_t pal_index;
+-                if (color256) {
+-                    uint32_t off = tile_off + py_in_tile * 8 + px_in_tile;
+-                    if (off + 1 > 96u * 1024u) return;
+-                    pal_index = vram[off];
+-                    if (pal_index == 0) return;
+-                } else {
+-                    uint32_t off = tile_off + py_in_tile * 4 + (px_in_tile / 2);
+-                    if (off + 1 > 96u * 1024u) return;
+-                    uint8_t b = vram[off];
+-                    pal_index = (px_in_tile & 1) ? (b >> 4) : (b & 0x0F);
+-                    if (pal_index == 0) return;
+-                    pal_index = static_cast<uint8_t>(pal_index | (palette_bank << 4));
+-                }
+-                const uint16_t color = load_u16_le(&obj_pal[pal_index * 2]);
 +                const auto index = sample_index();
 +                if (!index) return;
 +                const uint16_t color = load_u16_le(palette + index * 2);
@@ -3641,7 +3672,7 @@ index 2b220c9..8a46e7c 100644
      for (uint32_t x = 0; x < kScreenWidth; ++x) {
          uint8_t* dst = row + x * 3;
          // Alpha blend top (1st target) with the layer below (2nd target). Per
-@@ -1285,27 +2505,67 @@ void render_scanline_internal(uint8_t* rgb,
+@@ -1285,29 +2505,69 @@ void render_scanline_internal(uint8_t* rgb,
          // EVA=0/EVB=16 is a valid blend (1st target fully fades into the 2nd) —
          // the Oak-intro character fade endpoint that previously snapped back to
          // opaque, leaving body/feet (BG2 + semi-transparent OBJ) out of sync.
@@ -3673,10 +3704,9 @@ index 2b220c9..8a46e7c 100644
 +            to_rgb888(top[x].color(), dst);
          }
      }
--    return;
-+    return;
-+}
-+
+     return;
+ }
+ 
 +void render_scanline_internal(uint8_t* rgb,
 +                              uint32_t y,
 +                              uint16_t dispcnt,
@@ -3717,9 +3747,11 @@ index 2b220c9..8a46e7c 100644
 +                                             kScreenWidth, kScreenHeight, nullptr, hires_slot,
 +                                             obj_id_row);
 +    }
- }
- 
++}
++
  // ── Wide (view-expanded) scanline compositor ────────────────────────────────
+ // Renders output scanline `y` into an `out_w`-pixel row, where output column x
+ // maps to hardware column hx = x - ox (ox = left margin). This path is ONLY
 @@ -1322,55 +2582,52 @@ void render_scanline_internal(uint8_t* rgb,
  // (left) and x>=240 sprites (right) both appear in the margins. Signed `y`
  // addresses authored vertical rows, where raw OAM/affine/bitmap extrapolation
@@ -3944,7 +3976,7 @@ index 2b220c9..8a46e7c 100644
 +        if constexpr (TrackSecond) std::copy_n(native_text->second, kVanW, second + ox);
 +    } else {
 +        init_span(0, out_w);
-+    }
+     }
 +    // Tile pack (see render_scanline_internal_impl). A reused native center
 +    // carries no per-layer samples, so it disables capture.
 +    const bool pack_touch = hires_slot && tile_pack_touch() &&
@@ -3971,7 +4003,7 @@ index 2b220c9..8a46e7c 100644
 +        cap_line->second_targets = static_cast<uint8_t>(second_targets);
 +        cap_line->backdrop = backdrop_color;
 +        cap_line->pal_snap = pack_frame->snapshot_bg_pal(pal);
-     }
++    }
 +    const auto pack_layer_row = [&](uint32_t layer, int key) -> uint32_t* {
 +        if (!pack_capture) return nullptr;
 +        uint32_t* refs = pack_frame->bg_ref.data() +
@@ -4127,17 +4159,6 @@ index 2b220c9..8a46e7c 100644
 -                pal_idx = (px & 1u) ? (packed >> 4) : (packed & 0x0Fu);
 -                pal_idx = static_cast<uint8_t>(
 -                    pal_idx | static_cast<uint8_t>(palette_bank << 4));
--            }
--            if ((pal_idx & (color256 ? 0xFFu : 0x0Fu)) == 0) continue;
--            const uint16_t color = load_u16_le(&pal[pal_idx * 2]);
--            const bool sample_blend = xy_remapped
--                ? (window_control_at_xy(sample_hx, sample_y) & 0x20) != 0
--                : blend_enabled(x);
--            submit(x, color,
--                   static_cast<int>(bg_priority * 256u + 128u + layer),
--                   static_cast<uint8_t>(layer),
--                   sample_blend && ((first_targets & (1u << layer)) != 0),
--                   (second_targets & (1u << layer)) != 0);
 +            const uint32_t flip_x = (entry & 0x0400u) ? 7u : 0u;
 +            const uint32_t py = (tex_y & 7u) ^ ((entry & 0x0800u) ? 7u : 0u);
 +            const uint32_t tile_row = char_base + ((entry & 0x03ffu) * 8u + py) * row_bytes;
@@ -4198,7 +4219,17 @@ index 2b220c9..8a46e7c 100644
 +                opaque &= opaque - 1u;
 +                if (!layer_masked || layer_enabled(x, layer))
 +                    paint(x, sample_index(x));
-+            }
+             }
+-            if ((pal_idx & (color256 ? 0xFFu : 0x0Fu)) == 0) continue;
+-            const uint16_t color = load_u16_le(&pal[pal_idx * 2]);
+-            const bool sample_blend = xy_remapped
+-                ? (window_control_at_xy(sample_hx, sample_y) & 0x20) != 0
+-                : blend_enabled(x);
+-            submit(x, color,
+-                   static_cast<int>(bg_priority * 256u + 128u + layer),
+-                   static_cast<uint8_t>(layer),
+-                   sample_blend && ((first_targets & (1u << layer)) != 0),
+-                   (second_targets & (1u << layer)) != 0);
          }
      };
      auto render_affine_bg = [&](uint32_t layer, uint32_t cnt_off,
@@ -4827,7 +4858,7 @@ index 2b220c9..8a46e7c 100644
 +                to_rgb888(clean555, &hf.clean_bg_rgb[(row_base + x) * 3u]);
 +            }
 +            hf.pixel_flags[row_base + x] = flags;
-+        }
+         }
 +    }
 +    if (obj_id_row) {
 +        for (uint32_t x = first; x < end; ++x)
@@ -4838,7 +4869,7 @@ index 2b220c9..8a46e7c 100644
 +            for (uint32_t x = first; x < end; ++x)
 +                to_rgb888(top[x].color(), row + x * 3);
 +            return;
-         }
++        }
 +    }
 +    for (uint32_t x = first; x < end; ++x) {
 +        uint8_t* dst = row + x * 3;
@@ -7527,7 +7558,7 @@ index 22ca157..d322cc8 100644
 +            make_primary_controller(b, next);
 +        }
 +        return;
-+    }
+     }
 +    for (auto it = b->extra_pads.begin(); it != b->extra_pads.end(); ++it) {
 +        if (pad_instance_id(*it) != id) continue;
 +        SDL_GameControllerClose(*it);
@@ -7545,7 +7576,7 @@ index 22ca157..d322cc8 100644
 +        return button < SDL_CONTROLLER_BUTTON_MAX &&
 +               SDL_GameControllerGetButton(
 +                   pad, static_cast<SDL_GameControllerButton>(button));
-     }
++    }
 +    const int encoded = code - 100;
 +    const int axis = encoded / 2;
 +    const bool positive = (encoded & 1) != 0;
@@ -9204,18 +9235,10 @@ index 22ca157..d322cc8 100644
           pad_toggle_available(b) || touch_input_enabled(b));
      if (!chrome && !menu_open) return;
  
-@@ -1493,52 +3452,356 @@ PresentationLayout current_presentation_layout(Backend* b, int* out_w, int* out_
-         layout.height > 0 && layout.height < drawable_h) {
-         layout.y = std::min(b->safe_insets.top, drawable_h - layout.height);
-     }
--    *out_w = drawable_w;
--    *out_h = drawable_h;
--    return layout;
-+    *out_w = drawable_w;
-+    *out_h = drawable_h;
-+    return layout;
-+}
-+
+@@ -1498,6 +3457,40 @@ PresentationLayout current_presentation_layout(Backend* b, int* out_w, int* out_
+     return layout;
+ }
+ 
 +#if !defined(__ANDROID__) && SDL_VERSION_ATLEAST(2, 0, 18)
 +bool software_frame_fills_output(Backend* b, const PresentationLayout& layout) {
 +    if (!b->software_renderer || layout.x != 0 || layout.y != 0 ||
@@ -9250,48 +9273,24 @@ index 22ca157..d322cc8 100644
 +}
 +#endif
 +
-+void publish_touch_presentation(Backend* b) {
-+    TouchPresentation p;
-+    p.drawable_width = b->last_drawable_w;
-+    p.drawable_height = b->last_drawable_h;
-+    p.layout = b->last_layout;
-+    p.view_width = b->base_w;
-+    p.view_height = b->base_h;
-+    p.extra_left = b->margin_left;
-+    p.extra_right = b->margin_right;
-+    p.extra_top = b->margin_top;
-+    p.extra_bottom = b->margin_bottom;
-+    p.drawable_px_per_mm = b->px_per_mm;
-+    p.safe_insets = b->safe_insets;
-+    TouchHub::instance().set_presentation(p);
-+}
-+
+ void publish_touch_presentation(Backend* b) {
+     TouchPresentation p;
+     p.drawable_width = b->last_drawable_w;
+@@ -1514,6 +3507,9 @@ void publish_touch_presentation(Backend* b) {
+     TouchHub::instance().set_presentation(p);
+ }
+ 
 +// Keys held by GBARECOMP_TEST_UI_SCRIPT keydown=/keyup= (hidden test runs).
 +bool g_test_held_keys[SDL_NUM_SCANCODES] = {};
 +
-+#if defined(GBARECOMP_RUNTIME_UI)
-+// Open the runtime settings menu from a touch gesture and make sure the
-+// fingers that triggered it cannot click the freshly opened menu.
-+void open_runtime_menu_from_touch(Backend* b) {
-+    if (!b->runtime_ui || recomp_runtime_ui_is_open(b->runtime_ui)) return;
-+    int active_fingers = 0;
-+    for (const auto& t : b->touches)
-+        if (t.active) ++active_fingers;
-+    recomp_runtime_ui_open(b->runtime_ui);
-+    b->runtime_ui_suppressed_touch_releases = active_fingers;
-+    b->runtime_ui_suppress_touch_until =
-+        active_fingers ? 0 : SDL_GetTicks() + 250;
-+    if (b->runtime_imgui_ready) {
-+        ImGui::SetCurrentContext(b->runtime_imgui_context);
-+        ImGui::GetIO().ClearInputMouse();
-+    }
-+    TouchHub::instance().cancel_all(touch_clock_ms());
-+    clear_touches(b);
-+}
-+#endif
-+
-+#if defined(GBARECOMP_RUNTIME_UI)
-+
+ #if defined(GBARECOMP_RUNTIME_UI)
+ // Open the runtime settings menu from a touch gesture and make sure the
+ // fingers that triggered it cannot click the freshly opened menu.
+@@ -1537,8 +3533,275 @@ void open_runtime_menu_from_touch(Backend* b) {
+ 
+ #if defined(GBARECOMP_RUNTIME_UI)
+ 
+-bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
 +bool pad_code_in(const int codes[Backend::kPadBindSlots], int code) {
 +    for (int slot = 0; slot < Backend::kPadBindSlots; ++slot)
 +        if (codes[slot] == code) return true;
@@ -9437,22 +9436,8 @@ index 22ca157..d322cc8 100644
 +        for (const auto& k : kCmds)
 +            if (c == k.name) recomp_runtime_ui_handle_input(ui, k.input, 1, 0);
 +    }
- }
- 
--void publish_touch_presentation(Backend* b) {
--    TouchPresentation p;
--    p.drawable_width = b->last_drawable_w;
--    p.drawable_height = b->last_drawable_h;
--    p.layout = b->last_layout;
--    p.view_width = b->base_w;
--    p.view_height = b->base_h;
--    p.extra_left = b->margin_left;
--    p.extra_right = b->margin_right;
--    p.extra_top = b->margin_top;
--    p.extra_bottom = b->margin_bottom;
--    p.drawable_px_per_mm = b->px_per_mm;
--    p.safe_insets = b->safe_insets;
--    TouchHub::instance().set_presentation(p);
++}
++
 +void test_ui_shot(Backend* b) {
 +    if (b->test_ui_shot.empty()) return;
 +    int w = 0, h = 0;
@@ -9466,42 +9451,23 @@ index 22ca157..d322cc8 100644
 +        if (s) SDL_FreeSurface(s);
 +    }
 +    b->test_ui_shot.clear();
- }
- 
--#if defined(GBARECOMP_RUNTIME_UI)
--// Open the runtime settings menu from a touch gesture and make sure the
--// fingers that triggered it cannot click the freshly opened menu.
--void open_runtime_menu_from_touch(Backend* b) {
--    if (!b->runtime_ui || recomp_runtime_ui_is_open(b->runtime_ui)) return;
--    int active_fingers = 0;
--    for (const auto& t : b->touches)
--        if (t.active) ++active_fingers;
--    recomp_runtime_ui_open(b->runtime_ui);
--    b->runtime_ui_suppressed_touch_releases = active_fingers;
--    b->runtime_ui_suppress_touch_until =
--        active_fingers ? 0 : SDL_GetTicks() + 250;
--    if (b->runtime_imgui_ready) {
--        ImGui::SetCurrentContext(b->runtime_imgui_context);
--        ImGui::GetIO().ClearInputMouse();
++}
++
 +// A held d-pad / stick direction repeats in the open menu (keyboard arrows
 +// already repeat through SDL's key repeat): 380 ms, then every 75 ms.
 +void runtime_ui_repeat(Backend* b) {
 +    if (!b->runtime_ui || !recomp_runtime_ui_is_open(b->runtime_ui)) {
 +        b->menu_repeat_input = -1;
 +        return;
-     }
--    TouchHub::instance().cancel_all(touch_clock_ms());
--    clear_touches(b);
++    }
 +    if (b->menu_repeat_input < 0) return;
 +    const Uint32 now = SDL_GetTicks();
 +    if (static_cast<Sint32>(now - b->menu_repeat_next) < 0) return;
 +    b->menu_repeat_next = now + 75;
 +    recomp_runtime_ui_handle_input(
 +        b->runtime_ui, static_cast<RecompRuntimeUiInput>(b->menu_repeat_input), 1, 1);
- }
--#endif
- 
--#if defined(GBARECOMP_RUNTIME_UI)
++}
++
 +#if defined(RECOMP_RUNTIME_UI_HAS_BINDINGS)
 +// The menu is waiting for a new binding: the next key, button or axis is it.
 +// Esc cancels, Backspace / Delete clear; for a keyboard binding the
@@ -9575,8 +9541,7 @@ index 22ca157..d322cc8 100644
 +    }
 +}
 +#endif
- 
--bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
++
 +bool runtime_ui_event(Backend* b, RecompRuntimeUi* ui, const SDL_Event& e) {
      if (!ui) return false;
 +#if defined(RECOMP_RUNTIME_UI_HAS_BINDINGS)
@@ -10836,7 +10801,7 @@ index 22ca157..d322cc8 100644
 +                    break;
 +                }
 +            }
-+        }
+         }
 +        // Host-side A/B autofire bindings (bits 10/11 in gamepad.ini).
 +        for (int t = 0; t < 2; ++t) {
 +            for (int slot = 0; slot < Backend::kPadBindSlots; ++slot) {
@@ -10846,7 +10811,7 @@ index 22ca157..d322cc8 100644
 +                    break;
 +                }
 +            }
-         }
++        }
 +    });
 +    // Two frames pressed, two released at 60 Hz = 15 presses/second.
 +    if (b->autofire_phase & 2u) {
@@ -14366,7 +14331,8 @@ index 7bc6a4a..5be43ad 100644
              window.push_audio_samples(output.audio.data(),output.audio.size());
 +            has_presented=true;
 +            presented=true;
-+        }
+         }
+-        if (step==GbaNetplayMatch::Step::Idle) pacer.idle();
 +#if defined(GBARECOMP_RUNTIME_UI)
 +        const bool ui_open = ui_ctx.ui && recomp_runtime_ui_is_open(ui_ctx.ui);
 +        if (!presented && ui_open) {
@@ -14398,8 +14364,7 @@ index 7bc6a4a..5be43ad 100644
 +                last_present_time=GbaNetplayPacer::Clock::now();
 +                present_cost=last_present_time-interp_now;
 +            }
-         }
--        if (step==GbaNetplayMatch::Step::Idle) pacer.idle();
++        }
 +        if (step==GbaNetplayMatch::Step::Idle) pacer.idle(!frame_due);
      }
  }
@@ -14778,7 +14743,10 @@ index 967db7a..6438854 100644
 -        auto bytes = gba::save_device_state(m.bus,m.ppu);
 -        a.vector(bytes,4*1024*1024);
 +        gba::write_device_state(a,m.bus,m.ppu,!presentation_machine_);
-+    }
+     }
+-    auto link = link_state();
+-    a.vector(link,1024*1024);
+-    return a.take();
 +    write_link_state(a);
 +    auto out = a.take();
 +    last_state_size_ = out.size();
@@ -14801,10 +14769,7 @@ index 967db7a..6438854 100644
 +        previous.ppu.set_presentation_observer(nullptr);
 +        current.ppu.set_presentation_observer(observer);
 +        if (observer && restoring) observer->restored();
-     }
--    auto link = link_state();
--    a.vector(link,1024*1024);
--    return a.take();
++    }
 +}
 +void GbaMultiplayerSession::exchange_retained_timeline() {
 +    if (!retained_in_use_ || runtime_has_resumable_context())
@@ -15193,8 +15158,8 @@ index d67be8a..9bb1245 100644
 -    default: return false;
 +        return SliceKind::Pure;
 +    default: return SliceKind::Reject;
-+    }
-+}
+     }
+ }
 +
 +struct CachedInstruction {
 +    bool valid = false;
@@ -15249,7 +15214,7 @@ index d67be8a..9bb1245 100644
 +        if (!alternate.valid) return decode_cache_miss(alternate, pc, thumb, word);
 +        const auto& previous = primary.instruction;
 +        cache.displaced[overflow_slot(previous.pc, previous.thumb, previous.raw)] = primary;
-     }
++    }
 +    return decode_cache_miss(primary, pc, thumb, word);
 +}
 +
@@ -15316,7 +15281,7 @@ index d67be8a..9bb1245 100644
 +    // Compile the safety-only check separately so it can omit reuse checks.
 +    if (checked_instruction) return slice_safe<true>(bus, cpu, checked_instruction);
 +    return slice_safe<false>(bus, cpu, nullptr);
- }
++}
  }
 diff --git a/src/runtime/multiplayer_slice.h b/src/runtime/multiplayer_slice.h
 index 97ce71f..258ec97 100644
