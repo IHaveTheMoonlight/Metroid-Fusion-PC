@@ -1,4 +1,5 @@
 #include "mf_music.h"
+#include "mf_replay.h"
 #include "mf_sprites.h"
 #include "recomp_launcher.h"
 
@@ -13,6 +14,11 @@
 // MfSkinPack::load clears the in-game skin cache (src/mf_skin.cpp), which
 // this launcher-only test does not link.
 void mf_skin_invalidate_cache() {}
+
+// The replay recorder reads guest RAM through the bus; with the stubs at
+// zero the game mode is never "in game", so a tick records nothing.
+extern "C" uint8_t bus_read_u8(uint32_t) { return 0; }
+extern "C" uint16_t bus_read_u16(uint32_t) { return 0; }
 
 namespace {
 
@@ -317,6 +323,35 @@ int main(int argc, char** argv) {
             if (!ok || ec || pack_size < 100000 || st != 1) failed = 1;
             if (!std::getenv("MF_TEST_KEEP")) std::filesystem::remove(pack, ec);
         }
+    }
+
+    if (!failed) {
+        // Replay recorder: a tick with no game running records nothing,
+        // and the HTML export embeds the trace and captured minimap.
+        mf_replay_reset();
+        mf_replay_tick();
+        if (!mf_replay_data().samples.empty()) failed = 1;
+        MfReplayData data;
+        data.has_map[1] = true;
+        data.minimaps[1].assign(1024, 0xA0);
+        data.minimaps[1][5 * 32 + 7] = 0x123;
+        data.samples = {{0.0f, 1, 3, 7.2f, 5.1f},
+                        {15.0f, 1, 3, 9.8f, 5.9f},
+                        {30.0f, 2, 0, 3.0f, 4.0f}};
+        const auto html = exe.parent_path() / "mf_replay_test.html";
+        const bool ok = mf_replay_write_html(html.string().c_str(), data);
+        const std::string text = ok ? read_text(html) : std::string();
+        const bool content = ok &&
+                             text.find("Sector 1 (SRX)") != std::string::npos &&
+                             text.find("[0,1,72,51]") != std::string::npos &&
+                             text.find("[300,2,30,40]") != std::string::npos;
+        std::printf("replay html=%d content=%d bytes=%zu name=%d p0=%d p2=%d\n",
+                    ok ? 1 : 0, content ? 1 : 0, text.size(),
+                    text.find("Sector 1 (SRX)") != std::string::npos ? 1 : 0,
+                    text.find("[0,1,72,51]") != std::string::npos ? 1 : 0,
+                    text.find("[300,2,30,40]") != std::string::npos ? 1 : 0);
+        if (!content) failed = 1;
+        if (!std::getenv("MF_TEST_KEEP")) std::filesystem::remove(html, ec);
     }
 
     if (std::getenv("MF_TEST_KEEP")) return failed ? 1 : 0;

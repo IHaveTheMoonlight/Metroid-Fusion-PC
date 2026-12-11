@@ -14,6 +14,7 @@
 #include "mf_lighting.h"
 #include "mf_hd_pack.h"
 #include "mf_zoom.h"
+#include "mf_replay.h"
 #include "recomp_runtime_ui.h"
 #include "mf_tracker.h"
 #include <filesystem>
@@ -112,12 +113,17 @@ int main(int argc, char** argv) {
     // Item tracker: its own window, toggled from the launcher option or the
     // in-game menu (Display > Item tracker window).
     options.aux_window_event = mf_tracker_window_event;
-    options.aux_window_tick = mf_tracker_tick;
+    options.aux_window_tick = [] {
+        mf_tracker_tick();
+        mf_replay_tick();
+    };
     // Lighting (Graphics > Lighting): drawn over the picture by the host.
     mf_lighting_init((executable.parent_path() / "config.ini").string().c_str());
     options.host_overlay = mf_lighting_overlay;
     // Camera zoom-out (config.ini camera_zoom): 1.25x more world on each axis.
     mf_zoom_init((executable.parent_path() / "config.ini").string().c_str());
+    // Run replay recorder (Audio > Record replay / Export replay).
+    mf_replay_init((executable.parent_path() / "config.ini").string().c_str());
     options.view_zoom_percent = mf_zoom_view_percent;
     // Plus Audio > Music volume / Sound effects volume, and Cheats > Infinite
     // health / missiles / power bombs.
@@ -129,6 +135,7 @@ int main(int argc, char** argv) {
             menu_items.insert(menu_items.end(), first, first + n);
         };
         add(mf_audio_levels_menu_items(&n));
+        add(mf_replay_menu_items(&n));
         add(mf_tracker_menu_items(&n));
         add(mf_extras_menu_items(&n));
         add(mf_difficulty_menu_items(&n));
@@ -139,14 +146,16 @@ int main(int argc, char** argv) {
         options.ui_extra_item_count = menu_items.size();
     }
     options.ui_get = [](const char* key, int* value) {
-        return mf_audio_levels_ui_get(key, value) || mf_tracker_ui_get(key, value) ||
+        return mf_audio_levels_ui_get(key, value) || mf_replay_ui_get(key, value) ||
+               mf_tracker_ui_get(key, value) ||
                        mf_extras_ui_get(key, value) || mf_difficulty_ui_get(key, value) ||
                        mf_language_ui_get(key, value) || mf_lighting_ui_get(key, value) ||
                        mf_zoom_ui_get(key, value)
                    ? 1 : 0;
     };
     options.ui_set = [](const char* key, int value) {
-        return mf_audio_levels_ui_set(key, value) || mf_tracker_ui_set(key, value) ||
+        return mf_audio_levels_ui_set(key, value) || mf_replay_ui_set(key, value) ||
+               mf_tracker_ui_set(key, value) ||
                        mf_extras_ui_set(key, value) || mf_difficulty_ui_set(key, value) ||
                        mf_language_ui_set(key, value) || mf_lighting_ui_set(key, value) ||
                        mf_zoom_ui_set(key, value)
@@ -155,8 +164,10 @@ int main(int argc, char** argv) {
     options.ui_get_text = [](const char* key, char* buf, std::size_t len) {
         return mf_audio_levels_ui_get_text(key, buf, len);
     };
+    options.ui_action = [](const char* key) { return mf_replay_ui_action(key); };
     options.ui_enabled = [](const char* key) {
-        return mf_audio_levels_ui_enabled(key) && mf_tracker_ui_enabled(key) &&
+        return mf_audio_levels_ui_enabled(key) && mf_replay_ui_enabled(key) &&
+               mf_tracker_ui_enabled(key) &&
                        mf_extras_ui_enabled(key) && mf_difficulty_ui_enabled(key) &&
                        mf_language_ui_enabled(key) && mf_lighting_ui_enabled(key)
                    ? 1 : 0;
