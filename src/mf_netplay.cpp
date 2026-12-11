@@ -1560,6 +1560,12 @@ bool mf_http_get(const std::string& url, long timeout_seconds, std::string* body
     return r.error.empty() && r.status != 0;
 }
 
+// True when this session is the same-machine two-window local co-op
+// (host armed by the launcher button, or the spawned peer window).
+bool mf_local_coop_active() {
+    return g.local_coop || std::getenv("MF_LOCAL_COOP_PEER_LOG") != nullptr;
+}
+
 void mf_download_peer_skins() {
     mf_clear_peer_skins();
     for (const auto& member : g.members) {

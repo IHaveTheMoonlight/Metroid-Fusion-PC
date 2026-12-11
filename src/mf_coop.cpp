@@ -15,6 +15,10 @@
 #include "multiplayer_launch.h"
 #include "multiplayer_session.h"
 
+#include <SDL.h>
+
+namespace gbarecomp_seam { bool mf_local_coop_active(); }
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -95,6 +99,7 @@ constexpr Byte omega_hangar_room = 63;
 // Active multiplayer session options (agreed via lobby/handshake).
 std::uint32_t g_coop_options = 0;
 unsigned g_coop_local_seat = 0;
+bool g_local_coop_focus_gate = false;  // two-window co-op: pad drives the focused window only
 bool g_pickup_alerts_enabled = true;
 
 // Host-only pickup alert queue (presentation only; never enters guest state).
@@ -1190,13 +1195,26 @@ unsigned coop_game_input_mask(GbaMultiplayerSession& session) {
     const auto mode=Room(host).mode;
     const bool briefing=mode==3 && host.iwram_ptr()[map_reason_offset]==1;
     const unsigned all_seats=(1u<<seats)-1u;
-    if (mode!=0 && mode!=7 && !briefing) return all_seats;
-    for (unsigned seat=1;seat<seats;++seat) {
-        const auto& peer=session.input_machine(seat).bus;
-        if (Room(peer).mode!=mode || (briefing && peer.iwram_ptr()[map_reason_offset]!=1))
-            return all_seats;
+    unsigned mask;
+    if (mode!=0 && mode!=7 && !briefing) {
+        mask=all_seats;
+    } else {
+        mask=1u;
+        for (unsigned seat=1;seat<seats;++seat) {
+            const auto& peer=session.input_machine(seat).bus;
+            if (Room(peer).mode!=mode || (briefing && peer.iwram_ptr()[map_reason_offset]!=1)) {
+                mask=all_seats;
+                break;
+            }
+        }
     }
-    return 1u;
+    // Two-window local co-op shares one physical gamepad between two
+    // processes: only the focused window's seat consumes its buttons,
+    // so the pad drives whichever Samus the player is looking at.
+    if (g_local_coop_focus_gate && g_coop_local_seat<seats &&
+        SDL_GetKeyboardFocus() == nullptr)
+        mask &= ~(1u<<g_coop_local_seat);
+    return mask;
 }
 
 template <bool mars>
@@ -1844,7 +1862,11 @@ void compose_coop(GbaMultiplayerSession& session, unsigned seat, Byte* pixels, s
         const auto arm=read32(graphics+0x28);
         const auto placement=read16(graphics+0x26);
         MfSamusTiles samus_sheet;
-        const auto& skin = mf_peer_skin(remote_seat);
+        const auto& peer_skin = mf_peer_skin(remote_seat);
+        // Loopback two-window co-op has no lobby skin exchange, but both
+        // windows share this machine's pack file: use it for the remote.
+        const auto& skin = (peer_skin.empty() && g_local_coop_focus_gate)
+                               ? mf_local_skin() : peer_skin;
         mf_samus_tiles(remote, samus_sheet, skin);
         const unsigned pal_bytes = std::min<unsigned>(read16(r + samus_palette_length_offset), 96u);
         const unsigned pal_colors = pal_bytes / 2u;
@@ -1938,6 +1960,7 @@ int coop_music_playback_active() {
 void coop_session_init(std::uint32_t game_options, unsigned local_seat) {
     g_coop_options = game_options;
     g_coop_local_seat = local_seat;
+    g_local_coop_focus_gate = gbarecomp_seam::mf_local_coop_active();
     g_pickup_alerts_enabled = mf_coop_pickup_alerts_enabled();
     reset_pickup_alerts();
     mf_music_reload();
