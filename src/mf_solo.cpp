@@ -188,7 +188,7 @@ void mf_solo_rom_init(const uint8_t* rom, std::size_t size, bool, bool, const ch
     mf_skin_set_beta_hud(beta_life_bar);
     mf_tracker_rom_init(rom, size, config_path.c_str(), item_tracker);
     mf_audio_levels_init(config_path.c_str());
-    mf_replay_init(config_path.c_str());  // re-read after the launcher
+    mf_replay_init(config_path.c_str(), rom, size);  // re-read after the launcher
     mf_extras_init(rom, size, config_path.c_str(), extras);
     mf_difficulty_init(rom, size, difficulty);
     mf_language_init(rom, size, config_path.c_str(), language);

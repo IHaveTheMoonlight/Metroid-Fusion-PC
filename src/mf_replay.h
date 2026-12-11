@@ -1,11 +1,12 @@
 // mf_replay.h - run replay recording: Samus's path through the map.
 //
 // While playing (solo), the recorder samples Samus's sector, room and
-// continuous minimap position a few times a second, and keeps a rolling
-// copy of each visited sector's minimap tiles from EWRAM. The trace can
-// be exported as a self-contained HTML page (replays/*.html) that animates
-// the route sector by sector until the game is beaten (auto-exported when
-// the ending mode starts) or on demand from the Audio menu.
+// continuous minimap position a few times a second, records minimap tile
+// changes (so the explored map fills in over time) and equipment changes
+// (item pickups). The trace can be exported as a self-contained HTML page
+// (replays/*.html) that animates the route sector by sector until the
+// game is beaten (auto-exported when the ending mode starts) or on
+// demand from the Audio menu.
 #pragma once
 
 #include <array>
@@ -25,15 +26,36 @@ struct MfReplaySample {
                            // resumed session): no trail segment into it
 };
 
+// One minimap tile change, so the replay viewer can rebuild each
+// sector's map exactly as the player saw it at any moment.
+struct MfReplayMapEvent {
+    float t = 0.0f;
+    std::uint8_t area = 0;
+    std::uint16_t index = 0;  // y * 32 + x in the 32x32 minimap
+    std::uint16_t value = 0;  // new tile value
+};
+
+// One collected item (major upgrade, tank, security level, metroid),
+// detected by diffing the equipment state between samples.
+struct MfReplayItemEvent {
+    float t = 0.0f;
+    std::uint8_t area = 0;
+    float mx = 0.0f;
+    float my = 0.0f;
+    std::string name;
+};
+
 struct MfReplayData {
     std::vector<MfReplaySample> samples;
-    std::array<std::vector<std::uint16_t>, 7> minimaps;  // 32x32 tiles per area
-    std::array<bool, 7> has_map{};
+    std::vector<MfReplayMapEvent> map_events;
+    std::vector<MfReplayItemEvent> item_events;
     bool beaten = false;
 };
 
-// Called once at boot with the config.ini path (record_replay toggle).
-void mf_replay_init(const char* config_path);
+// Called once at solo boot with the config.ini path (record_replay
+// toggle) and the ROM (for the MARS permanent-upgrade layout check).
+void mf_replay_init(const char* config_path, const std::uint8_t* rom,
+                    std::size_t rom_size);
 
 // Per-frame host tick (chained after the item tracker in the game).
 void mf_replay_tick();

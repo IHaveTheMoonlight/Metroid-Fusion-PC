@@ -333,9 +333,8 @@ int main(int argc, char** argv) {
         mf_replay_tick();
         if (!mf_replay_data().samples.empty()) failed = 1;
         MfReplayData data;
-        data.has_map[1] = true;
-        data.minimaps[1].assign(1024, 0xA0);
-        data.minimaps[1][5 * 32 + 7] = 0x123;
+        data.map_events = {{0.0f, 1, 167, 0x123}, {15.0f, 1, 168, 0x45}};
+        data.item_events = {{15.0f, 1, 9.8f, 5.9f, "Missile Tank"}};
         data.samples = {{0.0f, 1, 3, 7.2f, 5.1f},
                         {15.0f, 1, 3, 9.8f, 5.9f},
                         {30.0f, 2, 0, 3.0f, 4.0f, true}};
@@ -346,7 +345,9 @@ int main(int argc, char** argv) {
         const bool content = ok &&
                              text.find("Sector 1 (SRX)") != std::string::npos &&
                              text.find("[0,1,72,51]") != std::string::npos &&
-                             text.find("[300,2,30,40,1]") != std::string::npos;
+                             text.find("[300,2,30,40,1]") != std::string::npos &&
+                             text.find("Missile Tank") != std::string::npos &&
+                             text.find("[0,167,291]") != std::string::npos;
         std::printf("replay html=%d content=%d bytes=%zu name=%d p0=%d p2=%d\n",
                     ok ? 1 : 0, content ? 1 : 0, text.size(),
                     text.find("Sector 1 (SRX)") != std::string::npos ? 1 : 0,
@@ -362,8 +363,12 @@ int main(int argc, char** argv) {
         MfReplayData back;
         const bool read_ok = mf_replay_read_checkpoint(ck.string().c_str(), back);
         const bool ck_ok = wrote && read_ok && back.samples.size() == 3 &&
-                           back.samples[2].brk && back.beaten && back.has_map[1] &&
-                           back.minimaps[1][5 * 32 + 7] == 0x123;
+                           back.samples[2].brk && back.beaten &&
+                           back.map_events.size() == 2 &&
+                           back.map_events[0].index == 167 &&
+                           back.map_events[0].value == 0x123 &&
+                           back.item_events.size() == 1 &&
+                           back.item_events[0].name == "Missile Tank";
         std::printf("replay checkpoint=%d content=%d samples=%zu\n",
                     wrote ? 1 : 0, ck_ok ? 1 : 0, back.samples.size());
         if (!ck_ok) failed = 1;

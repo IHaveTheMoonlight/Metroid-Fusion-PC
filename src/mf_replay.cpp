@@ -38,6 +38,8 @@ constexpr std::uint32_t kSamusData = 0x03001244;
 constexpr std::uint32_t kSamusX = kSamusData + 0x16;
 constexpr std::uint32_t kSamusY = kSamusData + 0x18;
 constexpr std::uint32_t kMinimapData = 0x02034800;
+constexpr std::uint32_t kEquipment = 0x03001310;       // gEquipment
+constexpr std::uint32_t kMarsPermanent = 0x0300003B;   // MARS permanent upgrades
 constexpr int kMapDim = 32;
 constexpr std::uint16_t kMapEmpty = 0xA0;
 constexpr std::uint64_t kTicksPerSample = 15;  // host ticks (~60 Hz)
@@ -58,7 +60,20 @@ std::uint64_t g_last_sample_tick = 0;
 float g_elapsed = 0.0f;  // in-game seconds sampled so far
 bool g_exported_ending = false;
 std::size_t g_checkpointed_samples = 0;
+std::size_t g_checkpointed_map_events = 0;
+std::size_t g_checkpointed_item_events = 0;
 bool g_checkpointed_beaten = false;
+bool g_mars = false;
+std::array<std::vector<std::uint16_t>, 7> g_last_map;
+std::array<bool, 7> g_map_seen{};
+
+struct ProgressSnap {
+    std::uint8_t beams = 0, weapons = 0, suit = 0, security = 0;
+    int max_energy = 0, max_missiles = 0, max_pbs = 0, metroids = 0;
+    bool operator==(const ProgressSnap&) const = default;
+};
+ProgressSnap g_prev_progress;
+bool g_prev_progress_valid = false;
 
 std::uint8_t r8(std::uint32_t addr) { return bus_read_u8(addr); }
 std::uint16_t r16(std::uint32_t addr) { return bus_read_u16(addr); }
@@ -89,6 +104,83 @@ bool read_record_enabled() {
         return trim_text(line.substr(eq + 1)) != "0";
     }
     return true;  // recording is on unless turned off
+}
+
+// MARS randomizer detection, mirroring mf_tracker.cpp: valid patcher
+// pointers in the 0x7FF000 table (0xFF padding in the retail ROM).
+bool detect_mars(const std::uint8_t* rom, std::size_t size) {
+    if (!rom || size < 0x800000 || std::memcmp(rom + 0xAC, "AMTE", 4) != 0)
+        return false;
+    auto rom_ptr = [&](std::uint32_t at) -> std::size_t {
+        if (at + 4 > size) return 0;
+        std::uint32_t p = 0;
+        std::memcpy(&p, rom + at, 4);
+        if (p < 0x08000000u || p >= 0x08000000u + size) return 0;
+        return p - 0x08000000u;
+    };
+    const std::size_t tank_inc = rom_ptr(0x7FF00C);
+    const std::size_t metroids = rom_ptr(0x7FF010);
+    return rom_ptr(0x7FF000) && rom_ptr(0x7FF008) && tank_inc && metroids &&
+           tank_inc + 10 <= size && metroids + 2 <= size;
+}
+
+ProgressSnap read_progress() {
+    ProgressSnap p;
+    p.max_energy = r16(kEquipment + 2);
+    p.max_missiles = r16(kEquipment + 6);
+    p.max_pbs = r8(kEquipment + 9);
+    p.beams = r8(kEquipment + 0xA);
+    p.weapons = r8(kEquipment + 0xB);
+    p.suit = r8(kEquipment + 0xC) & 0x7F;  // not the SA-X suit bit
+    const std::uint8_t level = r8(kEquipment + 0xD);
+    if (g_mars) {
+        p.security = level;  // MARS: one bit per level
+        p.beams = static_cast<std::uint8_t>(p.beams | r8(kMarsPermanent));
+        p.weapons = static_cast<std::uint8_t>(p.weapons | r8(kMarsPermanent + 1));
+        p.suit = static_cast<std::uint8_t>(p.suit | (r8(kMarsPermanent + 2) & 0x7F));
+        p.metroids = r8(kMarsPermanent + 3);
+    } else if (level <= 4) {
+        p.security = static_cast<std::uint8_t>((2u << level) - 1u);
+    }
+    return p;
+}
+
+// Equipment bit names in decomp order (include/constants/samus.h).
+constexpr const char* kBeamNames[5] = {"Charge Beam", "Wide Beam", "Plasma Beam",
+                                       "Wave Beam", "Ice Beam"};
+constexpr const char* kWeaponNames[6] = {"Missiles", "Super Missiles", "Ice Missiles",
+                                         "Diffusion Missiles", "Bombs", "Power Bombs"};
+constexpr const char* kSuitNames[7] = {"Hi-Jump Boots", "Speed Booster", "Space Jump",
+                                       "Screw Attack", "Varia Suit", "Gravity Suit",
+                                       "Morph Ball"};
+
+void emit_item_event(const MfReplaySample& sample, const std::string& name) {
+    if (g_data.item_events.size() >= 200000) return;
+    g_data.item_events.push_back({sample.t, sample.area, sample.mx, sample.my, name});
+}
+
+void diff_progress(const ProgressSnap& prev, const ProgressSnap& cur,
+                   const MfReplaySample& sample) {
+    auto bits = [&](std::uint8_t was, std::uint8_t now, const char* const* names,
+                    int count) {
+        for (int i = 0; i < count && i < 8; ++i)
+            if ((now & (1u << i)) && !(was & (1u << i))) emit_item_event(sample, names[i]);
+    };
+    bits(prev.beams, cur.beams, kBeamNames, 5);
+    bits(prev.weapons, cur.weapons, kWeaponNames, 6);
+    bits(prev.suit, cur.suit, kSuitNames, 7);
+    for (int i = 0; i < 8; ++i)
+        if ((cur.security & (1u << i)) && !(prev.security & (1u << i)))
+            emit_item_event(sample, "Security Level " + std::to_string(i));
+    auto tanks = [&](int delta, int per, const char* name) {
+        if (delta <= 0 || per <= 0) return;
+        const int count = std::min(delta / per, 20);
+        for (int i = 0; i < count; ++i) emit_item_event(sample, name);
+    };
+    tanks(cur.max_energy - prev.max_energy, 100, "Energy Tank");
+    tanks(cur.max_missiles - prev.max_missiles, 5, "Missile Tank");
+    tanks(cur.max_pbs - prev.max_pbs, 1, "Power Bomb Tank");
+    tanks(cur.metroids - prev.metroids, 1, "Infant Metroid");
 }
 
 std::filesystem::path replay_export_path() {
@@ -134,14 +226,28 @@ bool write_sample_record(std::ofstream& f, const MfReplaySample& s) {
     return static_cast<bool>(f);
 }
 
-bool write_map_record(std::ofstream& f, int area,
-                      const std::vector<std::uint16_t>& tiles) {
-    char rec[2];
-    rec[0] = 'M';
-    rec[1] = static_cast<char>(area);
-    f.write(rec, 2);
-    f.write(reinterpret_cast<const char*>(tiles.data()),
-            static_cast<std::streamsize>(tiles.size() * sizeof(std::uint16_t)));
+bool write_map_event_record(std::ofstream& f, const MfReplayMapEvent& e) {
+    char rec[10];
+    rec[0] = 'D';
+    std::memcpy(rec + 1, &e.t, 4);
+    rec[5] = static_cast<char>(e.area);
+    std::memcpy(rec + 6, &e.index, 2);
+    std::memcpy(rec + 8, &e.value, 2);
+    f.write(rec, sizeof(rec));
+    return static_cast<bool>(f);
+}
+
+bool write_item_event_record(std::ofstream& f, const MfReplayItemEvent& e) {
+    char rec[15];
+    rec[0] = 'I';
+    std::memcpy(rec + 1, &e.t, 4);
+    rec[5] = static_cast<char>(e.area);
+    std::memcpy(rec + 6, &e.mx, 4);
+    std::memcpy(rec + 10, &e.my, 4);
+    const std::size_t len = std::min<std::size_t>(e.name.size(), 255);
+    rec[14] = static_cast<char>(len);
+    f.write(rec, sizeof(rec));
+    f.write(e.name.data(), static_cast<std::streamsize>(len));
     return static_cast<bool>(f);
 }
 
@@ -156,22 +262,25 @@ void checkpoint_append() {
     std::ofstream f(path, std::ios::binary | std::ios::app);
     if (!f) return;
     if (!exists) {
-        char header[8] = {'M', 'F', 'R', '1', 1, 0, 0, 0};
+        char header[8] = {'M', 'F', 'R', '1', 2, 0, 0, 0};
         f.write(header, sizeof(header));
     }
     for (std::size_t i = g_checkpointed_samples; i < g_data.samples.size(); ++i)
         if (!write_sample_record(f, g_data.samples[i])) return;
+    for (std::size_t i = g_checkpointed_map_events; i < g_data.map_events.size(); ++i)
+        if (!write_map_event_record(f, g_data.map_events[i])) return;
+    for (std::size_t i = g_checkpointed_item_events; i < g_data.item_events.size(); ++i)
+        if (!write_item_event_record(f, g_data.item_events[i])) return;
     if (g_data.beaten && !g_checkpointed_beaten) {
         f.put('B');
         g_checkpointed_beaten = true;
     }
-    for (int area = 0; area < 7; ++area)
-        if (g_data.has_map[area] &&
-            g_data.minimaps[area].size() == 1024 &&
-            !write_map_record(f, area, g_data.minimaps[area]))
-            return;
     f.close();
-    if (f) g_checkpointed_samples = g_data.samples.size();
+    if (f) {
+        g_checkpointed_samples = g_data.samples.size();
+        g_checkpointed_map_events = g_data.map_events.size();
+        g_checkpointed_item_events = g_data.item_events.size();
+    }
 }
 
 bool export_now() {
@@ -210,16 +319,30 @@ const RecompRuntimeUiItem kMenuItems[] = {
 
 }  // namespace
 
-void mf_replay_init(const char* config_path) {
+void mf_replay_init(const char* config_path, const std::uint8_t* rom,
+                    std::size_t rom_size) {
     g_config_path = config_path ? config_path : "";
     g_enabled = read_record_enabled();
+    g_mars = detect_mars(rom, rom_size);
     MfReplayData loaded;
     if (mf_replay_read_checkpoint(checkpoint_path().string().c_str(), loaded)) {
         g_data = std::move(loaded);
         g_elapsed = g_data.samples.empty() ? 0.0f : g_data.samples.back().t;
         g_exported_ending = g_data.beaten;
         g_checkpointed_samples = g_data.samples.size();
+        g_checkpointed_map_events = g_data.map_events.size();
+        g_checkpointed_item_events = g_data.item_events.size();
         g_checkpointed_beaten = g_data.beaten;
+        // Prime the delta baselines from the loaded events so resumed
+        // recording continues the map deltas instead of re-emitting them.
+        for (const auto& ev : g_data.map_events) {
+            if (ev.area >= 7) continue;
+            if (!g_map_seen[ev.area]) {
+                g_last_map[ev.area].assign(1024, kMapEmpty);
+                g_map_seen[ev.area] = true;
+            }
+            if (ev.index < 1024) g_last_map[ev.area][ev.index] = ev.value;
+        }
         std::fprintf(stderr, "[mf_replay] resumed replay (%zu samples)\n",
                      g_data.samples.size());
         std::fflush(stderr);
@@ -232,7 +355,12 @@ void mf_replay_reset() {
     g_last_sample_tick = 0;
     g_exported_ending = false;
     g_checkpointed_samples = 0;
+    g_checkpointed_map_events = 0;
+    g_checkpointed_item_events = 0;
     g_checkpointed_beaten = false;
+    g_prev_progress_valid = false;
+    for (auto& map : g_last_map) map.clear();
+    g_map_seen = {};
     std::error_code ec;
     std::filesystem::remove(checkpoint_path(), ec);
 }
@@ -282,14 +410,33 @@ void mf_replay_tick() {
     if (g_data.samples.size() - g_checkpointed_samples >= 1800)
         checkpoint_append();
 
-    // Keep this sector's latest minimap so the export shows the explored map.
-    auto& map = g_data.minimaps[area];
-    if (map.size() != static_cast<std::size_t>(kMapDim * kMapDim))
-        map.assign(static_cast<std::size_t>(kMapDim * kMapDim), kMapEmpty);
-    for (int i = 0; i < kMapDim * kMapDim; ++i)
-        map[static_cast<std::size_t>(i)] =
+    // Minimap deltas: record only the tiles that changed since the last
+    // capture of this sector, so the viewer can rebuild the map exactly
+    // as the player saw it at any point in the run.
+    if (!g_map_seen[area]) {
+        g_last_map[area].assign(static_cast<std::size_t>(kMapDim * kMapDim),
+                                kMapEmpty);
+        g_map_seen[area] = true;
+    }
+    auto& last_map = g_last_map[area];
+    for (int i = 0; i < kMapDim * kMapDim; ++i) {
+        const std::uint16_t v =
             r16(kMinimapData + 2u * static_cast<std::uint32_t>(i));
-    g_data.has_map[area] = true;
+        if (v != last_map[static_cast<std::size_t>(i)]) {
+            g_data.map_events.push_back(
+                {g_elapsed, area, static_cast<std::uint16_t>(i), v});
+            last_map[static_cast<std::size_t>(i)] = v;
+        }
+    }
+
+    // Item pickups since the last sample, from the equipment state.
+    // Break samples (loads/teleports) re-baseline silently instead of
+    // emitting the loaded state's whole inventory as pickups.
+    const ProgressSnap snap = read_progress();
+    if (!sample.brk && g_prev_progress_valid && !(snap == g_prev_progress))
+        diff_progress(g_prev_progress, snap, sample);
+    g_prev_progress = snap;
+    g_prev_progress_valid = true;
 }
 
 const void* mf_replay_menu_items(std::size_t* count) {
@@ -334,21 +481,45 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
     }
     const float duration = data.samples.back().t;
 
+    // Per-area minimap change events, so the viewer can rebuild each
+    // sector's explored map exactly as it was at any replay time.
     std::ostringstream sectors;
-    sectors << "[";
+    sectors << "{";
     bool first_sector = true;
     for (int area = 0; area < 7; ++area) {
-        if (!data.has_map[area] || data.minimaps[area].size() != 1024) continue;
+        std::ostringstream events;
+        events << "[";
+        bool first_event = true;
+        for (const auto& e : data.map_events) {
+            if (e.area != area) continue;
+            if (!first_event) events << ",";
+            first_event = false;
+            events << "[" << static_cast<int>(e.t * 10.0f + 0.5f) << ","
+                   << e.index << "," << e.value << "]";
+        }
+        events << "]";
+        if (first_event) continue;  // no map changes captured for this area
         if (!first_sector) sectors << ",";
         first_sector = false;
-        sectors << "{\"name\":\"" << kAreas[area] << "\",\"tiles\":[";
-        for (int i = 0; i < 1024; ++i) {
-            if (i) sectors << ",";
-            sectors << data.minimaps[area][static_cast<std::size_t>(i)];
-        }
-        sectors << "]}";
+        sectors << "\"" << area << "\":{\"name\":\"" << kAreas[area]
+                << "\",\"events\":" << events.str() << "}";
     }
-    sectors << "]";
+    sectors << "}";
+
+    std::ostringstream items;
+    items << "[";
+    for (std::size_t i = 0; i < data.item_events.size(); ++i) {
+        const auto& e = data.item_events[i];
+        if (i) items << ",";
+        std::string name = e.name;
+        for (char& ch : name)
+            if (ch == '"' || ch == '\\') ch = ' ';
+        items << "[" << static_cast<int>(e.t * 10.0f + 0.5f) << ","
+              << static_cast<int>(e.area) << ","
+              << static_cast<int>(e.mx * 10.0f + 0.5f) << ","
+              << static_cast<int>(e.my * 10.0f + 0.5f) << ",\"" << name << "\"]";
+    }
+    items << "]";
 
     std::ostringstream trace;
     trace << "[";
@@ -388,27 +559,44 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
          "<label><input id=\"follow\" type=\"checkbox\" checked> follow</label></div>\n"
       << "<div id=\"stats\">Duration " << fmt_time(duration) << " - "
       << data.samples.size() << " samples - " << rooms.size()
-      << " rooms visited</div>\n"
+      << " rooms visited - " << data.item_events.size()
+      << " items collected</div>\n"
+      << "<div id=\"items\" style=\"font-size:13px;line-height:1.5;max-height:180px;"
+         "overflow:auto;border-top:1px solid #2a4a8f;padding-top:8px;margin-top:8px\"></div>\n"
       << "<script>\nconst SECTORS=" << sectors.str() << ";\n"
       << "const TRACE=" << trace.str() << ";\n"
+      << "const ITEMS=" << items.str() << ";\n"
       << "const EMPTY=0xA0, cv=document.getElementById('cv'), ctx=cv.getContext('2d');\n"
       << "let area=0, curT=0, playing=false, lastTs=0, idx=0;\n"
       << "function fmt(t){t=Math.floor(t/10);return Math.floor(t/3600)+':'+String(Math.floor(t/60)%60).padStart(2,'0')+':'+String(t%60).padStart(2,'0');}\n"
       << "function secAt(t){let a=TRACE[0]?TRACE[0][1]:0;for(const s of TRACE){if(s[0]<=t)a=s[1];else break;}return a;}\n"
+      << "const TILES={},AID={};let ATIME={};\n"
+      << "function tilesAt(a,t){const sec=SECTORS[a];if(!sec)return null;"
+         "if(!(a in TILES)||t<ATIME[a]){TILES[a]=new Array(1024).fill(EMPTY);AID[a]=0;ATIME[a]=-1;}"
+         "const evs=sec.events;while(AID[a]<evs.length&&evs[AID[a]][0]<=t+0.5){const e=evs[AID[a]++];TILES[a][e[1]]=e[2];}"
+         "ATIME[a]=t;return TILES[a];}\n"
       << "function draw(){\n"
       << " const W=cv.width,H=cv.height;ctx.fillStyle='#070b1d';ctx.fillRect(0,0,W,H);\n"
       << " const sec=SECTORS[area];if(!sec){ctx.fillStyle='#8fb0e8';ctx.font='20px sans-serif';ctx.fillText('No map captured for this sector',24,40);return;}\n"
       << " const cell=Math.min(W,H)/32, ox=(W-cell*32)/2, oy=(H-cell*32)/2;\n"
-      << " for(let y=0;y<32;y++)for(let x=0;x<32;x++){const v=sec.tiles[y*32+x];if((v&0x3FF)===EMPTY)continue;"
+      << " const tiles=tilesAt(area,curT);\n"
+      << " for(let y=0;y<32;y++)for(let x=0;x<32;x++){const v=tiles[y*32+x];if((v&0x3FF)===EMPTY)continue;"
          "ctx.fillStyle=((v>>4)%2)?'#2a4a8f':'#355fb4';ctx.fillRect(ox+x*cell,oy+y*cell,cell-1,cell-1);}\n"
       << " ctx.lineWidth=Math.max(1.5,cell*0.09);ctx.lineCap='round';\n"
       << " for(let i=1;i<=idx&&i<TRACE.length;i++){const a=TRACE[i-1],b=TRACE[i];if(a[1]!==area||b[1]!==area||b[4])continue;"
          "ctx.strokeStyle='hsl('+Math.round(300*(a[0]/Math.max(1,TRACE[TRACE.length-1][0])))+',85%,65%)';"
          "ctx.beginPath();ctx.moveTo(ox+a[2]/10*cell,oy+a[3]/10*cell);ctx.lineTo(ox+b[2]/10*cell,oy+b[3]/10*cell);ctx.stroke();}\n"
+      << " for(const it of ITEMS){if(it[0]>curT||it[1]!==area)continue;const px=ox+it[2]/10*cell,py=oy+it[3]/10*cell,r=Math.max(3,cell*0.38);"
+         "ctx.fillStyle='#ffd24a';ctx.strokeStyle='#7a5200';ctx.lineWidth=1;ctx.beginPath();"
+         "ctx.moveTo(px,py-r);ctx.lineTo(px+r,py);ctx.lineTo(px,py+r);ctx.lineTo(px-r,py);ctx.closePath();ctx.fill();ctx.stroke();}\n"
+      << " updateItems();\n"
       << " if(idx<TRACE.length){const s=TRACE[idx];if(s[1]===area){const px=ox+s[2]/10*cell,py=oy+s[3]/10*cell;"
          "ctx.fillStyle='#ffffff';ctx.beginPath();ctx.arc(px,py,Math.max(3,cell*0.3),0,7);ctx.fill();"
          "ctx.fillStyle='#e82800';ctx.beginPath();ctx.arc(px,py,Math.max(1.5,cell*0.16),0,7);ctx.fill();}}\n"
       << "}\n"
+      << "let shownItems=-1;\n"
+      << "function updateItems(){let n=0;for(const it of ITEMS)if(it[0]<=curT)n++;if(n===shownItems)return;shownItems=n;"
+         "const el=document.getElementById('items');let h='';ITEMS.forEach((it,i)=>{h+='<div style=\"opacity:'+(i<n?'1':'0.4')+'\">'+fmt(it[0])+' - '+it[4]+'</div>';});el.innerHTML=h;}\n"
       << "function advance(){while(idx<TRACE.length&&TRACE[idx][0]<=curT)idx++;}\n"
       << "function frame(ts){if(!playing)return;const dt=lastTs?(ts-lastTs)/1000:0;lastTs=ts;"
          "curT+=dt*10*parseFloat(document.getElementById('speed').value);advance();"
@@ -417,8 +605,8 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
          "document.getElementById('clock').textContent=fmt(curT);markTabs();draw();"
          "if(idx<TRACE.length)requestAnimationFrame(frame);else{playing=false;document.getElementById('play').textContent='Play';}}\n"
       << "const tabs=document.getElementById('tabs');\n"
-      << "SECTORS.forEach((s,i)=>{const b=document.createElement('button');b.textContent=s.name;b.onclick=()=>{area=i;markTabs();draw();};b.id='tab'+i;tabs.appendChild(b);});\n"
-      << "function markTabs(){SECTORS.forEach((s,i)=>{const b=document.getElementById('tab'+i);if(b)b.className=(i===area?'on':'');});}\n"
+      << "Object.keys(SECTORS).sort((a,b)=>a-b).forEach(k=>{const b=document.createElement('button');b.textContent=SECTORS[k].name;b.dataset.area=k;b.onclick=()=>{area=parseInt(k);markTabs();draw();};b.id='tab'+k;tabs.appendChild(b);});\n"
+      << "function markTabs(){Object.keys(SECTORS).forEach(k=>{const b=document.getElementById('tab'+k);if(b)b.className=(parseInt(k)===area?'on':'');});}\n"
       << "document.getElementById('play').onclick=e=>{if(playing){playing=false;e.target.textContent='Play';}"
          "else{if(idx>=TRACE.length){curT=0;idx=0;}playing=true;lastTs=0;e.target.textContent='Pause';requestAnimationFrame(frame);}};\n"
       << "document.getElementById('scrub').oninput=e=>{curT=parseFloat(e.target.value);idx=0;advance();"
@@ -434,15 +622,15 @@ bool mf_replay_write_checkpoint(const char* path, const MfReplayData& data) {
     if (!path || !path[0]) return false;
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f) return false;
-    const char header[8] = {'M', 'F', 'R', '1', 1, 0, 0, 0};
+    const char header[8] = {'M', 'F', 'R', '1', 2, 0, 0, 0};
     f.write(header, sizeof(header));
     if (data.beaten) f.put('B');
     for (const auto& s : data.samples)
         if (!write_sample_record(f, s)) return false;
-    for (int area = 0; area < 7; ++area)
-        if (data.has_map[area] && data.minimaps[area].size() == 1024 &&
-            !write_map_record(f, area, data.minimaps[area]))
-            return false;
+    for (const auto& e : data.map_events)
+        if (!write_map_event_record(f, e)) return false;
+    for (const auto& e : data.item_events)
+        if (!write_item_event_record(f, e)) return false;
     f.close();
     return static_cast<bool>(f);
 }
@@ -454,7 +642,7 @@ bool mf_replay_read_checkpoint(const char* path, MfReplayData& out) {
     char header[8] = {};
     f.read(header, sizeof(header));
     if (!f || header[0] != 'M' || header[1] != 'F' || header[2] != 'R' ||
-        header[3] != '1' || header[4] != 1)
+        header[3] != '1' || (header[4] != 1 && header[4] != 2))
         return false;
     MfReplayData data;
     char tag = 0;
@@ -475,15 +663,47 @@ bool mf_replay_read_checkpoint(const char* path, MfReplayData& out) {
             if (s.area >= 7) return false;
             data.samples.push_back(s);
             if (data.samples.size() > 4000000) return false;
+        } else if (tag == 'D') {
+            char rec[9] = {};
+            f.read(rec, sizeof(rec));
+            if (!f) return false;
+            MfReplayMapEvent e;
+            std::memcpy(&e.t, rec, 4);
+            e.area = static_cast<std::uint8_t>(rec[4]);
+            std::memcpy(&e.index, rec + 5, 2);
+            std::memcpy(&e.value, rec + 7, 2);
+            if (e.area >= 7 || e.index >= 1024) return false;
+            data.map_events.push_back(e);
+            if (data.map_events.size() > 4000000) return false;
+        } else if (tag == 'I') {
+            char rec[14] = {};
+            f.read(rec, sizeof(rec));
+            if (!f) return false;
+            MfReplayItemEvent e;
+            std::memcpy(&e.t, rec, 4);
+            e.area = static_cast<std::uint8_t>(rec[4]);
+            std::memcpy(&e.mx, rec + 5, 4);
+            std::memcpy(&e.my, rec + 9, 4);
+            const auto len = static_cast<unsigned char>(rec[13]);
+            e.name.resize(len);
+            if (len) f.read(e.name.data(), len);
+            if (!f || e.area >= 7) return false;
+            data.item_events.push_back(std::move(e));
+            if (data.item_events.size() > 1000000) return false;
         } else if (tag == 'M') {
+            // v1 snapshot: convert to initial map events at t=0.
             char area_byte = 0;
             f.get(area_byte);
             const auto area = static_cast<unsigned char>(area_byte);
             if (!f || area >= 7) return false;
-            data.minimaps[area].resize(1024);
-            f.read(reinterpret_cast<char*>(data.minimaps[area].data()), 2048);
+            std::vector<std::uint16_t> tiles(1024);
+            f.read(reinterpret_cast<char*>(tiles.data()), 2048);
             if (!f) return false;
-            data.has_map[area] = true;
+            for (int i = 0; i < 1024; ++i)
+                if (tiles[static_cast<std::size_t>(i)] != kMapEmpty)
+                    data.map_events.push_back(
+                        {0.0f, area, static_cast<std::uint16_t>(i),
+                         tiles[static_cast<std::size_t>(i)]});
         } else {
             return false;
         }
