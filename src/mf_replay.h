@@ -20,6 +20,9 @@ struct MfReplaySample {
     std::uint8_t room = 0; // room index within the sector
     float mx = 0.0f;       // minimap tile coordinates (continuous)
     float my = 0.0f;
+    bool brk = false;      // discontinuity before this sample (death
+                           // respawn, teleport, savestate/file load,
+                           // resumed session): no trail segment into it
 };
 
 struct MfReplayData {
@@ -49,3 +52,9 @@ int mf_replay_ui_action(const char* key);
 // Writes a self-contained animated replay page. False when there is
 // nothing to show or the file cannot be written.
 bool mf_replay_write_html(const char* path, const MfReplayData& data);
+
+// Checkpoint persistence (replays/current.mfrec): the trace is appended
+// periodically while playing and reloaded at boot, so quitting and
+// returning resumes the same replay instead of starting over.
+bool mf_replay_write_checkpoint(const char* path, const MfReplayData& data);
+bool mf_replay_read_checkpoint(const char* path, MfReplayData& out);

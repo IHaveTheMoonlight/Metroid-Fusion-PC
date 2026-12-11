@@ -57,6 +57,8 @@ std::uint64_t g_ticks = 0;
 std::uint64_t g_last_sample_tick = 0;
 float g_elapsed = 0.0f;  // in-game seconds sampled so far
 bool g_exported_ending = false;
+std::size_t g_checkpointed_samples = 0;
+bool g_checkpointed_beaten = false;
 
 std::uint8_t r8(std::uint32_t addr) { return bus_read_u8(addr); }
 std::uint16_t r16(std::uint32_t addr) { return bus_read_u16(addr); }
@@ -109,8 +111,72 @@ std::filesystem::path replay_export_path() {
     return dir / (std::string("replay_") + stamp + ".html");
 }
 
+std::filesystem::path checkpoint_path() {
+    std::error_code ec;
+    std::filesystem::path dir = g_config_path.empty()
+                                    ? std::filesystem::current_path(ec)
+                                    : std::filesystem::path(g_config_path).parent_path();
+    if (dir.empty()) dir = std::filesystem::current_path(ec);
+    return dir / "replays" / "current.mfrec";
+}
+
+bool write_sample_record(std::ofstream& f, const MfReplaySample& s) {
+    char rec[17];
+    rec[0] = 'S';
+    std::memcpy(rec + 1, &s.t, 4);
+    rec[5] = static_cast<char>(s.area);
+    rec[6] = static_cast<char>(s.room);
+    rec[7] = s.brk ? 1 : 0;
+    rec[8] = 0;
+    std::memcpy(rec + 9, &s.mx, 4);
+    std::memcpy(rec + 13, &s.my, 4);
+    f.write(rec, sizeof(rec));
+    return static_cast<bool>(f);
+}
+
+bool write_map_record(std::ofstream& f, int area,
+                      const std::vector<std::uint16_t>& tiles) {
+    char rec[2];
+    rec[0] = 'M';
+    rec[1] = static_cast<char>(area);
+    f.write(rec, 2);
+    f.write(reinterpret_cast<const char*>(tiles.data()),
+            static_cast<std::streamsize>(tiles.size() * sizeof(std::uint16_t)));
+    return static_cast<bool>(f);
+}
+
+// Appends any not-yet-checkpointed samples (and the latest minimaps) to
+// replays/current.mfrec, so quitting mid-run loses at most the tail.
+void checkpoint_append() {
+    if (g_config_path.empty()) return;
+    const auto path = checkpoint_path();
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const bool exists = std::filesystem::exists(path, ec);
+    std::ofstream f(path, std::ios::binary | std::ios::app);
+    if (!f) return;
+    if (!exists) {
+        char header[8] = {'M', 'F', 'R', '1', 1, 0, 0, 0};
+        f.write(header, sizeof(header));
+    }
+    for (std::size_t i = g_checkpointed_samples; i < g_data.samples.size(); ++i)
+        if (!write_sample_record(f, g_data.samples[i])) return;
+    if (g_data.beaten && !g_checkpointed_beaten) {
+        f.put('B');
+        g_checkpointed_beaten = true;
+    }
+    for (int area = 0; area < 7; ++area)
+        if (g_data.has_map[area] &&
+            g_data.minimaps[area].size() == 1024 &&
+            !write_map_record(f, area, g_data.minimaps[area]))
+            return;
+    f.close();
+    if (f) g_checkpointed_samples = g_data.samples.size();
+}
+
 bool export_now() {
     if (g_data.samples.empty()) return false;
+    checkpoint_append();
     const auto path = replay_export_path();
     if (!mf_replay_write_html(path.string().c_str(), g_data)) return false;
     std::fprintf(stderr, "[mf_replay] exported %s (%zu samples)\n",
@@ -147,6 +213,17 @@ const RecompRuntimeUiItem kMenuItems[] = {
 void mf_replay_init(const char* config_path) {
     g_config_path = config_path ? config_path : "";
     g_enabled = read_record_enabled();
+    MfReplayData loaded;
+    if (mf_replay_read_checkpoint(checkpoint_path().string().c_str(), loaded)) {
+        g_data = std::move(loaded);
+        g_elapsed = g_data.samples.empty() ? 0.0f : g_data.samples.back().t;
+        g_exported_ending = g_data.beaten;
+        g_checkpointed_samples = g_data.samples.size();
+        g_checkpointed_beaten = g_data.beaten;
+        std::fprintf(stderr, "[mf_replay] resumed replay (%zu samples)\n",
+                     g_data.samples.size());
+        std::fflush(stderr);
+    }
 }
 
 void mf_replay_reset() {
@@ -154,6 +231,10 @@ void mf_replay_reset() {
     g_elapsed = 0.0f;
     g_last_sample_tick = 0;
     g_exported_ending = false;
+    g_checkpointed_samples = 0;
+    g_checkpointed_beaten = false;
+    std::error_code ec;
+    std::filesystem::remove(checkpoint_path(), ec);
 }
 
 const MfReplayData& mf_replay_data() { return g_data; }
@@ -188,7 +269,18 @@ void mf_replay_tick() {
     sample.room = r8(kCurrentRoom);
     sample.mx = std::clamp(static_cast<float>(r8(kRoomMapX)) + bx / 15.0f, 0.0f, 31.99f);
     sample.my = std::clamp(static_cast<float>(r8(kRoomMapY)) + by / 10.0f, 0.0f, 31.99f);
+    if (!g_data.samples.empty()) {
+        // Death respawns, savestate/file loads, elevators and resumed
+        // sessions all teleport Samus: break the trail segment there
+        // instead of drawing a line across the map.
+        const auto& last = g_data.samples.back();
+        const float dx = sample.mx - last.mx;
+        const float dy = sample.my - last.my;
+        sample.brk = sample.area != last.area || (dx * dx + dy * dy) > 9.0f;
+    }
     g_data.samples.push_back(sample);
+    if (g_data.samples.size() - g_checkpointed_samples >= 1800)
+        checkpoint_append();
 
     // Keep this sector's latest minimap so the export shows the explored map.
     auto& map = g_data.minimaps[area];
@@ -266,7 +358,9 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
         trace << "[" << static_cast<int>(s.t * 10.0f + 0.5f) << ","
               << static_cast<int>(s.area) << ","
               << static_cast<int>(s.mx * 10.0f + 0.5f) << ","
-              << static_cast<int>(s.my * 10.0f + 0.5f) << "]";
+              << static_cast<int>(s.my * 10.0f + 0.5f);
+        if (s.brk) trace << ",1";
+        trace << "]";
     }
     trace << "]";
 
@@ -308,7 +402,7 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
       << " for(let y=0;y<32;y++)for(let x=0;x<32;x++){const v=sec.tiles[y*32+x];if((v&0x3FF)===EMPTY)continue;"
          "ctx.fillStyle=((v>>4)%2)?'#2a4a8f':'#355fb4';ctx.fillRect(ox+x*cell,oy+y*cell,cell-1,cell-1);}\n"
       << " ctx.lineWidth=Math.max(1.5,cell*0.09);ctx.lineCap='round';\n"
-      << " for(let i=1;i<=idx&&i<TRACE.length;i++){const a=TRACE[i-1],b=TRACE[i];if(a[1]!==area||b[1]!==area)continue;"
+      << " for(let i=1;i<=idx&&i<TRACE.length;i++){const a=TRACE[i-1],b=TRACE[i];if(a[1]!==area||b[1]!==area||b[4])continue;"
          "ctx.strokeStyle='hsl('+Math.round(300*(a[0]/Math.max(1,TRACE[TRACE.length-1][0])))+',85%,65%)';"
          "ctx.beginPath();ctx.moveTo(ox+a[2]/10*cell,oy+a[3]/10*cell);ctx.lineTo(ox+b[2]/10*cell,oy+b[3]/10*cell);ctx.stroke();}\n"
       << " if(idx<TRACE.length){const s=TRACE[idx];if(s[1]===area){const px=ox+s[2]/10*cell,py=oy+s[3]/10*cell;"
@@ -334,4 +428,67 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
       << "</script></body></html>\n";
     f.close();
     return static_cast<bool>(f);
+}
+
+bool mf_replay_write_checkpoint(const char* path, const MfReplayData& data) {
+    if (!path || !path[0]) return false;
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    const char header[8] = {'M', 'F', 'R', '1', 1, 0, 0, 0};
+    f.write(header, sizeof(header));
+    if (data.beaten) f.put('B');
+    for (const auto& s : data.samples)
+        if (!write_sample_record(f, s)) return false;
+    for (int area = 0; area < 7; ++area)
+        if (data.has_map[area] && data.minimaps[area].size() == 1024 &&
+            !write_map_record(f, area, data.minimaps[area]))
+            return false;
+    f.close();
+    return static_cast<bool>(f);
+}
+
+bool mf_replay_read_checkpoint(const char* path, MfReplayData& out) {
+    if (!path || !path[0]) return false;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    char header[8] = {};
+    f.read(header, sizeof(header));
+    if (!f || header[0] != 'M' || header[1] != 'F' || header[2] != 'R' ||
+        header[3] != '1' || header[4] != 1)
+        return false;
+    MfReplayData data;
+    char tag = 0;
+    while (f.get(tag)) {
+        if (tag == 'B') {
+            data.beaten = true;
+        } else if (tag == 'S') {
+            char rec[16] = {};
+            f.read(rec, sizeof(rec));
+            if (!f) return false;
+            MfReplaySample s;
+            std::memcpy(&s.t, rec, 4);
+            s.area = static_cast<std::uint8_t>(rec[4]);
+            s.room = static_cast<std::uint8_t>(rec[5]);
+            s.brk = rec[6] != 0;
+            std::memcpy(&s.mx, rec + 8, 4);
+            std::memcpy(&s.my, rec + 12, 4);
+            if (s.area >= 7) return false;
+            data.samples.push_back(s);
+            if (data.samples.size() > 4000000) return false;
+        } else if (tag == 'M') {
+            char area_byte = 0;
+            f.get(area_byte);
+            const auto area = static_cast<unsigned char>(area_byte);
+            if (!f || area >= 7) return false;
+            data.minimaps[area].resize(1024);
+            f.read(reinterpret_cast<char*>(data.minimaps[area].data()), 2048);
+            if (!f) return false;
+            data.has_map[area] = true;
+        } else {
+            return false;
+        }
+    }
+    if (!f.eof()) return false;
+    out = std::move(data);
+    return true;
 }

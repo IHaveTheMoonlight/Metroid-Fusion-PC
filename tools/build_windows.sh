@@ -34,7 +34,7 @@ cmake --build "$BUILD" --target MetroidFusionRecomp --parallel "${MF_BUILD_JOBS:
 rm -f "$BUILD/assets/img/boxart.tga"
 
 rm -rf "$DIST"
-mkdir -p "$DIST/bios" "$DIST/saves"
+mkdir -p "$DIST/bios" "$DIST/saves" "$DIST/replays"
 cp "$BUILD/MetroidFusionRecomp.exe" "$DIST/MetroidFusionPC.exe"
 cp "$SDL2_ROOT/bin/SDL2.dll" "$DIST/SDL2.dll"
 cp -a "$BUILD/assets" "$DIST/assets"

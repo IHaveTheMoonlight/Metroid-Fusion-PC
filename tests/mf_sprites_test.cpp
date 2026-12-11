@@ -337,21 +337,36 @@ int main(int argc, char** argv) {
         data.minimaps[1][5 * 32 + 7] = 0x123;
         data.samples = {{0.0f, 1, 3, 7.2f, 5.1f},
                         {15.0f, 1, 3, 9.8f, 5.9f},
-                        {30.0f, 2, 0, 3.0f, 4.0f}};
+                        {30.0f, 2, 0, 3.0f, 4.0f, true}};
+        data.beaten = true;
         const auto html = exe.parent_path() / "mf_replay_test.html";
         const bool ok = mf_replay_write_html(html.string().c_str(), data);
         const std::string text = ok ? read_text(html) : std::string();
         const bool content = ok &&
                              text.find("Sector 1 (SRX)") != std::string::npos &&
                              text.find("[0,1,72,51]") != std::string::npos &&
-                             text.find("[300,2,30,40]") != std::string::npos;
+                             text.find("[300,2,30,40,1]") != std::string::npos;
         std::printf("replay html=%d content=%d bytes=%zu name=%d p0=%d p2=%d\n",
                     ok ? 1 : 0, content ? 1 : 0, text.size(),
                     text.find("Sector 1 (SRX)") != std::string::npos ? 1 : 0,
                     text.find("[0,1,72,51]") != std::string::npos ? 1 : 0,
-                    text.find("[300,2,30,40]") != std::string::npos ? 1 : 0);
+                    text.find("[300,2,30,40,1]") != std::string::npos ? 1 : 0);
         if (!content) failed = 1;
         if (!std::getenv("MF_TEST_KEEP")) std::filesystem::remove(html, ec);
+
+        // Checkpoint round-trip: samples (with break), beaten flag and
+        // minimap survive a write/read unchanged.
+        const auto ck = exe.parent_path() / "mf_replay_test.mfrec";
+        const bool wrote = mf_replay_write_checkpoint(ck.string().c_str(), data);
+        MfReplayData back;
+        const bool read_ok = mf_replay_read_checkpoint(ck.string().c_str(), back);
+        const bool ck_ok = wrote && read_ok && back.samples.size() == 3 &&
+                           back.samples[2].brk && back.beaten && back.has_map[1] &&
+                           back.minimaps[1][5 * 32 + 7] == 0x123;
+        std::printf("replay checkpoint=%d content=%d samples=%zu\n",
+                    wrote ? 1 : 0, ck_ok ? 1 : 0, back.samples.size());
+        if (!ck_ok) failed = 1;
+        std::filesystem::remove(ck, ec);
     }
 
     if (std::getenv("MF_TEST_KEEP")) return failed ? 1 : 0;
