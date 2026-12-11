@@ -129,5 +129,20 @@ bool mf_sax_resolve_frame(const MfSkinPack& pack, std::uint32_t sax_oam,
 bool mf_sax_cartridge_frame(const std::uint8_t* rom, std::size_t rom_size,
                             std::uint32_t sax_oam, std::uint32_t sax_gfx,
                             MfSkinPack::ResolvedFrame& out);
+
+// Samus's front-facing elevator frame (SPOSE_USING_ELEVATOR frame 2): the
+// roaming SA-X's elevator ride draws this in place of the side-facing
+// standing frame the game's SA-X poses give it. The pack form is the
+// binding the SA-X pack carries for that Samus frame (its art includes
+// the pad under the feet); the cartridge form is the same frame built
+// from the ROM (body only: the game's elevator pad sprite supplies the
+// pad). Offsets are relative to the sprite origin, which the elevator
+// frame shares with the standing frames it replaces.
+bool mf_sax_pack_elevator_frame(const MfSkinPack& pack,
+                                MfSkinPack::ResolvedFrame& out);
+bool mf_sax_pack_has_elevator_frame(const MfSkinPack& pack);
+bool mf_sax_cartridge_elevator_frame(const std::uint8_t* rom,
+                                     std::size_t rom_size,
+                                     MfSkinPack::ResolvedFrame& out);
 void mf_set_peer_skin(unsigned seat, MfSkinPack pack);
 void mf_clear_peer_skins();

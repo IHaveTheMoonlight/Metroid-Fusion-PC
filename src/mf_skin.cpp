@@ -5,6 +5,7 @@
 #include "mf_beta_hud.h"
 #include "mf_coop.h"
 #include "mf_hooks.h"
+#include "mf_sax.h"
 #include "mf_skin_pack.h"
 #include "runtime_bus_bridge.h"
 
@@ -355,6 +356,10 @@ bool sax_full_sprite(const gba::GbaBus& bus, const Byte* obj_pal, unsigned scale
     static unsigned prev_oam = 0, prev_gfx = 0;
     static bool prev_armed = false;
     const bool armed = sax[4] != 0;
+    // Riding an elevator in: no pack and no cartridge look still draws,
+    // because the game's SA-X has no front-facing elevator frame at all.
+    const bool riding = mf_sax_elevator_riding();
+    if (!pack.has_frames() && !g_sax_cartridge_look && !riding) return false;
     MfSkinPack::ResolvedFrame rf{};
     unsigned next_slot = 0;
     unsigned k = 1;   // the art's pixels per GBA pixel
@@ -364,7 +369,26 @@ bool sax_full_sprite(const gba::GbaBus& bus, const Byte* obj_pal, unsigned scale
         else return false;
         return match_body_oam(bus, o, 0, out, next_slot, 0x1000u, 0x03ffu);
     };
-    if (try_frame(oam, gfx, armed)) {
+    if (riding) {
+        // Front-facing elevator frame instead of the side-facing standing
+        // frame the game's SA-X pose is showing: the SA-X pack's own
+        // elevator art when it has it (pad included), else the cartridge
+        // Samus frame (the game's pad sprite follows along, see mf_sax).
+        // The OAM matched (and hidden) is still the SA-X's own, so the
+        // anchor and slot range come from that list. Colours stay the
+        // vanilla SA-X suit's either way (below).
+        if (pack.has_frames() && mf_sax_pack_elevator_frame(pack, rf))
+            k = pack.scale();
+        else if (!mf_sax_cartridge_elevator_frame(bus.rom_ptr(), bus.rom_size(), rf))
+            return false;
+        if (!match_body_oam(bus, oam, 0, out, next_slot, 0x1000u, 0x03ffu) &&
+            (!prev_oam ||
+             !match_body_oam(bus, prev_oam, 0, out, next_slot, 0x1000u, 0x03ffu)))
+            return false;
+        prev_oam = oam;
+        prev_gfx = gfx;
+        prev_armed = armed;
+    } else if (try_frame(oam, gfx, armed)) {
         prev_oam = oam;
         prev_gfx = gfx;
         prev_armed = armed;
@@ -400,7 +424,9 @@ bool sax_full_sprite(const gba::GbaBus& bus, const Byte* obj_pal, unsigned scale
         std::copy_n(obj_pal + bank * 32, 32, colours);
         return true;
     }
-    const Byte* suit = pack.find(MfSkinPack::palette_key | sax_suit_bank);
+    // During the ride the colours are the vanilla SA-X suit's, whatever
+    // pack colours the front-facing art came with.
+    const Byte* suit = riding ? nullptr : pack.find(MfSkinPack::palette_key | sax_suit_bank);
     if (!suit) {
         if (bus.rom_size() < sax_suit_bank + 32) return false;
         suit = bus.rom_ptr() + sax_suit_bank;
@@ -571,11 +597,10 @@ void mf_skin_begin_rom(const Byte* rom, std::size_t size) {
     const bool usa_based = rom && size >= 0xB0 && std::memcmp(rom + 0xAC, "AMTE", 4) == 0;
     g_skin_enabled = !mf_local_skin().empty() &&
         (mf_has_usa_coop_layout(rom, size) || mf_is_mars_rom(rom, size) || usa_based);
-    // The SA-X is drawn as Samus-style art (sax.mfs's full-body frames, else
-    // the cartridge Samus) when it has a pack or the cartridge Samus look, in
-    // the USA layout the frame table is keyed on. Otherwise it keeps its own.
-    g_sax_enabled = (mf_has_usa_coop_layout(rom, size) || usa_based) &&
-        (g_sax_cartridge_look || mf_local_sax_skin().has_frames());
+    // The SA-X draw runs on the USA layout the frame table is keyed on,
+    // gated inside sax_full_sprite: vanilla unless a pack, the cartridge
+    // Samus look, or the elevator ride (front-facing frame) asks for art.
+    g_sax_enabled = mf_has_usa_coop_layout(rom, size) || usa_based;
     mf_beta_hud_set_enabled(false);
     gba::g_obj_presentation_provider =
         g_skin_enabled || g_sax_enabled ? samus_obj_view : nullptr;

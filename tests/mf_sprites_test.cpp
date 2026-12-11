@@ -1,6 +1,7 @@
 #include "mf_music.h"
 #include "mf_options.h"
 #include "mf_replay.h"
+#include "mf_skin_pack.h"
 #include "mf_sprites.h"
 #include "recomp_launcher.h"
 
@@ -11,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 // MfSkinPack::load clears the in-game skin cache (src/mf_skin.cpp), which
 // this launcher-only test does not link.
@@ -400,6 +402,46 @@ int main(int argc, char** argv) {
                     found ? 1 : 0);
         if (!ok) failed = 1;
         if (!cfg_existed) std::filesystem::remove(cfg, ec);
+    }
+
+    if (!failed) {
+        // SA-X elevator ride: the cartridge front-facing elevator frame
+        // builds from the ROM, and the pack helpers agree on what a pack
+        // carries (the user's SA-X pack has the frame; an empty one not).
+        MfSkinPack empty_pack;
+        MfSkinPack::ResolvedFrame rf{};
+        bool ok = !mf_sax_pack_has_elevator_frame(empty_pack) &&
+                  !mf_sax_pack_elevator_frame(empty_pack, rf);
+        int pack_has = -1;
+        if (rom && rom[0]) {
+            std::ifstream f(rom, std::ios::binary | std::ios::ate);
+            std::vector<std::uint8_t> bytes;
+            if (f) bytes.assign(static_cast<std::size_t>(f.tellg()), 0);
+            f.seekg(0);
+            if (!bytes.empty() && f.read(reinterpret_cast<char*>(bytes.data()),
+                                         static_cast<std::streamsize>(bytes.size())) &&
+                mf_sax_cartridge_elevator_frame(bytes.data(), bytes.size(), rf))
+                ok = ok && rf.width >= 16 && rf.height >= 32 && rf.pixels_4bpp;
+            else
+                ok = false;
+            std::printf("sax elevator cartridge=%dx%d\n", rf.width, rf.height);
+            if (full && full[0]) {
+                std::ifstream pf(full, std::ios::binary | std::ios::ate);
+                std::string pbytes;
+                if (pf) pbytes.assign(static_cast<std::size_t>(pf.tellg()), '\0');
+                pf.seekg(0);
+                MfSkinPack p2;
+                MfSkinPack::ResolvedFrame rf2{};
+                if (!pbytes.empty() &&
+                    pf.read(pbytes.data(), static_cast<std::streamsize>(pbytes.size())) &&
+                    p2.load(pbytes)) {
+                    pack_has = mf_sax_pack_has_elevator_frame(p2) ? 1 : 0;
+                    ok = ok && (mf_sax_pack_elevator_frame(p2, rf2) == (pack_has != 0));
+                }
+            }
+        }
+        std::printf("sax elevator frame=%d pack_has=%d\n", ok ? 1 : 0, pack_has);
+        if (!ok) failed = 1;
     }
 
     if (std::getenv("MF_TEST_KEEP")) return failed ? 1 : 0;

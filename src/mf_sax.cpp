@@ -39,6 +39,7 @@
 #include "mf_difficulty.h"
 #include "mf_radar.h"
 #include "mf_sax_ai.h"
+#include "mf_skin_pack.h"
 #include "mf_sprite_rows.h"
 
 #include "gba_bus.h"
@@ -69,6 +70,8 @@ constexpr uint32_t kSaXArcCodeEnd = 0x08019C28;
 constexpr uint32_t kEventPowerBombsDownloaded = 0x08060CC0;
 constexpr uint32_t kEventEngagedSaXArc = 0x08060CA8;
 constexpr uint32_t kFadeToTrack = 0x0800372C;  // unk_372c(timer, track, priority)
+constexpr uint32_t kElevatorPad = 0x080473BC;  // ElevatorPad AI
+constexpr uint32_t kElevatorPadOam = 0x08373510;  // sElevatorPadOam_Idle
 // Return trap for host-initiated guest calls: an address inside the cartridge
 // header logo, which the game never executes.
 constexpr uint32_t kReturnTrap = 0x08000010;
@@ -2137,6 +2140,63 @@ int on_sax_ai(uint32_t, int, ArmCpuState* cpu) {
     return 0;
 }
 
+// Replaces ElevatorPad for our roaming SA-X: stock behaviour (init, hidden
+// while Samus rides), except that while our SA-X rides the elevator into
+// the room the pad travels with it, the way it travels with Samus (whose
+// pad is drawn through her arm-cannon slot). When the SA-X pack's own
+// front-facing elevator frame already carries the pad, the game's pad
+// stays hidden instead, so the two do not overlap.
+int on_elevator_pad(uint32_t, int, ArmCpuState* cpu) {
+    if (!g_enabled || !cpu) return 0;
+    if (r8(gCurrentSprite + kPose) == 0) {  // SPRITE_POSE_UNINITIALIZED
+        w16(gCurrentSprite + kY, static_cast<uint16_t>(r16(gCurrentSprite + kY) + 16));
+        w8(gCurrentSprite + kProperties, static_cast<uint8_t>(r8(gCurrentSprite + kProperties) | 1u));
+        w8(gCurrentSprite + kSamusCollision, 0);  // SSC_NONE
+        w8(gCurrentSprite + kPose, 2);            // SPRITE_POSE_IDLE
+        w8(gCurrentSprite + kDrawDistanceTop, 1);
+        w8(gCurrentSprite + kDrawDistanceBottom, 1);
+        w8(gCurrentSprite + kDrawDistanceSides, 1);
+        w16(gCurrentSprite + kHitboxTop, static_cast<uint16_t>(-4));
+        w16(gCurrentSprite + kHitboxBottom, 4);
+        w16(gCurrentSprite + kHitboxLeft, static_cast<uint16_t>(-4));
+        w16(gCurrentSprite + kHitboxRight, 4);
+        w32(gCurrentSprite + kOamPointer, kElevatorPadOam);
+        w16(gCurrentSprite + kAnimCounter, 0);
+        w16(gCurrentSprite + kAnimFrame, 0);
+        unsigned bg_priority = 0;
+        if (gba::GbaBus* bus = gbarecomp::active_bus()) {
+            const auto& io = bus->io().raw();
+            bg_priority = (io[0x08] | (io[0x09] << 8)) & 3u;  // BG1CNT
+        }
+        w8(gCurrentSprite + kBgPriority, static_cast<uint8_t>(bg_priority));
+    }
+    w8(gCurrentSprite + kIgnoreSamusTimer, 1);
+
+    State s{};
+    const bool ride = load(s) && s.spawn == kElevatorRide;
+    uint16_t status = r16(gCurrentSprite + kStatus);
+    if (ride) {
+        const auto& pack = mf_local_sax_skin();
+        if (pack.has_frames() && mf_sax_pack_has_elevator_frame(pack)) {
+            status |= kStatusNotDrawn;  // the pack frame carries its own pad
+        } else {
+            // Pad sprite origin: X at the SA-X, Y 3 px below its feet, so
+            // the pad (OAM -16,-4) tops out 1 px above the feet, exactly
+            // as Samus's ride pad (arm-cannon OAM -16,-1) does.
+            w16(gCurrentSprite + kX, s.sax_x);
+            w16(gCurrentSprite + kY, static_cast<uint16_t>(s.sax_y + 12));
+            status &= static_cast<uint16_t>(~kStatusNotDrawn);
+        }
+    } else if (r8(kSamusPose) == kSamusPoseUsingElevator) {
+        status |= kStatusNotDrawn;
+    } else {
+        status &= static_cast<uint16_t>(~kStatusNotDrawn);
+    }
+    w16(gCurrentSprite + kStatus, status);
+    cpu->R[15] = cpu->R[14] & ~1u;
+    return 1;
+}
+
 int answer_event(ArmCpuState* cpu, bool power_bombs_downloaded) {
     if (!g_enabled || !cpu) return 0;
     const uint32_t lr = cpu->R[14] & ~1u;
@@ -2577,6 +2637,12 @@ int on_pause_oam_end(uint32_t, int, ArmCpuState*) {
 
 }  // namespace
 
+bool mf_sax_elevator_riding() {
+    if (!g_enabled) return false;
+    State s{};
+    return load(s) && s.spawn == kElevatorRide;
+}
+
 void mf_sax_init(const std::uint8_t* rom_bytes, std::size_t size, bool roaming,
                  int frequency, bool monitor, bool story_gate, bool map_icon) {
     g_enabled = false;
@@ -2598,7 +2664,7 @@ void mf_sax_init(const std::uint8_t* rom_bytes, std::size_t size, bool roaming,
                                 kSaXArcDelayBeforeShootingBeamInit,
                                 kSaXArcShootingBeamInit,
                                 kEventPowerBombsDownloaded, kEventEngagedSaXArc,
-                                kFadeToTrack};
+                                kFadeToTrack, kElevatorPad};
     for (uint32_t addr : entries) {
         if (!rom_bytes || !is_thumb_push(rom_bytes, size, addr)) {
             std::fprintf(stderr, "roaming SA-X: ROM layout not recognized (0x%08X); disabled\n",
@@ -2618,10 +2684,11 @@ void mf_sax_init(const std::uint8_t* rom_bytes, std::size_t size, bool roaming,
     gba_mod_register_function_entry_plugin("mf-sax-event-pb", kEventPowerBombsDownloaded, 1, &on_event_power_bombs);
     gba_mod_register_function_entry_plugin("mf-sax-event-arc", kEventEngagedSaXArc, 1, &on_event_engaged_arc);
     gba_mod_register_function_entry_plugin("mf-sax-return", kReturnTrap, 1, &on_return_trap);
+    gba_mod_register_function_entry_plugin("mf-sax-elev-pad", kElevatorPad, 1, &on_elevator_pad);
     for (const char* id : {"mf-sax-room-load", "mf-sax-frame", "mf-sax-vision",
                            "mf-sax-chase-check", "mf-sax-run-col", "mf-sax-ai",
                            "mf-sax-frozen-aim", "mf-sax-frozen-shoot", "mf-sax-event-pb",
-                           "mf-sax-event-arc", "mf-sax-return"})
+                           "mf-sax-event-arc", "mf-sax-return", "mf-sax-elev-pad"})
         gba_mod_set_function_hook_enabled(id, 1);
     init_fight(rom_bytes, size);
     mf_radar_set_source(kMfRadarSaX, monitor ? &danger : nullptr);

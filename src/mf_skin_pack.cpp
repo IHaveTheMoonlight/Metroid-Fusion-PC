@@ -467,5 +467,60 @@ bool mf_sax_cartridge_frame(const std::uint8_t* rom, std::size_t rom_size,
     return true;
 }
 
+// Samus's front-facing elevator frame (sSamusAnim_UsingElevator frame 2:
+// sSamusOam_UsingElevator_Frame2 and the frame-2 body/legs graphics; ROM
+// offsets, graphics pointing at tile data with the size bytes before).
+namespace {
+constexpr std::uint32_t kElevatorOam = 0x2cad54;
+constexpr std::uint32_t kElevatorBody = 0x2c7f96;
+constexpr std::uint32_t kElevatorLegs = 0x2c80b8;
+CartridgeFrame elevator_frame;
+const std::uint8_t* elevator_rom = nullptr;
+std::size_t elevator_rom_size = 0;
+}  // namespace
+
+bool mf_sax_pack_elevator_frame(const MfSkinPack& pack,
+                                MfSkinPack::ResolvedFrame& out) {
+    if (!pack.has_frames()) return false;
+    if (pack.find_frame(kElevatorOam, out, kElevatorBody, kElevatorLegs, false))
+        return true;
+    if (pack.find_frame(kElevatorOam, out, kElevatorBody, kElevatorLegs, true))
+        return true;
+    return pack.find_frame(kElevatorOam, out, 0, 0, false);
+}
+
+bool mf_sax_pack_has_elevator_frame(const MfSkinPack& pack) {
+    MfSkinPack::ResolvedFrame out{};
+    return mf_sax_pack_elevator_frame(pack, out);
+}
+
+bool mf_sax_cartridge_elevator_frame(const std::uint8_t* rom,
+                                     std::size_t rom_size,
+                                     MfSkinPack::ResolvedFrame& out) {
+    if (!rom) return false;
+    std::lock_guard<std::mutex> lock(cartridge_mutex);
+    if (elevator_rom != rom || elevator_rom_size != rom_size) {
+        elevator_frame = {};
+        elevator_rom = rom;
+        elevator_rom_size = rom_size;
+    }
+    if (!elevator_frame.done) {
+        elevator_frame.done = true;
+        const MfSaxFrameMap map{0, 0, kElevatorOam, kElevatorBody, kElevatorLegs,
+                                0, 0, 0, 0, 0, 0, 0, 0};
+        build_cartridge_frame(rom, rom_size, map, elevator_frame);
+    }
+    if (!elevator_frame.ok) return false;
+    out = {};
+    out.pixels_4bpp = elevator_frame.pixels.data();
+    out.width = elevator_frame.width;
+    out.height = elevator_frame.height;
+    out.offset_x = elevator_frame.offset_x;
+    out.offset_y = elevator_frame.offset_y;
+    out.hide_arm_cannon = true;
+    out.replace_tile_end = 0;
+    return true;
+}
+
 void mf_set_peer_skin(unsigned seat, MfSkinPack pack) { peers.at(seat) = std::move(pack); }
 void mf_clear_peer_skins() { peers = {}; }
