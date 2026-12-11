@@ -1017,16 +1017,12 @@ bool sax_can_step(int area, int x1, int y1, int x2, int y2) {
                                 e.area_b == area && e.room_b == rb[j];
                 const bool ba = e.area_b == area && e.room_b == ra[i] &&
                                 e.area_a == area && e.room_a == rb[j];
-                if (e.tax0 == 255) {  // elevator pair
-                    if (ab || ba) return true;
-                    continue;
-                }
-                if (ab && sax_in_door_tiles(e, false, x1, y1) &&
-                    sax_in_door_tiles(e, true, x2, y2))
-                    return true;
-                if (ba && sax_in_door_tiles(e, true, x1, y1) &&
-                    sax_in_door_tiles(e, false, x2, y2))
-                    return true;
+                // Connected rooms may step between tiles directly. (The
+                // exact door-tile adjacency is not required: on the
+                // schematic minimap the two rooms' door tiles are not
+                // always neighbours, and requiring them fragmented the
+                // graph so the hunter could never reach Samus.)
+                if (ab || ba) return true;
             }
         }
     }
@@ -1051,11 +1047,49 @@ void place_hunter(State& s) {
     int sx, sy;
     if (!samus_tile(&sx, &sy)) return;
     const Rect here = room_rect();
+    const int area = r8(gCurrentArea);
+    // Tiles reachable from Samus's room under the door graph, so the
+    // hunter never starts in a component it cannot leave.
+    bool reach[kMapDim * kMapDim] = {};
+    {
+        uint16_t queue[kMapDim * kMapDim];
+        int qh = 0, qt = 0;
+        auto seed = [&](int x, int y) {
+            if (x < 0 || y < 0 || x >= kMapDim || y >= kMapDim) return;
+            if (here.contains(x, y) || !is_room_tile(x, y)) return;
+            const int idx = y * kMapDim + x;
+            if (reach[idx]) return;
+            reach[idx] = true;
+            queue[qt++] = static_cast<uint16_t>(idx);
+        };
+        for (int y = here.y - 1; y <= here.y + here.h; ++y)
+            for (int x = here.x - 1; x <= here.x + here.w; ++x)
+                if (x == here.x - 1 || x == here.x + here.w || y == here.y - 1 ||
+                    y == here.y + here.h)
+                    seed(x, y);
+        static constexpr int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        while (qh < qt) {
+            const int idx = queue[qh++];
+            const int x = idx % kMapDim, y = idx / kMapDim;
+            for (const auto& d : kDirs) {
+                const int nx = x + d[0], ny = y + d[1];
+                if (nx < 0 || ny < 0 || nx >= kMapDim || ny >= kMapDim) continue;
+                if (here.contains(nx, ny) || !is_room_tile(nx, ny)) continue;
+                const int nidx = ny * kMapDim + nx;
+                if (reach[nidx] || !sax_can_step(area, x, y, nx, ny)) continue;
+                reach[nidx] = true;
+                queue[qt++] = static_cast<uint16_t>(nidx);
+            }
+        }
+    }
     int far_x = -1, far_y = -1, far_d = -1, n = 0, px = -1, py = -1;
+    int any_far_x = -1, any_far_y = -1, any_far_d = -1;
     for (int y = 0; y < kMapDim; ++y) {
         for (int x = 0; x < kMapDim; ++x) {
             if (!is_room_tile(x, y) || here.contains(x, y)) continue;
             const int d = std::abs(x - sx) + std::abs(y - sy);
+            if (d > any_far_d) { any_far_d = d; any_far_x = x; any_far_y = y; }
+            if (!reach[y * kMapDim + x]) continue;
             if (d > far_d) { far_d = d; far_x = x; far_y = y; }
             if (d >= g_pace->place_min && next_random(s) % static_cast<uint32_t>(++n) == 0) {
                 px = x;
@@ -1064,6 +1098,7 @@ void place_hunter(State& s) {
         }
     }
     if (px < 0) { px = far_x; py = far_y; }
+    if (px < 0) { px = any_far_x; py = any_far_y; }
     if (px < 0) return;
     s.hunting = 1;
     s.hunt_area = r8(gCurrentArea);
@@ -1120,8 +1155,12 @@ void step_hunter(State& s) {
             [&](int x1, int y1, int x2, int y2) {
                 return sax_can_step(s.hunt_area, x1, y1, x2, y2);
             },
-            &nx, &ny))
+            &nx, &ny)) {
+        // Trapped (no legal step from this tile under the door graph):
+        // re-place the hunter instead of freezing it off-map forever.
+        place_hunter(s);
         return;
+    }
     if (nx != s.hunt_x || ny != s.hunt_y) {
         s.prev_hunt_x = s.hunt_x;
         s.prev_hunt_y = s.hunt_y;
@@ -1166,7 +1205,11 @@ bool try_enter_samus_room(State& s) {
     if (!found) return false;
     bool kill = false;
     if (!make_room_for_sax(&kill) || !spawn_sprite()) {
-        lose(s);
+        // Room cannot currently take it (protected sprites in the SA-X
+        // rows, or no free slot): stay in hunt/chase and retry on a
+        // later step instead of dropping the chase entirely.
+        if (g_debug)
+            std::fprintf(stderr, "[sax] door entry blocked this step\n");
         return false;
     }
     s.present = 1;
