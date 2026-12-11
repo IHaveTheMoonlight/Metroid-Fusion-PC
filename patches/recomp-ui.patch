@@ -1,5 +1,5 @@
 diff --git a/src/common/backends/imgui/launcher_imgui.cpp b/src/common/backends/imgui/launcher_imgui.cpp
-index b041502..7fe0775 100644
+index b041502..cb68cb0 100644
 --- a/src/common/backends/imgui/launcher_imgui.cpp
 +++ b/src/common/backends/imgui/launcher_imgui.cpp
 @@ -28,6 +28,17 @@
@@ -3283,7 +3283,7 @@ index b041502..7fe0775 100644
 +                    launcher_model_bios_play_prompt(m);
 +                else if (launcher_model_can_launch(m) && launcher_model_prepare_rom_patch(m) &&
 +                         np_cb(m)->start_local_coop(np_cb(m)->ctx,
-+                                                     launcher_model_rom_path(m),
++                                                     launcher_model_effective_rom_path(m),
 +                                                     m->s.bios_path[0] ? m->s.bios_path : nullptr))
 +                    np_try_launch(m);
 +            }

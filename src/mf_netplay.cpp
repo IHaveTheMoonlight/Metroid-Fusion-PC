@@ -1269,10 +1269,22 @@ std::filesystem::path self_executable_path() {
 }
 
 // Detached copy of this EXE as the local co-op peer window (seat 1).
+// Paths are absolutized against the EXE directory (the child's working
+// directory is not guaranteed), and the peer's stdout/stderr go to
+// saves/local_coop_peer.log so a failed start is diagnosable.
 bool spawn_local_coop_peer(unsigned port, std::uint32_t session) {
     const auto exe = self_executable_path();
+    const auto exe_dir = exe.parent_path();
+    auto absolutize = [&](const std::string& p) {
+        std::filesystem::path path(p);
+        if (path.is_relative()) path = exe_dir / path;
+        std::error_code ec;
+        auto abs = std::filesystem::absolute(path, ec);
+        return ec ? path.string() : abs.string();
+    };
     std::vector<std::string> argv = {
-        exe.string(), "--window", "--save", "saves/local_coop_p2.sav",
+        exe.string(), "--window", "--save",
+        absolutize("saves/local_coop_p2.sav"),
         "--netplay-bind", "127.0.0.1:" + std::to_string(port + 1),
         "--netplay-peer", "127.0.0.1:" + std::to_string(port),
         "--netplay-seat", "1",
@@ -1285,11 +1297,17 @@ bool spawn_local_coop_peer(unsigned port, std::uint32_t session) {
     };
     if (!g.local_rom_path.empty()) {
         argv.push_back("--rom");
-        argv.push_back(g.local_rom_path);
+        argv.push_back(absolutize(g.local_rom_path));
     }
     if (!g.local_bios_path.empty()) {
         argv.push_back("--bios");
-        argv.push_back(g.local_bios_path);
+        argv.push_back(absolutize(g.local_bios_path));
+    }
+    const auto log_path = absolutize("saves/local_coop_peer.log");
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(
+            std::filesystem::path(log_path).parent_path(), ec);
     }
 #if defined(_WIN32)
     std::string cmd;
@@ -1302,12 +1320,23 @@ bool spawn_local_coop_peer(unsigned port, std::uint32_t session) {
         }
         cmd += '"';
     }
+    HANDLE hlog = CreateFileA(log_path.c_str(), GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     STARTUPINFOA si{};
     PROCESS_INFORMATION pi{};
     si.cb = sizeof(si);
-    if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0,
-                        nullptr, nullptr, &si, &pi))
-        return false;
+    if (hlog != INVALID_HANDLE_VALUE) {
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdOutput = hlog;
+        si.hStdError = hlog;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    }
+    const bool ok = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr,
+                                   hlog != INVALID_HANDLE_VALUE, 0,
+                                   nullptr, exe_dir.string().c_str(), &si, &pi) != 0;
+    if (hlog != INVALID_HANDLE_VALUE) CloseHandle(hlog);
+    if (!ok) return false;
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;
@@ -1315,6 +1344,10 @@ bool spawn_local_coop_peer(unsigned port, std::uint32_t session) {
     const pid_t pid = fork();
     if (pid < 0) return false;
     if (pid == 0) {
+        if (std::FILE* log = std::fopen(log_path.c_str(), "w")) {
+            dup2(fileno(log), fileno(stdout));
+            dup2(fileno(log), fileno(stderr));
+        }
         std::vector<char*> cargv;
         for (auto& a : argv) cargv.push_back(a.data());
         cargv.push_back(nullptr);
