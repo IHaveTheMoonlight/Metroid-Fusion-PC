@@ -1590,6 +1590,16 @@ int on_room_load(uint32_t, int, ArmCpuState*) {
             s.spawn_x = ex;
             s.spawn_y = ey;
             s.elev_dir = edir;
+        } else if (!was_present || dx + 2 * dy > 512) {
+            // It never reached this door (absent abstractly, or too far
+            // behind in the previous room): do not warp it in behind
+            // Samus. It stays abstract where it was (its hunt tile
+            // tracks it there) and the hunter steps it through the door
+            // graph, entering through the door when it actually arrives.
+            s.hunting = 1;
+            if (g_debug)
+                std::fprintf(stderr, "[sax] too far behind at door (dist=%u); keeps hunting\n",
+                             dx + 2 * dy);
         } else {
             const uint8_t door_type = r8(gLastDoorProperties) & 0x0Fu;
             plan = (door_type == 2u) ? kFollowOpen : kFollow;
@@ -1621,8 +1631,79 @@ int on_room_load(uint32_t, int, ArmCpuState*) {
     }
 
     const bool is_follow_plan = (plan == kFollow || plan == kFollowOpen || plan == kFollowElevator);
-    if (plan != kNoSpawn && !is_follow_plan && !pick_spawn(s))
-        plan = kNoSpawn;
+    if (plan != kNoSpawn && !is_follow_plan) {
+        // Wander encounters come through a door instead of materialising
+        // at a random floor spot: from the connecting door of its
+        // previous abstract room, else its nearest door, else (cross-area)
+        // the elevator pad. Reloads in place put it back where it was.
+        bool placed = false;
+        if (plan == kWanderQuiet && was_present && s.sax_x) {
+            s.spawn_x = s.sax_x;
+            s.spawn_y = s.sax_y;
+            placed = true;
+        } else {
+            if (s.hunt_area == area) {
+                int prev_rooms[4];
+                const int pn = sax_rooms_of_tile(area, s.prev_hunt_x, s.prev_hunt_y,
+                                                 prev_rooms, 4);
+                for (int i = 0; i < pn && !placed; ++i) {
+                    if (prev_rooms[i] == room) continue;
+                    for (const auto& e : mf_sax_rooms::kDoors) {
+                        if (e.tax0 == 255) continue;
+                        if (e.area_a == area && e.room_a == prev_rooms[i] &&
+                            e.area_b == area && e.room_b == room) {
+                            s.spawn_x = e.entry_bx;
+                            s.spawn_y = e.entry_by;
+                            placed = true;
+                            break;
+                        }
+                        if (e.area_b == area && e.room_b == prev_rooms[i] &&
+                            e.area_a == area && e.room_a == room) {
+                            s.spawn_x = e.entry_ax;
+                            s.spawn_y = e.entry_ay;
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!placed && s.hunt_area != area) {
+                uint16_t ex = r16(kSamusX), ey = r16(kSamusY);
+                uint8_t pdir = 0;
+                if (find_elevator_pad(&ex, &ey, &pdir)) {
+                    s.spawn_x = ex;
+                    s.spawn_y = ey;
+                    placed = true;
+                }
+            }
+            if (!placed) {
+                const int hx = s.hunt_x * 15 * 64, hy = s.hunt_y * 10 * 64;
+                int best_d = 1 << 30;
+                for (const auto& e : mf_sax_rooms::kDoors) {
+                    if (e.tax0 == 255) continue;
+                    uint16_t ex = 0, ey = 0;
+                    if (e.area_a == area && e.room_a == room) {
+                        ex = e.entry_ax;
+                        ey = e.entry_ay;
+                    } else if (e.area_b == area && e.room_b == room) {
+                        ex = e.entry_bx;
+                        ey = e.entry_by;
+                    } else {
+                        continue;
+                    }
+                    const int d = std::abs(static_cast<int>(ex) - hx) +
+                                  std::abs(static_cast<int>(ey) - hy);
+                    if (d < best_d) {
+                        best_d = d;
+                        s.spawn_x = ex;
+                        s.spawn_y = ey;
+                        placed = true;
+                    }
+                }
+            }
+        }
+        if (!placed && !pick_spawn(s)) plan = kNoSpawn;
+    }
     bool kill = false;
     if (plan != kNoSpawn && (!make_room_for_sax(&kill) || !spawn_sprite())) {
         if (g_debug) std::fprintf(stderr, "[sax] no room for it here\n");
