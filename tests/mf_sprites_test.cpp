@@ -332,6 +332,18 @@ int main(int argc, char** argv) {
         // Replay recorder: a tick with no game running records nothing,
         // and the HTML export embeds the trace and captured minimap.
         mf_replay_reset();
+        if (rom && rom[0]) {
+            // Init with the ROM so the export carries the file-select
+            // Samus helmet extracted from it.
+            std::ifstream rf(rom, std::ios::binary | std::ios::ate);
+            std::vector<std::uint8_t> rom_bytes;
+            if (rf) rom_bytes.assign(static_cast<std::size_t>(rf.tellg()), 0);
+            rf.seekg(0);
+            if (!rom_bytes.empty() &&
+                rf.read(reinterpret_cast<char*>(rom_bytes.data()),
+                        static_cast<std::streamsize>(rom_bytes.size())))
+                mf_replay_init("", rom_bytes.data(), rom_bytes.size());
+        }
         mf_replay_tick();
         if (!mf_replay_data().samples.empty()) failed = 1;
         if (mf_replay_export_now()) failed = 1;  // nothing recorded yet
@@ -345,17 +357,21 @@ int main(int argc, char** argv) {
         const auto html = exe.parent_path() / "mf_replay_test.html";
         const bool ok = mf_replay_write_html(html.string().c_str(), data);
         const std::string text = ok ? read_text(html) : std::string();
-        const bool content = ok &&
+        const bool helmet_ok = !rom || !rom[0] ||
+                               text.find("const HELMET={px:") != std::string::npos;
+        const bool map_ok = text.find("data:image/jpeg;base64,") != std::string::npos;
+        const bool content = ok && helmet_ok &&
                              text.find("Sector 1 (SRX)") != std::string::npos &&
                              text.find("[0,1,72,51]") != std::string::npos &&
                              text.find("[300,2,30,40,1]") != std::string::npos &&
                              text.find("Missile Tank") != std::string::npos &&
                              text.find("[0,167,4387]") != std::string::npos;
-        std::printf("replay html=%d content=%d bytes=%zu name=%d p0=%d p2=%d\n",
+        std::printf("replay html=%d content=%d bytes=%zu name=%d p0=%d p2=%d helmet=%d map=%d\n",
                     ok ? 1 : 0, content ? 1 : 0, text.size(),
                     text.find("Sector 1 (SRX)") != std::string::npos ? 1 : 0,
                     text.find("[0,1,72,51]") != std::string::npos ? 1 : 0,
-                    text.find("[300,2,30,40,1]") != std::string::npos ? 1 : 0);
+                    text.find("[300,2,30,40,1]") != std::string::npos ? 1 : 0,
+                    helmet_ok ? 1 : 0, map_ok ? 1 : 0);
         if (!content) failed = 1;
         if (!std::getenv("MF_TEST_KEEP")) std::filesystem::remove(html, ec);
 

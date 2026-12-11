@@ -82,6 +82,111 @@ struct ProgressSnap {
 ProgressSnap g_prev_progress;
 bool g_prev_progress_valid = false;
 
+// The file-select Samus helmet (16x16), extracted from the ROM at init so
+// the exported viewer can mark Samus with it instead of a drawn head.
+bool g_helmet_ok = false;
+std::uint8_t g_helmet_px[256] = {};
+std::uint16_t g_helmet_pal[16] = {};
+
+bool lz77_decompress_replay(const std::uint8_t* src, std::size_t avail,
+                            std::vector<std::uint8_t>& out) {
+    if (!src || avail < 4 || src[0] != 0x10) return false;
+    const std::size_t size = src[1] | (src[2] << 8) | (src[3] << 16);
+    if (!size || size > 0x10000) return false;
+    out.clear();
+    std::size_t i = 4;
+    while (out.size() < size) {
+        if (i >= avail) return false;
+        const std::uint8_t flags = src[i++];
+        for (int bit = 0; bit < 8 && out.size() < size; ++bit) {
+            if (flags & (0x80u >> bit)) {
+                if (i + 2 > avail) return false;
+                const unsigned len = (src[i] >> 4) + 3;
+                const unsigned disp = (((src[i] & 0xF) << 8) | src[i + 1]) + 1;
+                i += 2;
+                if (disp > out.size()) return false;
+                for (unsigned n = 0; n < len; ++n) out.push_back(out[out.size() - disp]);
+            } else {
+                if (i >= avail) return false;
+                out.push_back(src[i++]);
+            }
+        }
+    }
+    return out.size() == size;
+}
+
+void load_helmet(const std::uint8_t* rom, std::size_t size) {
+    // File-select OBJ graphics/palette in the USA layout (mirrors mf_sax's
+    // map icon): LZ77 tile data, helmet at tile 0xDE in 2D mapping.
+    constexpr std::size_t kGfx = 0x73DC20, kPal = 0x73C544;
+    if (!rom || kGfx >= size || kPal + 32 > size) return;
+    std::vector<std::uint8_t> tiles;
+    if (!lz77_decompress_replay(rom + kGfx, size - kGfx, tiles) ||
+        tiles.size() != 0x4000)
+        return;
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 16; ++x) {
+            const std::uint32_t tile = 0xDE + (y / 8) * 32 + x / 8;
+            const std::uint8_t b = tiles[tile * 32 + (y % 8) * 4 + (x % 8) / 2];
+            g_helmet_px[y * 16 + x] = (x & 1) ? b >> 4 : b & 0xF;
+        }
+    std::memcpy(g_helmet_pal, rom + kPal, sizeof(g_helmet_pal));
+    g_helmet_ok = true;
+}
+
+// Detailed sector maps (stitched room art) the viewer draws its route
+// over: 1920px JPEGs in assets/maps, with the minimap tile (one screen =
+// 240x160 native px) origin and size in the resized image, calibrated
+// per sector against the ROM's minimap layout blobs.
+struct MapBaseDef {
+    const char* file;
+    float ox, oy, tw, th;
+    int iw, ih;
+};
+constexpr MapBaseDef kMapBases[7] = {
+    {"main_deck.jpg", -160.0f, 0.0f, 80.0f, 53.33f, 1920, 1173},
+    {"sector1.jpg", -112.94f, 0.0f, 112.94f, 75.29f, 1920, 979},
+    {"sector2.jpg", 0.0f, 0.0f, 101.05f, 67.37f, 1920, 1011},
+    {"sector3.jpg", 0.0f, 0.0f, 91.43f, 60.95f, 1920, 792},
+    {"sector4.jpg", 0.0f, 0.0f, 83.48f, 55.65f, 1920, 835},
+    {"sector5.jpg", 0.0f, -55.49f, 83.24f, 55.49f, 1920, 610},
+    {"sector6.jpg", 0.0f, -85.33f, 128.0f, 85.33f, 1920, 1024},
+};
+
+std::string base64_encode(const std::uint8_t* data, std::size_t len) {
+    static const char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (std::size_t i = 0; i < len; i += 3) {
+        const unsigned n = std::min<std::size_t>(3, len - i);
+        unsigned v = data[i] << 16;
+        if (n > 1) v |= data[i + 1] << 8;
+        if (n > 2) v |= data[i + 2];
+        out += kAlphabet[(v >> 18) & 63];
+        out += kAlphabet[(v >> 12) & 63];
+        out += n > 1 ? kAlphabet[(v >> 6) & 63] : '=';
+        out += n > 2 ? kAlphabet[v & 63] : '=';
+    }
+    return out;
+}
+
+std::filesystem::path find_map_file(const MapBaseDef& def) {
+    std::vector<std::filesystem::path> dirs;
+    if (!g_config_path.empty())
+        dirs.push_back(std::filesystem::path(g_config_path).parent_path());
+    std::error_code ec;
+    dirs.push_back(std::filesystem::current_path(ec));
+    for (const auto& dir : dirs) {
+        if (dir.empty()) continue;
+        for (const char* sub : {"assets/maps", "maps"}) {
+            const auto p = dir / sub / def.file;
+            if (std::filesystem::exists(p, ec)) return p;
+        }
+    }
+    return {};
+}
+
 std::uint8_t r8(std::uint32_t addr) { return bus_read_u8(addr); }
 std::uint16_t r16(std::uint32_t addr) { return bus_read_u16(addr); }
 
@@ -343,6 +448,7 @@ void mf_replay_init(const char* config_path, const std::uint8_t* rom,
         std::atexit([] { export_now(); });
     }
     g_mars = detect_mars(rom, rom_size);
+    load_helmet(rom, rom_size);
     MfReplayData loaded;
     if (mf_replay_read_checkpoint(checkpoint_path().string().c_str(), loaded)) {
         g_data = std::move(loaded);
@@ -520,6 +626,7 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
     // sector's explored map exactly as it was at any replay time.
     std::ostringstream sectors;
     sectors << "{";
+    std::vector<int> included_areas;
     bool first_sector = true;
     for (int area = 0; area < 7; ++area) {
         std::ostringstream events;
@@ -536,10 +643,57 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
         if (first_event) continue;  // no map changes captured for this area
         if (!first_sector) sectors << ",";
         first_sector = false;
+        included_areas.push_back(area);
         sectors << "\"" << area << "\":{\"name\":\"" << kAreas[area]
                 << "\",\"events\":" << events.str() << "}";
     }
     sectors << "}";
+
+    // Detailed sector map art for the sectors in this replay, embedded
+    // as data URIs so the export stays a single self-contained file.
+    // Sectors whose file is missing fall back to the drawn tiles.
+    std::ostringstream mapbase;
+    mapbase << "{";
+    bool first_mb = true;
+    for (int area : included_areas) {
+        const MapBaseDef& def = kMapBases[area];
+        const auto p = find_map_file(def);
+        if (p.empty()) continue;
+        std::ifstream mf(p, std::ios::binary);
+        std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(mf)),
+                                        std::istreambuf_iterator<char>());
+        if (bytes.empty()) continue;
+        if (!first_mb) mapbase << ",";
+        first_mb = false;
+        mapbase << "\"" << area << "\":{img:\"data:image/jpeg;base64,"
+                << base64_encode(bytes.data(), bytes.size())
+                << "\",ox:" << def.ox << ",oy:" << def.oy << ",tw:" << def.tw
+                << ",th:" << def.th << ",iw:" << def.iw << ",ih:" << def.ih
+                << "}";
+    }
+    mapbase << "}";
+
+    std::ostringstream helmet;
+    if (g_helmet_ok) {
+        helmet << "{px:[";
+        for (int i = 0; i < 256; ++i) {
+            if (i) helmet << ",";
+            helmet << static_cast<int>(g_helmet_px[i]);
+        }
+        helmet << "],pal:[";
+        for (int i = 0; i < 16; ++i) {
+            if (i) helmet << ",";
+            const unsigned c = g_helmet_pal[i];
+            char css[8];
+            std::snprintf(css, sizeof(css), "#%02x%02x%02x",
+                          ((c >> 10) & 31) * 255 / 31, ((c >> 5) & 31) * 255 / 31,
+                          (c & 31) * 255 / 31);
+            helmet << "\"" << css << "\"";
+        }
+        helmet << "]}";
+    } else {
+        helmet << "null";
+    }
 
     std::ostringstream items;
     items << "[";
@@ -601,9 +755,9 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
       << (data.beaten ? " (completed)" : " (in progress)") << "</h1>\n"
       << "<div class=\"row\" id=\"tabs\"></div>\n"
       << "<div class=\"frame\"><canvas id=\"cv\" width=\"960\" height=\"640\"></canvas>"
-         "<div class=\"legend\"><span class=\"sw\" style=\"background:#cf00b8\"></span>VISITED<br>"
+         "<div class=\"legend\"><span class=\"sw\" style=\"background:#cf00b8\"></span>EXPLORED<br>"
          "<span class=\"sw\" style=\"background:#009450\"></span>HIDDEN<br>"
-         "<span class=\"sw\" style=\"background:#22242f;border-color:#4a90e2\"></span>UNEXPLORED<br>"
+         "<span class=\"sw\" style=\"background:#22242f;border-color:#4a90e2\"></span>NOT YET SEEN<br>"
          "<span class=\"dot\" style=\"background:#ff4040\"></span>ITEM</div></div>\n"
       << "<div class=\"row\"><button id=\"play\">Play</button>"
          "<input id=\"scrub\" type=\"range\" min=\"0\" max=\""
@@ -622,6 +776,8 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
       << "<script>\nconst SECTORS=" << sectors.str() << ";\n"
       << "const TRACE=" << trace.str() << ";\n"
       << "const ITEMS=" << items.str() << ";\n"
+      << "const MAPBASE=" << mapbase.str() << ";\n"
+      << "const HELMET=" << helmet.str() << ";\n"
       << "const EMPTY=0xA0, cv=document.getElementById('cv'), ctx=cv.getContext('2d');\n"
       << "let area=0, curT=0, playing=false, lastTs=0, idx=0;\n"
       << "function fmt(t){t=Math.floor(t/10);return Math.floor(t/3600)+':'+String(Math.floor(t/60)%60).padStart(2,'0')+':'+String(t%60).padStart(2,'0');}\n"
@@ -634,48 +790,73 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
       << "function itemColor(n){if(n.indexOf('Energy')>=0)return '#ff5fa2';if(n.indexOf('Power Bomb')>=0)return '#ff9a3c';"
          "if(n.indexOf('Missile')>=0)return '#ff4040';if(n.indexOf('Metroid')>=0)return '#3ce05a';"
          "if(n.indexOf('Security')>=0)return '#39d353';return '#3cd6ff';}\n"
+      << "const MAPIMGS={};\n"
+         "function mapImage(a){let im=MAPIMGS[a];if(im)return im;im=new Image();im.onload=()=>draw();im.src=MAPBASE[a].img;MAPIMGS[a]=im;return im;}\n"
       << "function draw(){\n"
       << " const W=cv.width,H=cv.height;ctx.fillStyle='#000070';ctx.fillRect(0,0,W,H);\n"
       << " ctx.strokeStyle='rgba(70,110,230,.20)';ctx.lineWidth=1;ctx.beginPath();"
          "for(let gx=0;gx<=W;gx+=5){ctx.moveTo(gx+.5,0);ctx.lineTo(gx+.5,H);}"
          "for(let gy=0;gy<=H;gy+=5){ctx.moveTo(0,gy+.5);ctx.lineTo(W,gy+.5);}ctx.stroke();\n"
       << " const sec=SECTORS[area];if(!sec){ctx.fillStyle='#8fb0e8';ctx.font='20px sans-serif';ctx.fillText('No map captured for this sector',24,40);return;}\n"
-      << " const cell=Math.min(W,H)/32, ox=(W-cell*32)/2, oy=(H-cell*32)/2;\n"
       << " const tiles=tilesAt(area,curT);\n"
-      << " for(let y=0;y<32;y++)for(let x=0;x<32;x++){const v=tiles[y*32+x];if((v&0x3FF)===EMPTY)continue;"
+      << " const mb=MAPBASE[area], img=mb?mapImage(area):null;\n"
+         " const useImg=!!(mb&&img&&img.complete&&img.naturalWidth>0);\n"
+         " let X,Y,cell;\n"
+         " if(useImg){\n"
+         "  const sx=Math.max(0,mb.ox),sy=Math.max(0,mb.oy);\n"
+         "  const sx1=Math.min(mb.iw,mb.ox+32*mb.tw),sy1=Math.min(mb.ih,mb.oy+32*mb.th);\n"
+         "  const sw=sx1-sx,sh=sy1-sy,k=Math.min(W/sw,H/sh),dx0=(W-sw*k)/2,dy0=(H-sh*k)/2;\n"
+         "  X=mx=>dx0+(mb.ox+mx*mb.tw-sx)*k;Y=my=>dy0+(mb.oy+my*mb.th-sy)*k;cell=mb.tw*k;\n"
+         "  for(let y=0;y<32;y++)for(let x=0;x<32;x++){const v=tiles[y*32+x];if((v&0x3FF)===EMPTY)continue;\n"
+         "   const ty=(v>>12)&3,tx0=mb.ox+x*mb.tw,ty0=mb.oy+y*mb.th;\n"
+         "   const cx0=Math.max(tx0,sx),cy0=Math.max(ty0,sy),cx1=Math.min(tx0+mb.tw,sx1),cy1=Math.min(ty0+mb.th,sy1);\n"
+         "   const dx=X(x),dy=Y(y),dw=mb.tw*k,dh=mb.th*k;\n"
+         "   if(cx1>cx0&&cy1>cy0){\n"
+         "    ctx.globalAlpha=ty===0?0.28:1;\n"
+         "    ctx.drawImage(img,cx0,cy0,cx1-cx0,cy1-cy0,X((cx0-mb.ox)/mb.tw),Y((cy0-mb.oy)/mb.th),(cx1-cx0)*k,(cy1-cy0)*k);\n"
+         "    ctx.globalAlpha=1;\n"
+         "    if(ty===0){ctx.fillStyle='rgba(18,24,46,.45)';ctx.fillRect(dx,dy,dw,dh);}\n"
+         "    else if(ty>=2){ctx.fillStyle='rgba(0,190,90,.18)';ctx.fillRect(dx,dy,dw,dh);}\n"
+         "    if(ty>=1){ctx.strokeStyle='rgba(205,238,255,.5)';ctx.lineWidth=1;ctx.strokeRect(dx+.5,dy+.5,dw-1,dh-1);}\n"
+         "   }else{ctx.fillStyle=ty===0?'#3d4258':(ty===2?'#00a050':'#e000c8');ctx.fillRect(dx,dy,dw,dh);}}\n"
+         " }else{\n"
+         "  const c0=Math.min(W,H)/32,ox0=(W-c0*32)/2,oy0=(H-c0*32)/2;\n"
+         "  X=mx=>ox0+mx*c0;Y=my=>oy0+my*c0;cell=c0;\n"
+         "  for(let y=0;y<32;y++)for(let x=0;x<32;x++){const v=tiles[y*32+x];if((v&0x3FF)===EMPTY)continue;"
          "const ty=(v>>12)&3;let tg,bg,eg;"
          "if(ty===1||ty===3){tg='#e000c8';bg='#a80090';eg='#bfe8ff';}"
          "else if(ty===2){tg='#00a050';bg='#006838';eg='#bfe8ff';}"
          "else{tg='#3d4258';bg='#22242f';eg='#4a90e2';}"
-         "const gx=ox+x*cell,gy=oy+y*cell,g=ctx.createLinearGradient(0,gy,0,gy+cell);"
-         "g.addColorStop(0,tg);g.addColorStop(1,bg);ctx.fillStyle=g;ctx.fillRect(gx,gy,cell,cell);"
+         "const gx=ox0+x*c0,gy=oy0+y*c0,g=ctx.createLinearGradient(0,gy,0,gy+c0);"
+         "g.addColorStop(0,tg);g.addColorStop(1,bg);ctx.fillStyle=g;ctx.fillRect(gx,gy,c0,c0);"
          "const edge=(nx,ny)=>{if(nx<0||ny<0||nx>31||ny>31)return true;const nv=tiles[ny*32+nx];"
          "return ((nv&0x3FF)===EMPTY)||(((nv>>12)&3)!==ty);};"
          "ctx.fillStyle=eg;"
-         "if(edge(x-1,y))ctx.fillRect(gx,gy,Math.max(1.5,cell*0.07),cell);"
-         "if(edge(x,y-1))ctx.fillRect(gx,gy,cell,Math.max(1.5,cell*0.07));"
-         "ctx.fillStyle='rgba(0,0,0,.35)';ctx.fillRect(gx,gy+cell-1,cell,1);ctx.fillRect(gx+cell-1,gy,1,cell);}\n"
+         "if(edge(x-1,y))ctx.fillRect(gx,gy,Math.max(1.5,c0*0.07),c0);"
+         "if(edge(x,y-1))ctx.fillRect(gx,gy,c0,Math.max(1.5,c0*0.07));"
+         "ctx.fillStyle='rgba(0,0,0,.35)';ctx.fillRect(gx,gy+c0-1,c0,1);ctx.fillRect(gx+c0-1,gy,1,c0);}}\n"
       << " ctx.lineWidth=Math.max(1.5,cell*0.09);ctx.lineCap='round';ctx.lineJoin='round';"
          "ctx.shadowColor='rgba(60,200,255,.8)';ctx.shadowBlur=cell*0.25;\n"
       << " const maxT=Math.max(1,TRACE.length?TRACE[TRACE.length-1][0]:1);\n"
       << " for(let i=1;i<=idx&&i<TRACE.length;i++){const a=TRACE[i-1],b=TRACE[i];if(a[1]!==area||b[1]!==area||b[4])continue;"
          "ctx.globalAlpha=0.3+0.7*(a[0]/maxT);"
          "ctx.strokeStyle='hsl('+Math.round(300*(a[0]/maxT))+',85%,70%)';"
-         "ctx.beginPath();ctx.moveTo(ox+a[2]/10*cell,oy+a[3]/10*cell);ctx.lineTo(ox+b[2]/10*cell,oy+b[3]/10*cell);ctx.stroke();}\n"
+         "ctx.beginPath();ctx.moveTo(X(a[2]/10),Y(a[3]/10));ctx.lineTo(X(b[2]/10),Y(b[3]/10));ctx.stroke();}\n"
       << " ctx.globalAlpha=1;ctx.shadowBlur=0;\n"
-      << " for(const it of ITEMS){if(it[0]>curT||it[1]!==area)continue;const px=ox+it[2]/10*cell,py=oy+it[3]/10*cell,r=Math.max(3,cell*0.34);"
+      << " for(const it of ITEMS){if(it[0]>curT||it[1]!==area)continue;const px=X(it[2]/10),py=Y(it[3]/10),r=Math.max(3,cell*0.34);"
          "ctx.fillStyle=itemColor(it[4]);ctx.beginPath();ctx.arc(px,py,r,0,7);ctx.fill();"
          "ctx.strokeStyle='#eaf6ff';ctx.lineWidth=Math.max(1.5,cell*0.09);ctx.stroke();"
          "ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(px,py,Math.max(1,r*0.32),0,7);ctx.fill();}\n"
       << " updateItems();\n"
-      << " if(idx<TRACE.length){const s=TRACE[idx];if(s[1]===area){const px=ox+s[2]/10*cell,py=oy+s[3]/10*cell,r=Math.max(5,cell*0.42);"
+      << " if(idx<TRACE.length){const s=TRACE[idx];if(s[1]===area){const px=X(s[2]/10),py=Y(s[3]/10),r=Math.max(5,cell*0.42);"
+         "if(HELMET){const hs=Math.max(18,cell*0.95);for(let hy=0;hy<16;hy++)for(let hx=0;hx<16;hx++){const ci=HELMET.px[hy*16+hx];if(!ci)continue;ctx.fillStyle=HELMET.pal[ci];ctx.fillRect(px-hs/2+hx*hs/16,py-hs/2+hy*hs/16,hs/16+0.7,hs/16+0.7);}}else{"
          "const hg=ctx.createLinearGradient(px,py-r,px,py+r);hg.addColorStop(0,'#dfe9ff');hg.addColorStop(0.55,'#7f9ccf');hg.addColorStop(1,'#3d5a8f');"
          "ctx.fillStyle=hg;ctx.strokeStyle='#10182e';ctx.lineWidth=Math.max(1,r*0.14);"
          "ctx.beginPath();ctx.arc(px,py,r,Math.PI,0);ctx.lineTo(px+r*0.8,py+r*0.66);ctx.lineTo(px+r*0.44,py+r*0.66);"
          "ctx.lineTo(px+r*0.44,py+r*0.94);ctx.lineTo(px-r*0.44,py+r*0.94);ctx.lineTo(px-r*0.44,py+r*0.66);ctx.lineTo(px-r*0.8,py+r*0.66);"
          "ctx.closePath();ctx.fill();ctx.stroke();"
          "ctx.fillStyle='#e82800';ctx.fillRect(px-r*0.6,py-r*0.14,r*1.2,r*0.3);"
-         "ctx.fillStyle='rgba(255,255,255,.8)';ctx.fillRect(px-r*0.4,py-r*0.1,r*0.35,r*0.1);"
+         "ctx.fillStyle='rgba(255,255,255,.8)';ctx.fillRect(px-r*0.4,py-r*0.1,r*0.35,r*0.1);}"
          "const ba=0.55+0.45*Math.sin(performance.now()/280),bw=Math.max(4,r*0.55),bl=Math.max(4,r*0.5);"
          "ctx.strokeStyle='rgba(255,255,255,'+ba+')';ctx.lineWidth=Math.max(1.5,cell*0.07);ctx.beginPath();"
          "ctx.moveTo(px-bw,py-bw+bl);ctx.lineTo(px-bw,py-bw);ctx.lineTo(px-bw+bl,py-bw);"

@@ -142,6 +142,10 @@ add_custom_command(TARGET MetroidFusionRecomp POST_BUILD
         "$<TARGET_FILE_DIR:MetroidFusionRecomp>/assets/img/fusion_cart_unknown.png"
     # Navigation Room theme fonts (SIL OFL 1.1, licenses alongside).
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:MetroidFusionRecomp>/assets/fonts"
+    # Detailed sector maps the run-replay viewer draws its route over.
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/maps"
+        "$<TARGET_FILE_DIR:MetroidFusionRecomp>/assets/maps"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Rajdhani-SemiBold.ttf"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Rajdhani-OFL.txt"
