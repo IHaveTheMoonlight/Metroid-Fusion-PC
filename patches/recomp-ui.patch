@@ -11995,7 +11995,7 @@ index 16a1a2b..30da23f 100644
      // One battery save per cartridge: the runtime presents EEPROM/flash/SRAM
      // uniformly as a single .sav next to the ROM (or game.toml [save].path).
 diff --git a/src/recomp_launcher.h b/src/recomp_launcher.h
-index e936e9e..6cb74be 100644
+index e936e9e..1c595ac 100644
 --- a/src/recomp_launcher.h
 +++ b/src/recomp_launcher.h
 @@ -101,8 +101,19 @@ typedef struct RecompLauncherCNetplayLobby {
@@ -12028,17 +12028,20 @@ index e936e9e..6cb74be 100644
  } RecompLauncherCNetplayMember;
  
  typedef struct RecompLauncherCNetplayNeedMod {
-@@ -320,6 +334,9 @@ typedef struct RecompLauncherCNetplayLaunch {
+@@ -320,6 +334,12 @@ typedef struct RecompLauncherCNetplayLaunch {
       * gallery). Without it, session slot == lobby seat == port. */
      int      slot_port_valid;
      int      slot_port[RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS + 1];
 +    /* Optional (append-only): game-defined multiplayer option bitmask agreed
 +     * by the lobby (0 = defaults). */
 +    uint32_t game_options;
++    /* Optional (append-only): 1 for same-machine multi-window co-op: each
++     * peer zeroes its sampled buttons while its window is unfocused. */
++    int      local_coop_focus_gate;
  } RecompLauncherCNetplayLaunch;
  
  typedef struct RecompLauncherCNetplayLocalAddress {
-@@ -721,8 +738,33 @@ typedef struct RecompLauncherCNetplayCallbacks {
+@@ -721,8 +741,33 @@ typedef struct RecompLauncherCNetplayCallbacks {
      int         (*automatch_accept)(void* ctx, int accept);
      /* One line for a human when state is FAILED, or after a refused queue. */
      const char* (*automatch_error)(void* ctx);
@@ -12072,7 +12075,7 @@ index e936e9e..6cb74be 100644
  /* Present since the account callbacks were added. A host guards its wiring
   * with `#ifdef RECOMP_LAUNCHER_HAS_ACCOUNT` so it builds against an older
   * recomp-ui too -- the runner and the UI then land in either order. */
-@@ -1453,6 +1495,205 @@ typedef struct RecompLauncherCDisc {
+@@ -1453,6 +1498,205 @@ typedef struct RecompLauncherCDisc {
      const char* path;
  } RecompLauncherCDisc;
  
@@ -12278,7 +12281,7 @@ index e936e9e..6cb74be 100644
  typedef struct RecompLauncherCGameInfo {
      const char*    name;
      const char*    region;
-@@ -2021,7 +2262,53 @@ typedef struct RecompLauncherCGameInfo {
+@@ -2021,7 +2265,53 @@ typedef struct RecompLauncherCGameInfo {
      // is the native/default view; omit adaptive for games where it is unsafe.
      const char* const* netplay_view_labels;
      int num_netplay_view_labels;

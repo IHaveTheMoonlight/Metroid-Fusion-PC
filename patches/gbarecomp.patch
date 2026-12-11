@@ -11025,7 +11025,7 @@ index 261d693..d899150 100644
 +
  }  // namespace gbarecomp
 diff --git a/src/runtime/launcher_netplay_seam.h b/src/runtime/launcher_netplay_seam.h
-index 1e44876..9e19d76 100644
+index 1e44876..3575e74 100644
 --- a/src/runtime/launcher_netplay_seam.h
 +++ b/src/runtime/launcher_netplay_seam.h
 @@ -7,6 +7,13 @@
@@ -11106,7 +11106,7 @@ index 1e44876..9e19d76 100644
  #if defined(RECOMP_LAUNCHER_HAS_SESSION_VARIANT)
      if (selected.session_variant<0 || selected.session_variant>1)
          throw std::invalid_argument("unknown GBA connection type");
-@@ -89,11 +117,16 @@ inline void accept_netplay(const RecompLauncherCNetplayLaunch& selected,const gb
+@@ -89,11 +117,17 @@ inline void accept_netplay(const RecompLauncherCNetplayLaunch& selected,const gb
  #else
      launch.medium=gbarecomp::GbaLinkMedium::Cable;
  #endif
@@ -11120,6 +11120,7 @@ index 1e44876..9e19d76 100644
      launch.input_delay=selected.input_delay; launch.prediction=std::clamp(selected.input_prediction,6,16);
      launch.rollback=selected.rollback!=0; launch.force_turn=selected.force_turn!=0;
 -    for (unsigned slot=0;slot<2;++slot)
++    launch.local_coop_focus_gate=selected.local_coop_focus_gate!=0;
 +    for (unsigned slot=0;slot<launch.seat_count;++slot)
          launch.seat_machine[slot]=selected.slot_port_valid ? selected.slot_port[slot] : slot;
      launch.pump_lobby=[] {
@@ -11870,7 +11871,7 @@ index 4bc72fd..5dca8d7 100644
  }
  bool validate_cable_mvp(const GbaSessionConfig& config, std::string* error) {
 diff --git a/src/runtime/multiplayer_launch.cpp b/src/runtime/multiplayer_launch.cpp
-index 6f1282a..db89d4e 100644
+index 6f1282a..4bd66fa 100644
 --- a/src/runtime/multiplayer_launch.cpp
 +++ b/src/runtime/multiplayer_launch.cpp
 @@ -16,13 +16,20 @@ void validate_gba_netplay_launch(const GbaNetplayLaunch& l) {
@@ -11898,7 +11899,7 @@ index 6f1282a..db89d4e 100644
  }
  void parse_gba_netplay_arguments(std::vector<std::string>& args,GbaNetplayLaunch& launch) {
      auto staged=launch;
-@@ -48,9 +55,12 @@ void parse_gba_netplay_arguments(std::vector<std::string>& args,GbaNetplayLaunch
+@@ -48,13 +55,17 @@ void parse_gba_netplay_arguments(std::vector<std::string>& args,GbaNetplayLaunch
              validate_gba_netplay_view(staged.view, staged.view_policy);
              continue;
          }
@@ -11913,7 +11914,12 @@ index 6f1282a..db89d4e 100644
              continue;
          }
          staged.enabled=true;
-@@ -67,7 +77,13 @@ void parse_gba_netplay_arguments(std::vector<std::string>& args,GbaNetplayLaunch
+         if (key=="--netplay-delay-sync") { staged.rollback=false; continue; }
++        if (key=="--netplay-focus-gate") { staged.local_coop_focus_gate=true; continue; }
+         if (i+1==args.size()) throw std::invalid_argument("missing value for "+key);
+         const auto& value=args[++i];
+         const auto number=[&]() {
+@@ -67,7 +78,13 @@ void parse_gba_netplay_arguments(std::vector<std::string>& args,GbaNetplayLaunch
          else if (key=="--netplay-peer") { staged.peer_endpoint=value; fields|=2; }
          else if (key=="--netplay-seat") { staged.local_seat=number(); fields|=4; }
          else if (key=="--netplay-session") { staged.session_id=number(); fields|=8; }
@@ -11928,7 +11934,7 @@ index 6f1282a..db89d4e 100644
      }
      if (staged.enabled) {
 diff --git a/src/runtime/multiplayer_launch.h b/src/runtime/multiplayer_launch.h
-index 1b66e13..8b20808 100644
+index 1b66e13..80c0d6b 100644
 --- a/src/runtime/multiplayer_launch.h
 +++ b/src/runtime/multiplayer_launch.h
 @@ -3,6 +3,8 @@
@@ -11999,12 +12005,13 @@ index 1b66e13..8b20808 100644
  };
  
  // Launcher-neutral data: shared UI types stay in launcher_seam.h, networking
-@@ -39,15 +80,22 @@ struct GbaNetplayLaunch {
+@@ -39,15 +80,23 @@ struct GbaNetplayLaunch {
      GbaNetplayViewPolicy view_policy;
      GbaNetplayView view = GbaNetplayView::Native;
      bool view_explicit = false;
 +    bool launcher_session = false;
      bool enabled=false, rollback=true, force_turn=false;
++    bool local_coop_focus_gate=false;  // same-machine windows: unfocused seat publishes no buttons
 +    unsigned seat_count=2;
      unsigned local_seat=0, input_delay=6, prediction=6;
      std::uint32_t session_id=0;
@@ -12025,12 +12032,13 @@ index 1b66e13..8b20808 100644
      // Installed by make_gba_netplay_launch. This dependency boundary keeps
      // single-player games free of a recomp-net link requirement.
 diff --git a/src/runtime/multiplayer_match.cpp b/src/runtime/multiplayer_match.cpp
-index bdffaa1..a3f16d3 100644
+index bdffaa1..1603d1c 100644
 --- a/src/runtime/multiplayer_match.cpp
 +++ b/src/runtime/multiplayer_match.cpp
-@@ -1,25 +1,84 @@
+@@ -1,36 +1,101 @@
  #include "multiplayer_match.h"
 +#include "multiplayer_launch.h"
++#include <SDL.h>
  #include <retcomm_rbengine/mono_ms.h>
 +#include <algorithm>
 +#include <cmath>
@@ -12118,9 +12126,12 @@ index bdffaa1..a3f16d3 100644
 +    host_.quit_stage=options_.quit_stage;
 +    host_.local_seat=static_cast<unsigned>(seat_);
      host_.sample_local=[this](std::uint32_t tick) {
-         const auto buttons=sample_local ? sample_local(tick)&0x3ff : 0;
+-        const auto buttons=sample_local ? sample_local(tick)&0x3ff : 0;
++        auto buttons=sample_local ? sample_local(tick)&0x3ff : 0;
++        if (options_.focus_gate_local_input && SDL_GetKeyboardFocus()==nullptr)
++            buttons=0;
          return static_cast<std::uint16_t>(buttons|(checkpoint_requested_ ? GbaNetplayHost::kCheckpointRequest : 0));
-@@ -27,10 +86,13 @@ GbaNetplayMatch::GbaNetplayMatch(GbaMultiplayerSession& simulation, GbaNetplayMa
+     };
      const auto callbacks=host_.delay_callbacks();
      network_.reset(rnet_session_create(&n,&callbacks)); session_=network_.get();
      if (!session_) throw std::runtime_error("cannot create GBA match transport");
@@ -12136,7 +12147,7 @@ index bdffaa1..a3f16d3 100644
      if (options_.planned_finish_tick) finish_at(options_.planned_finish_tick);
  }
  GbaNetplayMatch::~GbaNetplayMatch() = default;
-@@ -42,20 +104,53 @@ void GbaNetplayMatch::start_driver() {
+@@ -42,20 +107,53 @@ void GbaNetplayMatch::start_driver() {
          const std::uint8_t neutral[2]{};
          rnet_session_prime_delay_inputs(session_,neutral,sizeof(neutral));
      }
@@ -12192,7 +12203,7 @@ index bdffaa1..a3f16d3 100644
      }
      phase_=Phase::Running;
  }
-@@ -63,17 +158,473 @@ void GbaNetplayMatch::fail(std::string message) {
+@@ -63,17 +161,473 @@ void GbaNetplayMatch::fail(std::string message) {
      error_=message.empty() ? "rollback driver requested return to lobby" : std::move(message);
      phase_=Phase::Failed;
      replay_ticks_=replay_ticks(); driver_.reset();
@@ -12668,7 +12679,7 @@ index bdffaa1..a3f16d3 100644
              throw std::runtime_error("GBA match peer unavailable");
          if (phase_==Phase::Starting) {
              bool ready=false;
-@@ -96,25 +647,28 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
+@@ -96,25 +650,28 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
              return Step::Idle;
          }
          if (host_.return_to_lobby_requested()) throw std::runtime_error(host_.error());
@@ -12707,7 +12718,7 @@ index bdffaa1..a3f16d3 100644
              agreement_->update_confirmation(through);
              if (!host_.replaying()) {
                  const auto status=agreement_->poll(rbe_mono_ms());
-@@ -137,11 +691,17 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
+@@ -137,11 +694,17 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
                  return Step::Idle;
              }
              replay_ticks_=replay_ticks(); driver_.reset();
@@ -12726,7 +12737,7 @@ index bdffaa1..a3f16d3 100644
          if (!allow_simulation) return Step::Idle;
          if (driver_) {
              const auto admit=rnet_rb_driver_poll_admit(driver_.get());
-@@ -157,12 +717,34 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
+@@ -157,12 +720,34 @@ GbaNetplayMatch::Step GbaNetplayMatch::poll(bool allow_simulation) {
      } catch (const std::exception& e) { fail(e.what()); return Step::Idle; }
  }
  bool GbaNetplayMatch::take_output(GbaNetplayOutput& output) {
@@ -12765,7 +12776,7 @@ index bdffaa1..a3f16d3 100644
      std::fprintf(stderr,"gba checkpoint planned seat=%d target=%u sim=%u\n",seat_,tick,host_.next_tick());
  }
 diff --git a/src/runtime/multiplayer_match.h b/src/runtime/multiplayer_match.h
-index 758a7c0..beb9ab2 100644
+index 758a7c0..fba3ae8 100644
 --- a/src/runtime/multiplayer_match.h
 +++ b/src/runtime/multiplayer_match.h
 @@ -2,6 +2,7 @@
@@ -12776,12 +12787,16 @@ index 758a7c0..beb9ab2 100644
  #include <memory>
  
  namespace gbarecomp {
-@@ -19,6 +20,13 @@ struct GbaNetplayMatchOptions {
+@@ -19,6 +20,17 @@ struct GbaNetplayMatchOptions {
      // The caller loaded an agreed paired archive; compare it byte-for-byte
      // instead of exchanging the individual cartridge saves at cold startup.
      bool restored_pair = false;
 +    bool shared_cartridge = false;
 +    bool immediate_rollback = false;
++    // Same-machine multi-window co-op: zero this peer's sampled buttons
++    // while its window is unfocused, before publishing (deterministic
++    // across peers because zeroing happens at the source).
++    bool focus_gate_local_input = false;
 +    std::vector<std::uint8_t> initial_campaign;
 +    GbaNetplayHost::FrameStep frame_step = nullptr;
 +    unsigned (*save_in_progress)(GbaMultiplayerSession&) = nullptr;
@@ -12790,7 +12805,7 @@ index 758a7c0..beb9ab2 100644
      GbaNetplayMatchOptions() {
          rnet_config_init_defaults(&network);
          // Six GBA frames (~100 ms) give ordinary WAN jitter room at startup.
-@@ -47,16 +55,45 @@ public:
+@@ -47,16 +59,45 @@ public:
      // The match owns it; it stays valid until destruction, including failure.
      RNetSession* transport() const { return network_.get(); }
      std::function<std::uint16_t(std::uint32_t)> sample_local;
@@ -12841,7 +12856,7 @@ index 758a7c0..beb9ab2 100644
      // Request save-and-leave through ordinary reliable/predicted input history.
      // The request itself must confirm before either peer chooses the boundary.
      void request_checkpoint();
-@@ -69,9 +106,22 @@ public:
+@@ -69,9 +110,22 @@ public:
      void finish_at(std::uint32_t next_tick);
      const GbaConfirmedCheckpoint& checkpoint() const;
      bool store_checkpoint(const std::filesystem::path&, std::string* error) const;
@@ -12864,7 +12879,7 @@ index 758a7c0..beb9ab2 100644
      GbaMultiplayerSession& simulation_;
      GbaNetplayMatchOptions options_;
      GbaNetplayHost host_;
-@@ -86,7 +136,44 @@ private:
+@@ -86,7 +140,44 @@ private:
      int seat_ = 0, slots_ = 2, delay_ = 2, prediction_ = 6;
      std::uint32_t finish_tick_ = 0;
      std::uint64_t replay_ticks_ = 0;
@@ -13547,7 +13562,7 @@ index ab94268..95d8a1d 100644
      bool tried_timer_ = false;
  };
 diff --git a/src/runtime/multiplayer_runner.cpp b/src/runtime/multiplayer_runner.cpp
-index 7bc6a4a..9821276 100644
+index 7bc6a4a..19002f8 100644
 --- a/src/runtime/multiplayer_runner.cpp
 +++ b/src/runtime/multiplayer_runner.cpp
 @@ -2,16 +2,184 @@
@@ -13805,7 +13820,7 @@ index 7bc6a4a..9821276 100644
          load_owner_save(simulation.input_machine(launch.local_seat).bus.save(),boot.local_save);
      // Reject unsupported peripheral/enhancement state before opening transport.
      simulation.save_state();
-@@ -71,19 +271,52 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -71,19 +271,53 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
      options.network.local_slot=launch.local_seat;
      options.network.session_id=launch.session_id;
      options.network.input_delay=launch.input_delay;
@@ -13822,6 +13837,7 @@ index 7bc6a4a..9821276 100644
 +    // Immediate-input rollback gives every seated player (2-4) zero local
 +    // input delay while speculating and correcting remote inputs locally.
 +    options.immediate_rollback=launch.rollback && launch.game_rules.immediate_rollback;
++    options.focus_gate_local_input=launch.local_coop_focus_gate;
      options.planned_finish_tick=boot.finish_tick;
      options.identity=std::string(launch.medium==GbaLinkMedium::Wireless ? "gba-wireless/1:" : "gba-cable/1:")+launch.program_id+":"+launch.build_identity+":"+
          boot.expected_rom_sha1+":"+boot.bios->sha1_hex()+":"+
@@ -13860,7 +13876,7 @@ index 7bc6a4a..9821276 100644
      // Wall time is sampled only here; startup exchanges each owner's seed.
      options.rtc_seed_seconds=std::chrono::duration_cast<std::chrono::seconds>(
          std::chrono::system_clock::now().time_since_epoch()).count();
-@@ -95,12 +328,12 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -95,12 +329,12 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
          options.restored_pair=true;
      }
      std::unique_ptr<GbaNetplayPresentation> presentation;
@@ -13877,7 +13893,7 @@ index 7bc6a4a..9821276 100644
      }
      struct DetachPresentation {
          GbaMultiplayerSession& simulation;
-@@ -112,25 +345,271 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -112,25 +346,271 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
          throw std::runtime_error("cannot open netplay transport");
      HostWindow window;
      if (!window.open(boot.scale,initial_width,160,boot.title.c_str(),boot.screen.c_str(),
@@ -14152,7 +14168,7 @@ index 7bc6a4a..9821276 100644
          if (events.save_slot && match.phase()==GbaNetplayMatch::Phase::Running) {
              closing=true; match.request_checkpoint();
          }
-@@ -141,28 +620,83 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -141,28 +621,83 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
          if (events.volume_up) window.set_volume(window.volume()+5);
          if (events.volume_down) window.set_volume(window.volume()-5);
          if (events.toggle_fps) window.set_fps_readout(!window.fps_readout());
@@ -14242,7 +14258,7 @@ index 7bc6a4a..9821276 100644
              const auto until=GbaNetplayPacer::Clock::now()+std::chrono::seconds(1);
              while (GbaNetplayPacer::Clock::now()<until) {
                  if (launch.pump_lobby) launch.pump_lobby();
-@@ -171,26 +705,115 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -171,26 +706,115 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
              return 0;
          }
          const auto connection=match.connection();

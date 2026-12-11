@@ -15,8 +15,6 @@
 #include "multiplayer_launch.h"
 #include "multiplayer_session.h"
 
-#include <SDL.h>
-
 namespace gbarecomp_seam { bool mf_local_coop_active(); }
 
 #include <algorithm>
@@ -1195,26 +1193,13 @@ unsigned coop_game_input_mask(GbaMultiplayerSession& session) {
     const auto mode=Room(host).mode;
     const bool briefing=mode==3 && host.iwram_ptr()[map_reason_offset]==1;
     const unsigned all_seats=(1u<<seats)-1u;
-    unsigned mask;
-    if (mode!=0 && mode!=7 && !briefing) {
-        mask=all_seats;
-    } else {
-        mask=1u;
-        for (unsigned seat=1;seat<seats;++seat) {
-            const auto& peer=session.input_machine(seat).bus;
-            if (Room(peer).mode!=mode || (briefing && peer.iwram_ptr()[map_reason_offset]!=1)) {
-                mask=all_seats;
-                break;
-            }
-        }
+    if (mode!=0 && mode!=7 && !briefing) return all_seats;
+    for (unsigned seat=1;seat<seats;++seat) {
+        const auto& peer=session.input_machine(seat).bus;
+        if (Room(peer).mode!=mode || (briefing && peer.iwram_ptr()[map_reason_offset]!=1))
+            return all_seats;
     }
-    // Two-window local co-op shares one physical gamepad between two
-    // processes: only the focused window's seat consumes its buttons,
-    // so the pad drives whichever Samus the player is looking at.
-    if (g_local_coop_focus_gate && g_coop_local_seat<seats &&
-        SDL_GetKeyboardFocus() == nullptr)
-        mask &= ~(1u<<g_coop_local_seat);
-    return mask;
+    return 1u;
 }
 
 template <bool mars>
@@ -1864,9 +1849,10 @@ void compose_coop(GbaMultiplayerSession& session, unsigned seat, Byte* pixels, s
         MfSamusTiles samus_sheet;
         const auto& peer_skin = mf_peer_skin(remote_seat);
         // Loopback two-window co-op has no lobby skin exchange, but both
-        // windows share this machine's pack file: use it for the remote.
-        const auto& skin = (peer_skin.empty() && g_local_coop_focus_gate)
-                               ? mf_local_skin() : peer_skin;
+        // windows share this machine's pack file: use it for the remote
+        // (hue-shifted below so the two Samuses stay distinguishable).
+        const bool fallback_pack = peer_skin.empty() && g_local_coop_focus_gate;
+        const auto& skin = fallback_pack ? mf_local_skin() : peer_skin;
         mf_samus_tiles(remote, samus_sheet, skin);
         const unsigned pal_bytes = std::min<unsigned>(read16(r + samus_palette_length_offset), 96u);
         const unsigned pal_colors = pal_bytes / 2u;
@@ -1876,7 +1862,22 @@ void compose_coop(GbaMultiplayerSession& session, unsigned seat, Byte* pixels, s
             mf_samus_palettes(remote, skin, samus_pal, custom_palette.data(), pal_colors / 16u);
             samus_pal = custom_palette.data();
         }
-        const int hue_shift = skin.empty() ? player_hue_shifts[remote_seat] : 0;
+        const int hue_shift = (skin.empty() || fallback_pack) ? player_hue_shifts[remote_seat] : 0;
+        if (fallback_pack && skin.scale() > 1 && hue_shift &&
+            samus_pal == custom_palette.data()) {
+            // The hires path draws from the palette directly (no per-draw
+            // hue parameter), so bake the shift in; the 1x path applies
+            // hue_shift inside draw_oam instead.
+            for (unsigned c = 1; c < pal_colors; ++c) {
+                const Word rgb = read16(custom_palette.data() + c * 2u);
+                const auto shifted = decode_player_color(rgb, hue_shift);
+                const Word out = static_cast<Word>(
+                    (shifted[0] * 31 / 255) | ((shifted[1] * 31 / 255) << 5) |
+                    ((shifted[2] * 31 / 255) << 10));
+                custom_palette[c * 2u] = Byte(out & 0xff);
+                custom_palette[c * 2u + 1u] = Byte(out >> 8);
+            }
+        }
         const unsigned default_prio = local.iwram_ptr()[samus_on_top_offset] ? 1u : 2u;
         if (skin.scale() > 1) {
             thread_local std::vector<Byte> peer_hires;
