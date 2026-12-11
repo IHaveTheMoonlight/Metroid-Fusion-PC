@@ -332,6 +332,7 @@ int main(int argc, char** argv) {
         mf_replay_reset();
         mf_replay_tick();
         if (!mf_replay_data().samples.empty()) failed = 1;
+        if (mf_replay_export_now()) failed = 1;  // nothing recorded yet
         MfReplayData data;
         data.map_events = {{0.0f, 1, 167, 0x123}, {15.0f, 1, 168, 0x45}};
         data.item_events = {{15.0f, 1, 9.8f, 5.9f, "Missile Tank"}};

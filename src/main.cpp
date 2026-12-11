@@ -109,7 +109,11 @@ int main(int argc, char** argv) {
         // function-entry hooks (zero ROM bytes modified).
         mf_zoom_install_hooks(rom, size);
     };
-    options.quit_requested = mf_quit_requested;
+    options.quit_requested = [](const std::uint8_t* iwram, std::uint64_t epoch) {
+        if (!mf_quit_requested(iwram, epoch)) return false;
+        mf_replay_export_now();  // leave a replay up to this point behind
+        return true;
+    };
     // Item tracker: its own window, toggled from the launcher option or the
     // in-game menu (Display > Item tracker window).
     options.aux_window_event = mf_tracker_window_event;

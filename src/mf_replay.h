@@ -64,6 +64,11 @@ const MfReplayData& mf_replay_data();
 void mf_replay_reset();
 bool mf_replay_enabled();
 
+// Exports the replay up to the current point (also automatic on quit,
+// on leaving gameplay, at the ending, and on clean exit). Repeated
+// calls with no new samples are a no-op. False when nothing is recorded.
+bool mf_replay_export_now();
+
 // In-game menu (Audio section): Now-playing-style rows for the recorder.
 const void* mf_replay_menu_items(std::size_t* count);
 int mf_replay_ui_get(const char* key, int* value_out);

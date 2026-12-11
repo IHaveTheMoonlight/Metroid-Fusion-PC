@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <cstring>
 #include <filesystem>
@@ -63,6 +64,10 @@ std::size_t g_checkpointed_samples = 0;
 std::size_t g_checkpointed_map_events = 0;
 std::size_t g_checkpointed_item_events = 0;
 bool g_checkpointed_beaten = false;
+std::size_t g_last_exported_samples = 0;
+bool g_last_exported_beaten = false;
+bool g_seen_in_game = false;
+std::uint64_t g_out_ticks = 0;
 bool g_mars = false;
 std::array<std::vector<std::uint16_t>, 7> g_last_map;
 std::array<bool, 7> g_map_seen{};
@@ -285,9 +290,14 @@ void checkpoint_append() {
 
 bool export_now() {
     if (g_data.samples.empty()) return false;
+    if (g_data.samples.size() == g_last_exported_samples &&
+        g_data.beaten == g_last_exported_beaten)
+        return true;  // already exported up to this exact point
     checkpoint_append();
     const auto path = replay_export_path();
     if (!mf_replay_write_html(path.string().c_str(), g_data)) return false;
+    g_last_exported_samples = g_data.samples.size();
+    g_last_exported_beaten = g_data.beaten;
     std::fprintf(stderr, "[mf_replay] exported %s (%zu samples)\n",
                  path.string().c_str(), g_data.samples.size());
     std::fflush(stderr);
@@ -323,6 +333,13 @@ void mf_replay_init(const char* config_path, const std::uint8_t* rom,
                     std::size_t rom_size) {
     g_config_path = config_path ? config_path : "";
     g_enabled = read_record_enabled();
+    // Clean exits (window close, TCP quit, normal return) also leave a
+    // replay up to that point behind, like the Quit option does.
+    static bool exit_hook_registered = false;
+    if (!exit_hook_registered) {
+        exit_hook_registered = true;
+        std::atexit([] { export_now(); });
+    }
     g_mars = detect_mars(rom, rom_size);
     MfReplayData loaded;
     if (mf_replay_read_checkpoint(checkpoint_path().string().c_str(), loaded)) {
@@ -358,6 +375,10 @@ void mf_replay_reset() {
     g_checkpointed_map_events = 0;
     g_checkpointed_item_events = 0;
     g_checkpointed_beaten = false;
+    g_last_exported_samples = 0;
+    g_last_exported_beaten = false;
+    g_seen_in_game = false;
+    g_out_ticks = 0;
     g_prev_progress_valid = false;
     for (auto& map : g_last_map) map.clear();
     g_map_seen = {};
@@ -377,7 +398,17 @@ void mf_replay_tick() {
         g_exported_ending = true;
         export_now();
     }
-    if (!g_enabled || mode != kModeInGame) return;
+    if (mode != kModeInGame) {
+        // Leaving gameplay for good (save & quit to title, game over
+        // screen, ...) leaves a replay up to this point behind. Death
+        // respawns return to in-game within a couple of seconds, well
+        // under this threshold, so they don't trigger it.
+        if (g_seen_in_game && ++g_out_ticks >= 300) export_now();
+        return;
+    }
+    g_out_ticks = 0;
+    g_seen_in_game = true;
+    if (!g_enabled) return;
     g_elapsed += 1.0f / 60.0f;
     if (g_ticks - g_last_sample_tick < kTicksPerSample) return;
     g_last_sample_tick = g_ticks;
@@ -470,6 +501,8 @@ int mf_replay_ui_action(const char* key) {
     }
     return 0;
 }
+
+bool mf_replay_export_now() { return export_now(); }
 
 bool mf_replay_write_html(const char* path, const MfReplayData& data) {
     if (!path || !path[0] || data.samples.empty()) return false;
