@@ -359,7 +359,7 @@ int main(int argc, char** argv) {
         const std::string text = ok ? read_text(html) : std::string();
         const bool helmet_ok = !rom || !rom[0] ||
                                text.find("const HELMET={px:") != std::string::npos;
-        const bool map_ok = text.find("data:image/jpeg;base64,") != std::string::npos;
+        const bool map_ok = text.find("data:image/webp;base64,") != std::string::npos;
         const bool content = ok && helmet_ok &&
                              text.find("id=\"zoomin\"") != std::string::npos &&
                              text.find("setTransform") != std::string::npos &&

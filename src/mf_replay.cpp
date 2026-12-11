@@ -44,6 +44,7 @@ constexpr std::uint32_t kMinimapData = 0x02034000;
 // 0 until the first room since entering gameplay (file load, new game,
 // game over) has loaded: its rising edge marks a (re)spawn into a file.
 constexpr std::uint32_t kFirstRoomLoaded = 0x03000BE3;
+constexpr std::uint32_t kMostRecentSaveFile = 0x03000B8D;  // save slot in use (0-5)
 constexpr std::uint32_t kEquipment = 0x03001310;       // gEquipment
 constexpr std::uint32_t kMarsPermanent = 0x0300003B;   // MARS permanent upgrades
 constexpr int kMapDim = 32;
@@ -85,6 +86,11 @@ struct ProgressSnap {
 ProgressSnap g_prev_progress;
 bool g_prev_progress_valid = false;
 bool g_prev_first_room = false;
+// Run stamp (replays/current.stamp): ROM fingerprint + save slot the
+// checkpoint belongs to, so another ROM's or file's recording is never
+// resumed into this run.
+std::uint64_t g_rom_fp = 0;
+int g_stamp_slot = -1;
 
 // The file-select Samus helmet (16x16), extracted from the ROM at init so
 // the exported viewer can mark Samus with it instead of a drawn head.
@@ -166,22 +172,23 @@ void load_helmet(const std::uint8_t* rom, std::size_t size) {
 }
 
 // Detailed sector maps (stitched room art) the viewer draws its route
-// over: 1920px JPEGs in assets/maps, with the minimap tile (one screen =
-// 240x160 native px) origin and size in the resized image, calibrated
-// per sector against the ROM's minimap layout blobs.
+// over: the source WebPs at native size in assets/maps, with the
+// minimap tile (one screen = 240x160 native px) origin in the image,
+// calibrated per sector against the ROM's minimap layout blobs.
+// Native resolution keeps zoomed views crisp.
 struct MapBaseDef {
     const char* file;
     float ox, oy, tw, th;
     int iw, ih;
 };
 constexpr MapBaseDef kMapBases[7] = {
-    {"main_deck.jpg", -160.0f, 0.0f, 80.0f, 53.33f, 1920, 1173},
-    {"sector1.jpg", -112.94f, 0.0f, 112.94f, 75.29f, 1920, 979},
-    {"sector2.jpg", 0.0f, 0.0f, 101.05f, 67.37f, 1920, 1011},
-    {"sector3.jpg", 0.0f, 0.0f, 91.43f, 60.95f, 1920, 792},
-    {"sector4.jpg", 0.0f, 0.0f, 83.48f, 55.65f, 1920, 835},
-    {"sector5.jpg", 0.0f, -55.49f, 83.24f, 55.49f, 1920, 610},
-    {"sector6.jpg", 0.0f, -85.33f, 128.0f, 85.33f, 1920, 1024},
+    {"main_deck.webp", -480.0f, 0.0f, 240.0f, 160.0f, 5760, 3520},
+    {"sector1.webp", -240.0f, 0.0f, 240.0f, 160.0f, 4080, 2080},
+    {"sector2.webp", 0.0f, 0.0f, 240.0f, 160.0f, 4560, 2400},
+    {"sector3.webp", 0.0f, 0.0f, 240.0f, 160.0f, 5040, 2080},
+    {"sector4.webp", 0.0f, 0.0f, 240.0f, 160.0f, 5520, 2400},
+    {"sector5.webp", 0.0f, -160.0f, 240.0f, 160.0f, 5536, 1760},
+    {"sector6.webp", 0.0f, -160.0f, 240.0f, 160.0f, 3600, 1920},
 };
 
 std::string base64_encode(const std::uint8_t* data, std::size_t len) {
@@ -355,6 +362,41 @@ std::filesystem::path checkpoint_path() {
     return dir / "replays" / "current.mfrec";
 }
 
+std::filesystem::path stamp_path() {
+    return checkpoint_path().parent_path() / "current.stamp";
+}
+
+std::uint64_t rom_fingerprint(const std::uint8_t* rom, std::size_t size) {
+    if (!rom || !size) return 0;
+    std::uint64_t h = 1469598103934665603ULL;
+    for (std::size_t i = 0; i < size; ++i) {
+        h ^= rom[i];
+        h *= 1099511628211ULL;
+    }
+    return h ^ size;
+}
+
+bool read_stamp(std::uint64_t& rom_fp, int& slot) {
+    std::ifstream f(stamp_path());
+    std::string line;
+    if (!std::getline(f, line)) return false;
+    unsigned long long v = 0;
+    char extra = 0;
+    if (std::sscanf(line.c_str(), "%llx %d %c", &v, &slot, &extra) != 2) return false;
+    rom_fp = v;
+    return true;
+}
+
+bool write_stamp() {
+    if (!g_rom_fp) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(stamp_path().parent_path(), ec);
+    std::ofstream f(stamp_path(), std::ios::trunc);
+    if (!f) return false;
+    f << std::hex << g_rom_fp << std::dec << ' ' << g_stamp_slot << "\n";
+    return static_cast<bool>(f);
+}
+
 bool write_sample_record(std::ofstream& f, const MfReplaySample& s) {
     char rec[17];
     rec[0] = 'S';
@@ -480,8 +522,26 @@ void mf_replay_init(const char* config_path, const std::uint8_t* rom,
     }
     g_mars = detect_mars(rom, rom_size);
     load_helmet(rom, rom_size);
+    // Only resume a checkpoint stamped for this ROM (and, once known, this
+    // save slot): anything else is another run's recording and is dropped
+    // instead of being prepended to this run's footage.
+    g_rom_fp = rom_fingerprint(rom, rom_size);
+    bool resume_ok = false;
+    {
+        std::uint64_t stamp_rom = 0;
+        int stamp_slot = -1;
+        if (g_rom_fp && read_stamp(stamp_rom, stamp_slot) && stamp_rom == g_rom_fp) {
+            resume_ok = true;
+            g_stamp_slot = stamp_slot;
+        } else {
+            std::error_code ec;
+            std::filesystem::remove(checkpoint_path(), ec);
+            std::filesystem::remove(stamp_path(), ec);
+            g_stamp_slot = -1;
+        }
+    }
     MfReplayData loaded;
-    if (g_data.samples.empty() &&
+    if (resume_ok && g_data.samples.empty() &&
         mf_replay_read_checkpoint(checkpoint_path().string().c_str(), loaded)) {
         g_data = std::move(loaded);
         g_elapsed = g_data.samples.empty() ? 0.0f : g_data.samples.back().t;
@@ -525,6 +585,8 @@ void mf_replay_reset() {
     g_map_seen = {};
     std::error_code ec;
     std::filesystem::remove(checkpoint_path(), ec);
+    std::filesystem::remove(stamp_path(), ec);
+    g_stamp_slot = -1;
 }
 
 const MfReplayData& mf_replay_data() { return g_data; }
@@ -549,10 +611,11 @@ void mf_replay_tick() {
         return;
     }
     g_out_ticks = 0;
-    // A rising first-room edge with a just-started file's equipment
-    // (99 energy, nothing collected) means a new run: drop whatever the
-    // previous run left in memory/on disk so it cannot leak into this
-    // replay. Loading a progressed save keeps (resumes) the recording.
+    // A rising first-room edge means a (re)spawn into a file. Drop the
+    // previous run's recording when this is a new game (just-started
+    // equipment signature) or a different save slot than the checkpoint
+    // was stamped for, so another session's footage cannot leak in.
+    // Loading the same slot's progressed save resumes the recording.
     {
         const bool first_room = r8(kFirstRoomLoaded) != 0;
         if (first_room && !g_prev_first_room) {
@@ -561,12 +624,19 @@ void mf_replay_tick() {
                                now.max_pbs == 0 && now.beams == 0 &&
                                now.weapons == 0 && now.suit == 0 &&
                                now.security == 0 && now.metroids == 0;
+            const int slot = r8(kMostRecentSaveFile);
             std::error_code ec;
-            if (fresh && (!g_data.samples.empty() ||
-                          std::filesystem::exists(checkpoint_path(), ec))) {
+            const bool have_data = !g_data.samples.empty() ||
+                                   std::filesystem::exists(checkpoint_path(), ec);
+            if (have_data && (fresh || (slot <= 5 && g_stamp_slot >= 0 &&
+                                         g_stamp_slot != slot))) {
                 mf_replay_reset();
-                std::fprintf(stderr, "[mf_replay] new game detected, previous replay cleared\n");
+                std::fprintf(stderr, "[mf_replay] new run detected, previous replay cleared\n");
                 std::fflush(stderr);
+            }
+            if (slot <= 5 && g_stamp_slot != slot) {
+                g_stamp_slot = slot;
+                write_stamp();
             }
         }
         g_prev_first_room = first_room;
@@ -721,7 +791,11 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
         if (bytes.empty()) continue;
         if (!first_mb) mapbase << ",";
         first_mb = false;
-        mapbase << "\"" << area << "\":{img:\"data:image/jpeg;base64,"
+        const std::string fname = def.file;
+        const bool webp = fname.size() >= 5 &&
+                          fname.compare(fname.size() - 5, 5, ".webp") == 0;
+        mapbase << "\"" << area << "\":{img:\"data:image/"
+                << (webp ? "webp" : "jpeg") << ";base64,"
                 << base64_encode(bytes.data(), bytes.size())
                 << "\",ox:" << def.ox << ",oy:" << def.oy << ",tw:" << def.tw
                 << ",th:" << def.th << ",iw:" << def.iw << ",ih:" << def.ih
