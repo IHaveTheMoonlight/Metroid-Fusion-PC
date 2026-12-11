@@ -434,6 +434,20 @@ int main(int argc, char** argv) {
         std::printf("extras record_replay=%d found=%d\n", ok ? 1 : 0,
                     found ? 1 : 0);
         if (!ok) failed = 1;
+        const RecompLauncherCGameOption* found_coop = nullptr;
+        for (int i = 0; i < count; ++i)
+            if (std::strcmp(opts[i].key, "fusion.local_coop") == 0)
+                found_coop = &opts[i];
+        bool coop_ok = found_coop && found_coop->get && found_coop->set;
+        if (coop_ok) {
+            found_coop->set(1);
+            coop_ok = found_coop->get() == 1;
+            found_coop->set(0);
+            coop_ok = coop_ok && found_coop->get() == 0;
+        }
+        std::printf("extras local_coop=%d found=%d\n", coop_ok ? 1 : 0,
+                    found_coop ? 1 : 0);
+        if (!coop_ok) failed = 1;
         if (!cfg_existed) std::filesystem::remove(cfg, ec);
     }
 

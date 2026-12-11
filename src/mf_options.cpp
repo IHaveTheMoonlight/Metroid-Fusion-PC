@@ -208,6 +208,8 @@ int get_item_tracker() { return read_option("item_tracker") ? 1 : 0; }
 void set_item_tracker(int value) { write_option("item_tracker", value); }
 int get_record_replay() { return read_option_default("record_replay", true) ? 1 : 0; }
 void set_record_replay(int value) { write_option("record_replay", value); }
+int get_local_coop() { return read_option("local_coop") ? 1 : 0; }
+void set_local_coop(int value) { write_option("local_coop", value); }
 int get_fast_doors() { return read_option("fast_doors") ? 1 : 0; }
 void set_fast_doors(int value) { write_option("fast_doors", value); }
 int get_fast_elevators() { return read_option("fast_elevators") ? 1 : 0; }
@@ -586,6 +588,17 @@ RecompLauncherCGameOption kOptions[] = {
         "menu clears it for a fresh run. Single player only.",
         get_record_replay,
         set_record_replay,
+    },
+    {
+        "fusion.local_coop",
+        "Local co-op (second window)",
+        "On the next launch, opens a second game window for player 2 and "
+        "connects it to this one over loopback as a co-op session (same "
+        "machine, no network setup). Player 2 plays with the keyboard or "
+        "gamepad in their window — click it to focus. The second window "
+        "uses saves\\local_coop_p2.sav. Turn this off to play solo again.",
+        get_local_coop,
+        set_local_coop,
     },
 };
 
