@@ -122,8 +122,6 @@ int main(int argc, char** argv) {
     options.host_overlay = mf_lighting_overlay;
     // Camera zoom-out (config.ini camera_zoom): 1.25x more world on each axis.
     mf_zoom_init((executable.parent_path() / "config.ini").string().c_str());
-    // Run replay recorder (Audio > Record replay / Export replay).
-    mf_replay_init((executable.parent_path() / "config.ini").string().c_str());
     options.view_zoom_percent = mf_zoom_view_percent;
     // Plus Audio > Music volume / Sound effects volume, and Cheats > Infinite
     // health / missiles / power bombs.

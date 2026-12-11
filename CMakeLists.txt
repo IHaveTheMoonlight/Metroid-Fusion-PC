@@ -155,7 +155,8 @@ target_compile_definitions(launcher_contract PRIVATE RECOMP_LAUNCHER)
 target_include_directories(launcher_contract PRIVATE "${GBARECOMP_ROOT}/src/runtime" "${RECOMP_UI_ROOT}/src" "${RECOMP_UI_ROOT}/src/common")
 target_link_libraries(launcher_contract PRIVATE game_launcher_ui gbarecomp_gba)
 
-add_executable(mf_sprites_test tests/mf_sprites_test.cpp src/mf_replay.cpp)
+add_executable(mf_sprites_test tests/mf_sprites_test.cpp src/mf_replay.cpp
+    "${GBARECOMP_ROOT}/src/gba/sha1.cpp")
 target_include_directories(mf_sprites_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${RECOMP_UI_ROOT}/src"
@@ -221,7 +222,7 @@ if(GBARECOMP_NETPLAY)
     add_executable(mf_coop_features_test tests/mf_coop_features_test.cpp src/mf_skin.cpp
         src/mf_beta_hud.cpp src/mf_coop.cpp src/mf_quit.cpp src/mf_music_playback.cpp
         src/mf_widescreen.cpp src/mf_solo.cpp src/mf_sax.cpp src/mf_fast_load.cpp
-        src/mf_tracker.cpp src/mf_audio_levels.cpp src/mf_extras.cpp src/mf_radar.cpp
+        src/mf_tracker.cpp src/mf_audio_levels.cpp src/mf_replay.cpp src/mf_extras.cpp src/mf_radar.cpp
         src/mf_infection.cpp src/mf_difficulty.cpp src/mf_difficulty_select.cpp src/mf_language.cpp
         src/mf_qol.cpp src/mf_lighting.cpp "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
     target_include_directories(mf_coop_features_test PRIVATE src

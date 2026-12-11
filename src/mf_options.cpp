@@ -206,6 +206,8 @@ void set_coop_pickup_alerts(int value) {
 }
 int get_item_tracker() { return read_option("item_tracker") ? 1 : 0; }
 void set_item_tracker(int value) { write_option("item_tracker", value); }
+int get_record_replay() { return read_option_default("record_replay", true) ? 1 : 0; }
+void set_record_replay(int value) { write_option("record_replay", value); }
 int get_fast_doors() { return read_option("fast_doors") ? 1 : 0; }
 void set_fast_doors(int value) { write_option("fast_doors", value); }
 int get_fast_elevators() { return read_option("fast_elevators") ? 1 : 0; }
@@ -572,6 +574,18 @@ RecompLauncherCGameOption kOptions[] = {
         "player only.",
         get_item_tracker,
         set_item_tracker,
+    },
+    {
+        "fusion.record_replay",
+        "Record replay",
+        "Records Samus's route through the map while playing (also in the "
+        "in-game menu's Audio section). Export it any time from there, or "
+        "automatically when the ending starts: replays\\replay_*.html next "
+        "to the EXE opens in a browser as an animated replay of the run. "
+        "The trace resumes after quitting; Start new replay in the Audio "
+        "menu clears it for a fresh run. Single player only.",
+        get_record_replay,
+        set_record_replay,
     },
 };
 

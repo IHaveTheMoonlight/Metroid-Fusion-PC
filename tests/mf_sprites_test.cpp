@@ -1,4 +1,5 @@
 #include "mf_music.h"
+#include "mf_options.h"
 #include "mf_replay.h"
 #include "mf_sprites.h"
 #include "recomp_launcher.h"
@@ -367,6 +368,32 @@ int main(int argc, char** argv) {
                     wrote ? 1 : 0, ck_ok ? 1 : 0, back.samples.size());
         if (!ck_ok) failed = 1;
         std::filesystem::remove(ck, ec);
+    }
+
+    if (!failed) {
+        // The launcher Extras toggle for recording round-trips through
+        // config.ini (record_replay, on by default).
+        const auto cfg = exe.parent_path() / "config.ini";
+        const bool cfg_existed = std::filesystem::exists(cfg, ec);
+        mf_options_init(exe.string().c_str());
+        int count = 0;
+        const auto* opts = mf_game_options(&count);
+        const RecompLauncherCGameOption* found = nullptr;
+        for (int i = 0; i < count; ++i)
+            if (std::strcmp(opts[i].key, "fusion.record_replay") == 0)
+                found = &opts[i];
+        bool ok = found && found->get && found->set;
+        if (ok) {
+            found->set(1);
+            ok = found->get() == 1;
+            found->set(0);
+            ok = ok && found->get() == 0;
+            found->set(1);
+        }
+        std::printf("extras record_replay=%d found=%d\n", ok ? 1 : 0,
+                    found ? 1 : 0);
+        if (!ok) failed = 1;
+        if (!cfg_existed) std::filesystem::remove(cfg, ec);
     }
 
     if (std::getenv("MF_TEST_KEEP")) return failed ? 1 : 0;
