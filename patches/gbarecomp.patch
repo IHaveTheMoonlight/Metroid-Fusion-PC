@@ -13547,7 +13547,7 @@ index ab94268..95d8a1d 100644
      bool tried_timer_ = false;
  };
 diff --git a/src/runtime/multiplayer_runner.cpp b/src/runtime/multiplayer_runner.cpp
-index 7bc6a4a..5be43ad 100644
+index 7bc6a4a..49ee71d 100644
 --- a/src/runtime/multiplayer_runner.cpp
 +++ b/src/runtime/multiplayer_runner.cpp
 @@ -2,16 +2,184 @@
@@ -13805,7 +13805,7 @@ index 7bc6a4a..5be43ad 100644
          load_owner_save(simulation.input_machine(launch.local_seat).bus.save(),boot.local_save);
      // Reject unsupported peripheral/enhancement state before opening transport.
      simulation.save_state();
-@@ -71,19 +271,47 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -71,19 +271,48 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
      options.network.local_slot=launch.local_seat;
      options.network.session_id=launch.session_id;
      options.network.input_delay=launch.input_delay;
@@ -13833,6 +13833,7 @@ index 7bc6a4a..5be43ad 100644
 +    options.identity+=(boot.alternate_rom ? ":hybrid-lle" : ":native-lle");
 +    if (launch.game_options)
 +        options.identity+=":opts="+std::to_string(launch.game_options);
++    std::fprintf(stderr,"[gbarecomp:netplay] startup identity: %s\n",options.identity.c_str());
      const auto identity_digest=gba::sha1(reinterpret_cast<const std::uint8_t*>(options.identity.data()),options.identity.size());
      options.build_fingerprint=std::uint32_t(identity_digest.bytes[0])|
          (std::uint32_t(identity_digest.bytes[1])<<8)|(std::uint32_t(identity_digest.bytes[2])<<16)|
@@ -13855,7 +13856,7 @@ index 7bc6a4a..5be43ad 100644
      // Wall time is sampled only here; startup exchanges each owner's seed.
      options.rtc_seed_seconds=std::chrono::duration_cast<std::chrono::seconds>(
          std::chrono::system_clock::now().time_since_epoch()).count();
-@@ -95,12 +323,12 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -95,12 +324,12 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
          options.restored_pair=true;
      }
      std::unique_ptr<GbaNetplayPresentation> presentation;
@@ -13872,7 +13873,7 @@ index 7bc6a4a..5be43ad 100644
      }
      struct DetachPresentation {
          GbaMultiplayerSession& simulation;
-@@ -112,25 +340,271 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -112,25 +341,271 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
          throw std::runtime_error("cannot open netplay transport");
      HostWindow window;
      if (!window.open(boot.scale,initial_width,160,boot.title.c_str(),boot.screen.c_str(),
@@ -14147,7 +14148,7 @@ index 7bc6a4a..5be43ad 100644
          if (events.save_slot && match.phase()==GbaNetplayMatch::Phase::Running) {
              closing=true; match.request_checkpoint();
          }
-@@ -141,28 +615,83 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -141,28 +616,83 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
          if (events.volume_up) window.set_volume(window.volume()+5);
          if (events.volume_down) window.set_volume(window.volume()-5);
          if (events.toggle_fps) window.set_fps_readout(!window.fps_readout());
@@ -14237,7 +14238,7 @@ index 7bc6a4a..5be43ad 100644
              const auto until=GbaNetplayPacer::Clock::now()+std::chrono::seconds(1);
              while (GbaNetplayPacer::Clock::now()<until) {
                  if (launch.pump_lobby) launch.pump_lobby();
-@@ -171,26 +700,115 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -171,26 +701,115 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
              return 0;
          }
          const auto connection=match.connection();

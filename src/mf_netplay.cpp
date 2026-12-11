@@ -1292,8 +1292,9 @@ bool spawn_local_coop_peer(unsigned port, std::uint32_t session) {
         "--netplay-slots", "2",
         // Pin the peer to the host's exact files/options so the startup
         // identities match (the caches beside the EXE may resolve a
-        // different ROM/BIOS than the launcher selection).
-        "--netplay-game-options", std::to_string(g.host_game_options & 7u),
+        // different ROM/BIOS than the launcher selection). Local co-op
+        // always launches with game options 0 on both sides.
+        "--netplay-game-options", "0",
     };
     if (!g.local_rom_path.empty()) {
         argv.push_back("--rom");
@@ -1412,8 +1413,16 @@ int cb_fill_launch(void*, RecompLauncherCNetplayLaunch* out) {
         out->slot_port[0] = 0;
         out->slot_port[1] = 1;
 #if defined(RECOMP_LAUNCHER_HAS_GAME_OPTIONS)
-        out->game_options = g.host_game_options & 7u;
+        out->game_options = 0;
 #endif
+        {
+            std::ofstream host_log(g.directory / "saves" / "local_coop_host.log",
+                                   std::ios::app);
+            host_log << "local launch port=" << g.local_port
+                     << " session=" << g.local_session
+                     << " slot_port=" << out->slot_port[0] << "," << out->slot_port[1]
+                     << " host_game_options=" << g.host_game_options << "\n";
+        }
         return 1;
     }
     if (!g.in_room || !g.started) return 0;
