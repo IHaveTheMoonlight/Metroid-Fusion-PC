@@ -41,6 +41,9 @@ constexpr std::uint32_t kSamusY = kSamusData + 0x18;
 // The visited minimap (fills in as the player explores), not the static
 // layout copy at 0x02034800: EWRAM 0x34000 in the decomp layout.
 constexpr std::uint32_t kMinimapData = 0x02034000;
+// 0 until the first room since entering gameplay (file load, new game,
+// game over) has loaded: its rising edge marks a (re)spawn into a file.
+constexpr std::uint32_t kFirstRoomLoaded = 0x03000BE3;
 constexpr std::uint32_t kEquipment = 0x03001310;       // gEquipment
 constexpr std::uint32_t kMarsPermanent = 0x0300003B;   // MARS permanent upgrades
 constexpr int kMapDim = 32;
@@ -81,6 +84,7 @@ struct ProgressSnap {
 };
 ProgressSnap g_prev_progress;
 bool g_prev_progress_valid = false;
+bool g_prev_first_room = false;
 
 // The file-select Samus helmet (16x16), extracted from the ROM at init so
 // the exported viewer can mark Samus with it instead of a drawn head.
@@ -131,6 +135,33 @@ void load_helmet(const std::uint8_t* rom, std::size_t size) {
             g_helmet_px[y * 16 + x] = (x & 1) ? b >> 4 : b & 0xF;
         }
     std::memcpy(g_helmet_pal, rom + kPal, sizeof(g_helmet_pal));
+    // Proper red: the file-select row's dome shading is blue. Shift
+    // blue-dominant entries onto the red-dominant entries already in
+    // the palette, matched by luminance rank so the shading survives
+    // (the visor greens and highlights stay as they were).
+    {
+        auto lum = [](std::uint16_t c) {
+            return 29 * (c & 31) + 150 * ((c >> 5) & 31) + 77 * ((c >> 10) & 31);
+        };
+        auto dominant = [](std::uint16_t c, int which) {  // BGR555: 0=red, 2=blue
+            const int r = (c >> 10) & 31, g = (c >> 5) & 31, b = c & 31;
+            return which == 0 ? (r > g && r > b) : (b > r && b > g);
+        };
+        int blues[16], reds[16], nb = 0, nr = 0;
+        for (int i = 1; i < 16; ++i) {
+            if (dominant(g_helmet_pal[i], 2)) blues[nb++] = i;
+            else if (dominant(g_helmet_pal[i], 0)) reds[nr++] = i;
+        }
+        std::sort(blues, blues + nb,
+                  [&](int a, int b) { return lum(g_helmet_pal[a]) < lum(g_helmet_pal[b]); });
+        std::sort(reds, reds + nr,
+                  [&](int a, int b) { return lum(g_helmet_pal[a]) < lum(g_helmet_pal[b]); });
+        if (nb && nr)
+            for (int k = 0; k < nb; ++k) {
+                const int src = reds[nr == 1 || nb == 1 ? 0 : k * (nr - 1) / (nb - 1)];
+                g_helmet_pal[blues[k]] = g_helmet_pal[src];
+            }
+    }
     g_helmet_ok = true;
 }
 
@@ -450,7 +481,8 @@ void mf_replay_init(const char* config_path, const std::uint8_t* rom,
     g_mars = detect_mars(rom, rom_size);
     load_helmet(rom, rom_size);
     MfReplayData loaded;
-    if (mf_replay_read_checkpoint(checkpoint_path().string().c_str(), loaded)) {
+    if (g_data.samples.empty() &&
+        mf_replay_read_checkpoint(checkpoint_path().string().c_str(), loaded)) {
         g_data = std::move(loaded);
         g_elapsed = g_data.samples.empty() ? 0.0f : g_data.samples.back().t;
         g_exported_ending = g_data.beaten;
@@ -488,6 +520,7 @@ void mf_replay_reset() {
     g_seen_in_game = false;
     g_out_ticks = 0;
     g_prev_progress_valid = false;
+    g_prev_first_room = false;
     for (auto& map : g_last_map) map.clear();
     g_map_seen = {};
     std::error_code ec;
@@ -512,9 +545,32 @@ void mf_replay_tick() {
         // respawns return to in-game within a couple of seconds, well
         // under this threshold, so they don't trigger it.
         if (g_seen_in_game && ++g_out_ticks >= 300) export_now();
+        g_prev_first_room = r8(kFirstRoomLoaded) != 0;
         return;
     }
     g_out_ticks = 0;
+    // A rising first-room edge with a just-started file's equipment
+    // (99 energy, nothing collected) means a new run: drop whatever the
+    // previous run left in memory/on disk so it cannot leak into this
+    // replay. Loading a progressed save keeps (resumes) the recording.
+    {
+        const bool first_room = r8(kFirstRoomLoaded) != 0;
+        if (first_room && !g_prev_first_room) {
+            const ProgressSnap now = read_progress();
+            const bool fresh = now.max_energy == 99 && now.max_missiles == 0 &&
+                               now.max_pbs == 0 && now.beams == 0 &&
+                               now.weapons == 0 && now.suit == 0 &&
+                               now.security == 0 && now.metroids == 0;
+            std::error_code ec;
+            if (fresh && (!g_data.samples.empty() ||
+                          std::filesystem::exists(checkpoint_path(), ec))) {
+                mf_replay_reset();
+                std::fprintf(stderr, "[mf_replay] new game detected, previous replay cleared\n");
+                std::fflush(stderr);
+            }
+        }
+        g_prev_first_room = first_room;
+    }
     g_seen_in_game = true;
     if (!g_enabled) return;
     g_elapsed += 1.0f / 60.0f;
@@ -737,7 +793,7 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
          "box-shadow:0 0 0 2px #0a0f24,0 0 24px rgba(33,198,198,.25);background:#04061a}"
          ".frame::after{content:\"\";position:absolute;inset:0;pointer-events:none;"
          "background:repeating-linear-gradient(0deg,transparent 0 2px,rgba(0,0,0,.16) 2px 3px)}"
-         "canvas{display:block;width:100%;height:auto}"
+         "canvas{display:block;width:100%;height:auto;touch-action:none}"
          ".row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0}"
          "button{background:linear-gradient(#e8eef8,#9db1d4);color:#0a5a34;border:1px solid #5a76b8;"
          "border-radius:10px;padding:6px 14px;cursor:pointer;font-family:inherit;font-weight:bold;letter-spacing:1px;"
@@ -760,6 +816,8 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
          "<span class=\"sw\" style=\"background:#22242f;border-color:#4a90e2\"></span>NOT YET SEEN<br>"
          "<span class=\"dot\" style=\"background:#ff4040\"></span>ITEM</div></div>\n"
       << "<div class=\"row\"><button id=\"play\">Play</button>"
+         "<button id=\"zoomin\">Zoom +</button><button id=\"zoomout\">Zoom -</button>"
+         "<button id=\"zoomreset\">Reset view</button>"
          "<input id=\"scrub\" type=\"range\" min=\"0\" max=\""
       << static_cast<int>(duration * 10.0f + 0.5f)
       << "\" value=\"0\"><span id=\"clock\">0:00:00</span><label>speed "
@@ -792,6 +850,8 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
          "if(n.indexOf('Security')>=0)return '#39d353';return '#3cd6ff';}\n"
       << "const MAPIMGS={};\n"
          "function mapImage(a){let im=MAPIMGS[a];if(im)return im;im=new Image();im.onload=()=>draw();im.src=MAPBASE[a].img;MAPIMGS[a]=im;return im;}\n"
+         "let zoom=1,panX=0,panY=0,layerKey='';\n"
+         "const layer=document.createElement('canvas');layer.width=1920;layer.height=1280;const lctx=layer.getContext('2d');\n"
       << "function draw(){\n"
       << " const W=cv.width,H=cv.height;ctx.fillStyle='#000070';ctx.fillRect(0,0,W,H);\n"
       << " ctx.strokeStyle='rgba(70,110,230,.20)';ctx.lineWidth=1;ctx.beginPath();"
@@ -802,47 +862,58 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
       << " const mb=MAPBASE[area], img=mb?mapImage(area):null;\n"
          " const useImg=!!(mb&&img&&img.complete&&img.naturalWidth>0);\n"
          " let X,Y,cell;\n"
+         " let sx=0,sy=0,sx1=0,sy1=0,k=1,ox0=0,oy0=0;\n"
          " if(useImg){\n"
-         "  const sx=Math.max(0,mb.ox),sy=Math.max(0,mb.oy);\n"
-         "  const sx1=Math.min(mb.iw,mb.ox+32*mb.tw),sy1=Math.min(mb.ih,mb.oy+32*mb.th);\n"
-         "  const sw=sx1-sx,sh=sy1-sy,k=Math.min(W/sw,H/sh),dx0=(W-sw*k)/2,dy0=(H-sh*k)/2;\n"
+         "  sx=Math.max(0,mb.ox);sy=Math.max(0,mb.oy);\n"
+         "  sx1=Math.min(mb.iw,mb.ox+32*mb.tw);sy1=Math.min(mb.ih,mb.oy+32*mb.th);\n"
+         "  const sw=sx1-sx,sh=sy1-sy;k=Math.min(W/sw,H/sh);const dx0=(W-sw*k)/2,dy0=(H-sh*k)/2;\n"
          "  X=mx=>dx0+(mb.ox+mx*mb.tw-sx)*k;Y=my=>dy0+(mb.oy+my*mb.th-sy)*k;cell=mb.tw*k;\n"
-         "  for(let y=0;y<32;y++)for(let x=0;x<32;x++){const v=tiles[y*32+x];if((v&0x3FF)===EMPTY)continue;\n"
-         "   const ty=(v>>12)&3,tx0=mb.ox+x*mb.tw,ty0=mb.oy+y*mb.th;\n"
-         "   const cx0=Math.max(tx0,sx),cy0=Math.max(ty0,sy),cx1=Math.min(tx0+mb.tw,sx1),cy1=Math.min(ty0+mb.th,sy1);\n"
-         "   const dx=X(x),dy=Y(y),dw=mb.tw*k,dh=mb.th*k;\n"
-         "   if(cx1>cx0&&cy1>cy0){\n"
-         "    ctx.globalAlpha=ty===0?0.28:1;\n"
-         "    ctx.drawImage(img,cx0,cy0,cx1-cx0,cy1-cy0,X((cx0-mb.ox)/mb.tw),Y((cy0-mb.oy)/mb.th),(cx1-cx0)*k,(cy1-cy0)*k);\n"
-         "    ctx.globalAlpha=1;\n"
-         "    if(ty===0){ctx.fillStyle='rgba(18,24,46,.45)';ctx.fillRect(dx,dy,dw,dh);}\n"
-         "    else if(ty>=2){ctx.fillStyle='rgba(0,190,90,.18)';ctx.fillRect(dx,dy,dw,dh);}\n"
-         "    if(ty>=1){ctx.strokeStyle='rgba(205,238,255,.5)';ctx.lineWidth=1;ctx.strokeRect(dx+.5,dy+.5,dw-1,dh-1);}\n"
-         "   }else{ctx.fillStyle=ty===0?'#3d4258':(ty===2?'#00a050':'#e000c8');ctx.fillRect(dx,dy,dw,dh);}}\n"
          " }else{\n"
-         "  const c0=Math.min(W,H)/32,ox0=(W-c0*32)/2,oy0=(H-c0*32)/2;\n"
+         "  const c0=Math.min(W,H)/32;ox0=(W-c0*32)/2;oy0=(H-c0*32)/2;\n"
          "  X=mx=>ox0+mx*c0;Y=my=>oy0+my*c0;cell=c0;\n"
-         "  for(let y=0;y<32;y++)for(let x=0;x<32;x++){const v=tiles[y*32+x];if((v&0x3FF)===EMPTY)continue;"
+         " }\n"
+      << " const lkey=area+'|'+AID[area]+'|'+(useImg?1:0);\n"
+         " if(lkey!==layerKey){layerKey=lkey;lctx.setTransform(2,0,0,2,0,0);lctx.clearRect(0,0,W,H);\n"
+         "  if(useImg){\n"
+         "   for(let y=0;y<32;y++)for(let x=0;x<32;x++){const v=tiles[y*32+x];if((v&0x3FF)===EMPTY)continue;\n"
+         "    const ty=(v>>12)&3,tx0=mb.ox+x*mb.tw,ty0=mb.oy+y*mb.th;\n"
+         "    const cx0=Math.max(tx0,sx),cy0=Math.max(ty0,sy),cx1=Math.min(tx0+mb.tw,sx1),cy1=Math.min(ty0+mb.th,sy1);\n"
+         "    const dx=X(x),dy=Y(y),dw=mb.tw*k,dh=mb.th*k;\n"
+         "    if(cx1>cx0&&cy1>cy0){\n"
+         "     lctx.globalAlpha=ty===0?0.28:1;\n"
+         "     lctx.drawImage(img,cx0,cy0,cx1-cx0,cy1-cy0,X((cx0-mb.ox)/mb.tw),Y((cy0-mb.oy)/mb.th),(cx1-cx0)*k,(cy1-cy0)*k);\n"
+         "     lctx.globalAlpha=1;\n"
+         "     if(ty===0){lctx.fillStyle='rgba(18,24,46,.45)';lctx.fillRect(dx,dy,dw,dh);}\n"
+         "     else if(ty>=2){lctx.fillStyle='rgba(0,190,90,.18)';lctx.fillRect(dx,dy,dw,dh);}\n"
+         "     if(ty>=1){lctx.strokeStyle='rgba(205,238,255,.5)';lctx.lineWidth=1;lctx.strokeRect(dx+.5,dy+.5,dw-1,dh-1);}\n"
+         "    }else{lctx.fillStyle=ty===0?'#3d4258':(ty===2?'#00a050':'#e000c8');lctx.fillRect(dx,dy,dw,dh);}}\n"
+         "  }else{\n"
+         "   const c0=cell;\n"
+         "   for(let y=0;y<32;y++)for(let x=0;x<32;x++){const v=tiles[y*32+x];if((v&0x3FF)===EMPTY)continue;"
          "const ty=(v>>12)&3;let tg,bg,eg;"
          "if(ty===1||ty===3){tg='#e000c8';bg='#a80090';eg='#bfe8ff';}"
          "else if(ty===2){tg='#00a050';bg='#006838';eg='#bfe8ff';}"
          "else{tg='#3d4258';bg='#22242f';eg='#4a90e2';}"
-         "const gx=ox0+x*c0,gy=oy0+y*c0,g=ctx.createLinearGradient(0,gy,0,gy+c0);"
-         "g.addColorStop(0,tg);g.addColorStop(1,bg);ctx.fillStyle=g;ctx.fillRect(gx,gy,c0,c0);"
+         "const gx=ox0+x*c0,gy=oy0+y*c0,g=lctx.createLinearGradient(0,gy,0,gy+c0);"
+         "g.addColorStop(0,tg);g.addColorStop(1,bg);lctx.fillStyle=g;lctx.fillRect(gx,gy,c0,c0);"
          "const edge=(nx,ny)=>{if(nx<0||ny<0||nx>31||ny>31)return true;const nv=tiles[ny*32+nx];"
          "return ((nv&0x3FF)===EMPTY)||(((nv>>12)&3)!==ty);};"
-         "ctx.fillStyle=eg;"
-         "if(edge(x-1,y))ctx.fillRect(gx,gy,Math.max(1.5,c0*0.07),c0);"
-         "if(edge(x,y-1))ctx.fillRect(gx,gy,c0,Math.max(1.5,c0*0.07));"
-         "ctx.fillStyle='rgba(0,0,0,.35)';ctx.fillRect(gx,gy+c0-1,c0,1);ctx.fillRect(gx+c0-1,gy,1,c0);}}\n"
-      << " ctx.lineWidth=Math.max(1.5,cell*0.09);ctx.lineCap='round';ctx.lineJoin='round';"
-         "ctx.shadowColor='rgba(60,200,255,.8)';ctx.shadowBlur=cell*0.25;\n"
+         "lctx.fillStyle=eg;"
+         "if(edge(x-1,y))lctx.fillRect(gx,gy,Math.max(1.5,c0*0.07),c0);"
+         "if(edge(x,y-1))lctx.fillRect(gx,gy,c0,Math.max(1.5,c0*0.07));"
+         "lctx.fillStyle='rgba(0,0,0,.35)';lctx.fillRect(gx,gy+c0-1,c0,1);lctx.fillRect(gx+c0-1,gy,1,c0);}}\n"
+         " }\n"
+      << " ctx.setTransform(zoom,0,0,zoom,W/2*(1-zoom)+panX,H/2*(1-zoom)+panY);\n"
+         " ctx.drawImage(layer,0,0,W,H);\n"
       << " const maxT=Math.max(1,TRACE.length?TRACE[TRACE.length-1][0]:1);\n"
-      << " for(let i=1;i<=idx&&i<TRACE.length;i++){const a=TRACE[i-1],b=TRACE[i];if(a[1]!==area||b[1]!==area||b[4])continue;"
-         "ctx.globalAlpha=0.3+0.7*(a[0]/maxT);"
-         "ctx.strokeStyle='hsl('+Math.round(300*(a[0]/maxT))+',85%,70%)';"
-         "ctx.beginPath();ctx.moveTo(X(a[2]/10),Y(a[3]/10));ctx.lineTo(X(b[2]/10),Y(b[3]/10));ctx.stroke();}\n"
-      << " ctx.globalAlpha=1;ctx.shadowBlur=0;\n"
+         " const buckets={};\n"
+         " for(let i=1;i<=idx&&i<TRACE.length;i++){const a=TRACE[i-1],b=TRACE[i];if(a[1]!==area||b[1]!==area||b[4])continue;\n"
+         "  const bk=Math.min(23,Math.floor(24*a[0]/maxT));(buckets[bk]=buckets[bk]||[]).push(i);}\n"
+         " ctx.lineCap='round';ctx.lineJoin='round';\n"
+         " for(const bk in buckets){const fr=(parseInt(bk)+0.5)/24,col='hsl('+Math.round(300*fr)+',85%,70%)';\n"
+         "  for(let pass=0;pass<2;pass++){ctx.strokeStyle=col;ctx.globalAlpha=pass?0.4+0.55*fr:0.06+0.22*fr;ctx.lineWidth=Math.max(1.5,cell*0.09)*(pass?1:2.6);\n"
+         "   ctx.beginPath();for(const i of buckets[bk]){const a=TRACE[i-1],b=TRACE[i];ctx.moveTo(X(a[2]/10),Y(a[3]/10));ctx.lineTo(X(b[2]/10),Y(b[3]/10));}ctx.stroke();}}\n"
+      << " ctx.globalAlpha=1;\n"
       << " for(const it of ITEMS){if(it[0]>curT||it[1]!==area)continue;const px=X(it[2]/10),py=Y(it[3]/10),r=Math.max(3,cell*0.34);"
          "ctx.fillStyle=itemColor(it[4]);ctx.beginPath();ctx.arc(px,py,r,0,7);ctx.fill();"
          "ctx.strokeStyle='#eaf6ff';ctx.lineWidth=Math.max(1.5,cell*0.09);ctx.stroke();"
@@ -863,7 +934,7 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
          "ctx.moveTo(px+bw-bl,py-bw);ctx.lineTo(px+bw,py-bw);ctx.lineTo(px+bw,py-bw+bl);"
          "ctx.moveTo(px+bw,py+bw-bl);ctx.lineTo(px+bw,py+bw);ctx.lineTo(px+bw-bl,py+bw);"
          "ctx.moveTo(px-bw+bl,py+bw);ctx.lineTo(px-bw,py+bw);ctx.lineTo(px-bw,py+bw-bl);ctx.stroke();}}\n"
-      << "}\n"
+      << "ctx.setTransform(1,0,0,1,0,0);}\n"
       << "let shownItems=-1;\n"
       << "function updateItems(){let n=0;for(const it of ITEMS)if(it[0]<=curT)n++;if(n===shownItems)return;shownItems=n;"
          "const el=document.getElementById('items');let h='';ITEMS.forEach((it,i)=>{h+='<div class=\"itemrow\" style=\"opacity:'+(i<n?'1':'0.4')+';border-color:'+itemColor(it[4])+'\">'+fmt(it[0])+' - '+it[4]+'</div>';});el.innerHTML=h;}\n"
@@ -882,6 +953,21 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
       << "document.getElementById('scrub').oninput=e=>{curT=parseFloat(e.target.value);idx=0;advance();"
          "if(document.getElementById('follow').checked&&idx<TRACE.length)area=TRACE[Math.min(idx,TRACE.length-1)][1];"
          "document.getElementById('clock').textContent=fmt(curT);markTabs();draw();};\n"
+      << "function clampZoom(){zoom=Math.max(1,Math.min(8,zoom));if(zoom===1){panX=0;panY=0;}panX=Math.max(-960,Math.min(960,panX));panY=Math.max(-640,Math.min(640,panY));}\n"
+         "function zoomBy(f,cxp,cyp){const oz=zoom;zoom=Math.max(1,Math.min(8,zoom*f));if(zoom===oz)return;\n"
+         "if(cxp===undefined){panX*=zoom/oz;panY*=zoom/oz;}\n"
+         "else{panX=cxp-cv.width/2-(cxp-cv.width/2-panX)*(zoom/oz);panY=cyp-cv.height/2-(cyp-cv.height/2-panY)*(zoom/oz);}\n"
+         "clampZoom();draw();}\n"
+         "document.getElementById('zoomin').onclick=()=>zoomBy(1.4);\n"
+         "document.getElementById('zoomout').onclick=()=>zoomBy(1/1.4);\n"
+         "document.getElementById('zoomreset').onclick=()=>{zoom=1;panX=0;panY=0;draw();};\n"
+         "cv.addEventListener('wheel',e=>{e.preventDefault();const r=cv.getBoundingClientRect();zoomBy(e.deltaY<0?1.15:1/1.15,(e.clientX-r.left)*cv.width/r.width,(e.clientY-r.top)*cv.height/r.height);},{passive:false});\n"
+         "let drag=null;\n"
+         "cv.addEventListener('pointerdown',e=>{drag={x:e.clientX,y:e.clientY,px:panX,py:panY};cv.setPointerCapture(e.pointerId);cv.style.cursor='grabbing';});\n"
+         "cv.addEventListener('pointermove',e=>{if(!drag)return;const r=cv.getBoundingClientRect();panX=drag.px+(e.clientX-drag.x)*cv.width/r.width;panY=drag.py+(e.clientY-drag.y)*cv.height/r.height;clampZoom();draw();});\n"
+         "cv.addEventListener('pointerup',()=>{drag=null;cv.style.cursor='grab';});\n"
+         "cv.addEventListener('pointercancel',()=>{drag=null;cv.style.cursor='grab';});\n"
+         "cv.style.cursor='grab';\n"
       << "if(TRACE.length){area=TRACE[0][1];advance();}markTabs();draw();\n"
       << "</script></body></html>\n";
     f.close();

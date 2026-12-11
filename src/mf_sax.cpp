@@ -2556,6 +2556,39 @@ bool load_map_icon(const std::uint8_t* rom_bytes, std::size_t size) {
     }
     shrink_icon(px, g_map_icon_tile);
     std::memcpy(g_helmet_pal, rom_bytes + pal, sizeof(g_helmet_pal));
+    // Proper red: the file-select row's dome shading is blue. Shift
+    // blue-dominant entries onto the red-dominant entries already in
+    // the palette, matched by luminance rank so the shading survives
+    // (mirrors the replay viewer's helmet).
+    {
+        auto entry = [&](int i) {
+            return static_cast<uint16_t>(g_helmet_pal[i * 2] |
+                                         (g_helmet_pal[i * 2 + 1] << 8));
+        };
+        auto lum = [](uint16_t c) {
+            return 29 * (c & 31) + 150 * ((c >> 5) & 31) + 77 * ((c >> 10) & 31);
+        };
+        auto dominant = [](uint16_t c, int which) {  // BGR555: 0=red, 2=blue
+            const int r = (c >> 10) & 31, g = (c >> 5) & 31, b = c & 31;
+            return which == 0 ? (r > g && r > b) : (b > r && b > g);
+        };
+        int blues[16], reds[16], nb = 0, nr = 0;
+        for (int i = 1; i < 16; ++i) {
+            if (dominant(entry(i), 2)) blues[nb++] = i;
+            else if (dominant(entry(i), 0)) reds[nr++] = i;
+        }
+        std::sort(blues, blues + nb,
+                  [&](int a, int b) { return lum(entry(a)) < lum(entry(b)); });
+        std::sort(reds, reds + nr,
+                  [&](int a, int b) { return lum(entry(a)) < lum(entry(b)); });
+        if (nb && nr)
+            for (int k = 0; k < nb; ++k) {
+                const int src = reds[nr == 1 || nb == 1 ? 0 : k * (nr - 1) / (nb - 1)];
+                const uint16_t v = entry(src);
+                g_helmet_pal[blues[k] * 2] = static_cast<uint8_t>(v);
+                g_helmet_pal[blues[k] * 2 + 1] = static_cast<uint8_t>(v >> 8);
+            }
+    }
     return true;
 }
 

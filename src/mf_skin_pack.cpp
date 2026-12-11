@@ -544,7 +544,12 @@ bool mf_sax_elevator_pad_pixels(const std::uint8_t* rom, std::size_t rom_size,
     // origin in 1x pixels.
     constexpr std::size_t kPadGfx = 0x2de9b0;
     if (!rom || kPadGfx + 128 > rom_size) return false;
-    pixels.assign(rom + kPadGfx, rom + kPadGfx + 128);
+    // Stored as four VRAM tiles; return row-major 32x8 (stride 16).
+    pixels.assign(128, 0);
+    for (int t = 0; t < 4; ++t)
+        for (int y = 0; y < 8; ++y)
+            for (int b = 0; b < 4; ++b)
+                pixels[y * 16 + t * 4 + b] = rom[kPadGfx + t * 32 + y * 4 + b];
     return true;
 }
 
