@@ -1008,6 +1008,33 @@ int main() {
     test_no_swivel_bit_constants_and_pursuit_loop();
     test_doorway_tilemap_and_slope_emergence();
     test_overhang_jump_clears_platform();
+    // Pause-map helmet palette: with a real ROM the icon loads and its
+    // blue dome shading is shifted to saturated red (visor stays green).
+    if (const char* rom_path = std::getenv("MF_TEST_ROM"); rom_path && rom_path[0]) {
+        std::FILE* f = std::fopen(rom_path, "rb");
+        CHECK(f != nullptr);
+        std::vector<uint8_t> rom_bytes;
+        uint8_t buf[65536];
+        size_t got = 0;
+        while ((got = std::fread(buf, 1, sizeof(buf), f)) > 0)
+            rom_bytes.insert(rom_bytes.end(), buf, buf + got);
+        std::fclose(f);
+        CHECK(load_map_icon(rom_bytes.data(), rom_bytes.size()));
+        auto entry = [](int i) {
+            return static_cast<uint16_t>(g_helmet_pal[i * 2] |
+                                         (g_helmet_pal[i * 2 + 1] << 8));
+        };
+        auto red_dom = [](uint16_t c) {
+            const int r = (c >> 10) & 31, g = (c >> 5) & 31, b = c & 31;
+            return r > g && r > b && r >= 14;
+        };
+        CHECK(red_dom(entry(9)));   // bright dome red
+        CHECK(red_dom(entry(10)));  // dark dome red
+        const uint16_t visor = entry(11);
+        CHECK(((visor >> 5) & 31) > ((visor >> 10) & 31) &&
+              ((visor >> 5) & 31) > (visor & 31));  // visor stays green
+        std::puts("mf_sax_tests: helmet palette red OK");
+    }
     std::puts("mf_sax_tests PASS");
     return 0;
 }

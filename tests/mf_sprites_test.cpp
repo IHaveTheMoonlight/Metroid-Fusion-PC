@@ -364,7 +364,8 @@ int main(int argc, char** argv) {
                              text.find("id=\"zoomin\"") != std::string::npos &&
                              text.find("setTransform") != std::string::npos &&
                              (!rom || !rom[0] ||
-                              text.find("#0029ee") == std::string::npos) &&
+                              (text.find("#0029ee") == std::string::npos &&
+                               text.find("#ee2910") != std::string::npos)) &&
                              text.find("Sector 1 (SRX)") != std::string::npos &&
                              text.find("[0,1,72,51]") != std::string::npos &&
                              text.find("[300,2,30,40,1]") != std::string::npos &&

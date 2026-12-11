@@ -141,32 +141,17 @@ void load_helmet(const std::uint8_t* rom, std::size_t size) {
             g_helmet_px[y * 16 + x] = (x & 1) ? b >> 4 : b & 0xF;
         }
     std::memcpy(g_helmet_pal, rom + kPal, sizeof(g_helmet_pal));
-    // Proper red: the file-select row's dome shading is blue. Shift
-    // blue-dominant entries onto the red-dominant entries already in
-    // the palette, matched by luminance rank so the shading survives
-    // (the visor greens and highlights stay as they were).
-    {
-        auto lum = [](std::uint16_t c) {
-            return 29 * (c & 31) + 150 * ((c >> 5) & 31) + 77 * ((c >> 10) & 31);
-        };
-        auto dominant = [](std::uint16_t c, int which) {  // BGR555: 0=red, 2=blue
-            const int r = (c >> 10) & 31, g = (c >> 5) & 31, b = c & 31;
-            return which == 0 ? (r > g && r > b) : (b > r && b > g);
-        };
-        int blues[16], reds[16], nb = 0, nr = 0;
-        for (int i = 1; i < 16; ++i) {
-            if (dominant(g_helmet_pal[i], 2)) blues[nb++] = i;
-            else if (dominant(g_helmet_pal[i], 0)) reds[nr++] = i;
-        }
-        std::sort(blues, blues + nb,
-                  [&](int a, int b) { return lum(g_helmet_pal[a]) < lum(g_helmet_pal[b]); });
-        std::sort(reds, reds + nr,
-                  [&](int a, int b) { return lum(g_helmet_pal[a]) < lum(g_helmet_pal[b]); });
-        if (nb && nr)
-            for (int k = 0; k < nb; ++k) {
-                const int src = reds[nr == 1 || nb == 1 ? 0 : k * (nr - 1) / (nb - 1)];
-                g_helmet_pal[blues[k]] = g_helmet_pal[src];
-            }
+    // Proper red (not orange): the file-select row's dome shading is
+    // blue. Shift blue-dominant entries to saturated red at the same
+    // value (brightness), so the shading survives in red; the visor
+    // greens and highlights stay as they were.
+    for (int i = 1; i < 16; ++i) {
+        const std::uint16_t c = g_helmet_pal[i];
+        const int r = (c >> 10) & 31, g = (c >> 5) & 31, b = c & 31;  // BGR555
+        if (!(b > r && b > g)) continue;
+        const int v = b;
+        const int nr = v, ng = (v * 3 + 8) / 16, nb = (v + 15) / 16;
+        g_helmet_pal[i] = static_cast<std::uint16_t>((nr << 10) | (ng << 5) | nb);
     }
     g_helmet_ok = true;
 }
@@ -1002,12 +987,7 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
          "ctx.closePath();ctx.fill();ctx.stroke();"
          "ctx.fillStyle='#e82800';ctx.fillRect(px-r*0.6,py-r*0.14,r*1.2,r*0.3);"
          "ctx.fillStyle='rgba(255,255,255,.8)';ctx.fillRect(px-r*0.4,py-r*0.1,r*0.35,r*0.1);}"
-         "const ba=0.55+0.45*Math.sin(performance.now()/280),bw=Math.max(4,r*0.55),bl=Math.max(4,r*0.5);"
-         "ctx.strokeStyle='rgba(255,255,255,'+ba+')';ctx.lineWidth=Math.max(1.5,cell*0.07);ctx.beginPath();"
-         "ctx.moveTo(px-bw,py-bw+bl);ctx.lineTo(px-bw,py-bw);ctx.lineTo(px-bw+bl,py-bw);"
-         "ctx.moveTo(px+bw-bl,py-bw);ctx.lineTo(px+bw,py-bw);ctx.lineTo(px+bw,py-bw+bl);"
-         "ctx.moveTo(px+bw,py+bw-bl);ctx.lineTo(px+bw,py+bw);ctx.lineTo(px+bw-bl,py+bw);"
-         "ctx.moveTo(px-bw+bl,py+bw);ctx.lineTo(px-bw,py+bw);ctx.lineTo(px-bw,py+bw-bl);ctx.stroke();}}\n"
+         " }}\n"
       << "ctx.setTransform(1,0,0,1,0,0);}\n"
       << "let shownItems=-1;\n"
       << "function updateItems(){let n=0;for(const it of ITEMS)if(it[0]<=curT)n++;if(n===shownItems)return;shownItems=n;"
@@ -1027,7 +1007,7 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
       << "document.getElementById('scrub').oninput=e=>{curT=parseFloat(e.target.value);idx=0;advance();"
          "if(document.getElementById('follow').checked&&idx<TRACE.length)area=TRACE[Math.min(idx,TRACE.length-1)][1];"
          "document.getElementById('clock').textContent=fmt(curT);markTabs();draw();};\n"
-      << "function clampZoom(){zoom=Math.max(1,Math.min(8,zoom));if(zoom===1){panX=0;panY=0;}panX=Math.max(-cv.width,Math.min(cv.width,panX));panY=Math.max(-cv.height,Math.min(cv.height,panY));}\n"
+      << "function clampZoom(){zoom=Math.max(1,Math.min(8,zoom));if(zoom===1){panX=0;panY=0;}const mx=cv.width*(zoom-1)+cv.width/2,my=cv.height*(zoom-1)+cv.height/2;panX=Math.max(-mx,Math.min(mx,panX));panY=Math.max(-my,Math.min(my,panY));}\n"
          "function zoomBy(f,cxp,cyp){const oz=zoom;zoom=Math.max(1,Math.min(8,zoom*f));if(zoom===oz)return;\n"
          "if(cxp===undefined){panX*=zoom/oz;panY*=zoom/oz;}\n"
          "else{panX=cxp-cv.width/2-(cxp-cv.width/2-panX)*(zoom/oz);panY=cyp-cv.height/2-(cyp-cv.height/2-panY)*(zoom/oz);}\n"
