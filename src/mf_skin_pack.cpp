@@ -522,5 +522,16 @@ bool mf_sax_cartridge_elevator_frame(const std::uint8_t* rom,
     return true;
 }
 
+bool mf_sax_elevator_pad_pixels(const std::uint8_t* rom, std::size_t rom_size,
+                                std::vector<std::uint8_t>& pixels) {
+    // sArmCannonGfx_Elevator_Top (no size header): the ride pad is the
+    // first four tiles (a 32x8 row), drawn at (-16, -1) from Samus's
+    // origin in 1x pixels.
+    constexpr std::size_t kPadGfx = 0x2de9b0;
+    if (!rom || kPadGfx + 128 > rom_size) return false;
+    pixels.assign(rom + kPadGfx, rom + kPadGfx + 128);
+    return true;
+}
+
 void mf_set_peer_skin(unsigned seat, MfSkinPack pack) { peers.at(seat) = std::move(pack); }
 void mf_clear_peer_skins() { peers = {}; }

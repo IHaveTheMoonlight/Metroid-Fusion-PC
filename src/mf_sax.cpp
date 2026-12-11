@@ -39,7 +39,6 @@
 #include "mf_difficulty.h"
 #include "mf_radar.h"
 #include "mf_sax_ai.h"
-#include "mf_skin_pack.h"
 #include "mf_sprite_rows.h"
 
 #include "gba_bus.h"
@@ -71,7 +70,6 @@ constexpr uint32_t kEventPowerBombsDownloaded = 0x08060CC0;
 constexpr uint32_t kEventEngagedSaXArc = 0x08060CA8;
 constexpr uint32_t kFadeToTrack = 0x0800372C;  // unk_372c(timer, track, priority)
 constexpr uint32_t kElevatorPad = 0x080473BC;  // ElevatorPad AI
-constexpr uint32_t kElevatorPadOam = 0x08373510;  // sElevatorPadOam_Idle
 // Return trap for host-initiated guest calls: an address inside the cartridge
 // header logo, which the game never executes.
 constexpr uint32_t kReturnTrap = 0x08000010;
@@ -1763,6 +1761,13 @@ int on_sax_ai(uint32_t, int, ArmCpuState* cpu) {
             w16(gCurrentSprite + kY, static_cast<uint16_t>(cur_y));
             w8(gCurrentSprite + kPose, kPoseWaitingInDoor);
             pose = kPoseWaitingInDoor;
+            // Hold the body pose still: the skin layer draws the
+            // front-facing ride art over this pose's OAM anchor, and a
+            // turning cycle would shift that anchor frame to frame.
+            w8(gSaXData + 0x02, 0);  // turning flag, without the key toggle
+            w8(gSaXData + 0x01, kSaXPoseStanding);
+            w8(gSaXData + 0x12, 0);  // animationDurationCounter
+            w8(gSaXData + 0x13, 0);  // currentAnimationFrame
             s.waiting = 1;
         }
     } else if (pose == kPoseWaitingInDoorChase) {
@@ -2140,58 +2145,23 @@ int on_sax_ai(uint32_t, int, ArmCpuState* cpu) {
     return 0;
 }
 
-// Replaces ElevatorPad for our roaming SA-X: stock behaviour (init, hidden
-// while Samus rides), except that while our SA-X rides the elevator into
-// the room the pad travels with it, the way it travels with Samus (whose
-// pad is drawn through her arm-cannon slot). When the SA-X pack's own
-// front-facing elevator frame already carries the pad, the game's pad
-// stays hidden instead, so the two do not overlap.
+// Replaces ElevatorPad for our roaming SA-X, minimally: stock init runs
+// stock (pose 0 returns 0 below); afterwards the pad sprite is hidden
+// while Samus rides (stock) and while our SA-X rides the elevator into
+// the room, because the skin layer composites the pad into the SA-X's
+// front-facing ride art (mf_skin.cpp) and a second pad sitting at the
+// destination would show through the glide.
 int on_elevator_pad(uint32_t, int, ArmCpuState* cpu) {
     if (!g_enabled || !cpu) return 0;
-    if (r8(gCurrentSprite + kPose) == 0) {  // SPRITE_POSE_UNINITIALIZED
-        w16(gCurrentSprite + kY, static_cast<uint16_t>(r16(gCurrentSprite + kY) + 16));
-        w8(gCurrentSprite + kProperties, static_cast<uint8_t>(r8(gCurrentSprite + kProperties) | 1u));
-        w8(gCurrentSprite + kSamusCollision, 0);  // SSC_NONE
-        w8(gCurrentSprite + kPose, 2);            // SPRITE_POSE_IDLE
-        w8(gCurrentSprite + kDrawDistanceTop, 1);
-        w8(gCurrentSprite + kDrawDistanceBottom, 1);
-        w8(gCurrentSprite + kDrawDistanceSides, 1);
-        w16(gCurrentSprite + kHitboxTop, static_cast<uint16_t>(-4));
-        w16(gCurrentSprite + kHitboxBottom, 4);
-        w16(gCurrentSprite + kHitboxLeft, static_cast<uint16_t>(-4));
-        w16(gCurrentSprite + kHitboxRight, 4);
-        w32(gCurrentSprite + kOamPointer, kElevatorPadOam);
-        w16(gCurrentSprite + kAnimCounter, 0);
-        w16(gCurrentSprite + kAnimFrame, 0);
-        unsigned bg_priority = 0;
-        if (gba::GbaBus* bus = gbarecomp::active_bus()) {
-            const auto& io = bus->io().raw();
-            bg_priority = (io[0x08] | (io[0x09] << 8)) & 3u;  // BG1CNT
-        }
-        w8(gCurrentSprite + kBgPriority, static_cast<uint8_t>(bg_priority));
-    }
+    if (r8(gCurrentSprite + kPose) == 0) return 0;  // stock init
     w8(gCurrentSprite + kIgnoreSamusTimer, 1);
-
     State s{};
     const bool ride = load(s) && s.spawn == kElevatorRide;
     uint16_t status = r16(gCurrentSprite + kStatus);
-    if (ride) {
-        const auto& pack = mf_local_sax_skin();
-        if (pack.has_frames() && mf_sax_pack_has_elevator_frame(pack)) {
-            status |= kStatusNotDrawn;  // the pack frame carries its own pad
-        } else {
-            // Pad sprite origin: X at the SA-X, Y 3 px below its feet, so
-            // the pad (OAM -16,-4) tops out 1 px above the feet, exactly
-            // as Samus's ride pad (arm-cannon OAM -16,-1) does.
-            w16(gCurrentSprite + kX, s.sax_x);
-            w16(gCurrentSprite + kY, static_cast<uint16_t>(s.sax_y + 12));
-            status &= static_cast<uint16_t>(~kStatusNotDrawn);
-        }
-    } else if (r8(kSamusPose) == kSamusPoseUsingElevator) {
+    if (ride || r8(kSamusPose) == kSamusPoseUsingElevator)
         status |= kStatusNotDrawn;
-    } else {
+    else
         status &= static_cast<uint16_t>(~kStatusNotDrawn);
-    }
     w16(gCurrentSprite + kStatus, status);
     cpu->R[15] = cpu->R[14] & ~1u;
     return 1;

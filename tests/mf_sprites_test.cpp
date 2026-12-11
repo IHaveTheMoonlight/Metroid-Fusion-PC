@@ -441,6 +441,13 @@ int main(int argc, char** argv) {
             else
                 ok = false;
             std::printf("sax elevator cartridge=%dx%d\n", rf.width, rf.height);
+            std::vector<std::uint8_t> pad;
+            ok = ok && mf_sax_elevator_pad_pixels(bytes.data(), bytes.size(), pad) &&
+                 pad.size() == 128;
+            int pad_nonzero = 0;
+            for (std::uint8_t b : pad) pad_nonzero += b != 0;
+            ok = ok && pad_nonzero > 16;
+            std::printf("sax elevator pad bytes=%zu nonzero=%d\n", pad.size(), pad_nonzero);
             if (full && full[0]) {
                 std::ifstream pf(full, std::ios::binary | std::ios::ate);
                 std::string pbytes;

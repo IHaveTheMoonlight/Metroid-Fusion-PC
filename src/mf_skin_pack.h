@@ -144,5 +144,9 @@ bool mf_sax_pack_has_elevator_frame(const MfSkinPack& pack);
 bool mf_sax_cartridge_elevator_frame(const std::uint8_t* rom,
                                      std::size_t rom_size,
                                      MfSkinPack::ResolvedFrame& out);
+// The elevator pad's native 32x8 pixels (4bpp, stride 16), from the
+// arm-cannon elevator graphics the game draws Samus's ride pad with.
+bool mf_sax_elevator_pad_pixels(const std::uint8_t* rom, std::size_t rom_size,
+                                std::vector<std::uint8_t>& pixels);
 void mf_set_peer_skin(unsigned seat, MfSkinPack pack);
 void mf_clear_peer_skins();

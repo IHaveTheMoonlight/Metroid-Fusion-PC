@@ -306,6 +306,9 @@ struct SaxScaled {
     std::uint16_t width = 0, height = 0;
 };
 std::unordered_map<std::uint64_t, SaxScaled> sax_scaled;
+std::vector<Byte> sax_ride_pixels;
+const Byte* sax_ride_key = nullptr;
+unsigned sax_ride_w = 0, sax_ride_h = 0, sax_ride_scale = 0;
 std::array<Byte, 512> sax_palettes{};
 std::vector<Byte> sax_hires_tiles;
 std::array<Byte, 128 * 32> sax_hires_source{};
@@ -334,6 +337,86 @@ const SaxScaled& sax_rescaled(const MfSkinPack::ResolvedFrame& rf, unsigned from
         }
     }
     return s;
+}
+
+// The front-facing ride art with the elevator pad composited under the
+// feet. Neither the pack frames nor the cartridge body frame carry the
+// pad (in game it rides in Samus's arm-cannon slot, a layer the SA-X has
+// no equivalent of), so it is drawn in here from the cartridge pad tiles
+// at their in-game position (-16, -1, 32x8 in 1x pixels from the origin),
+// expanding the canvas where the pad sticks out past the body art. Pad
+// pixels keep the indices they were drawn with for Samus's suit palette,
+// which the SA-X suit bank shares. Cached single-entry.
+bool sax_composite_pad(const gba::GbaBus& bus, const MfSkinPack::ResolvedFrame& rf,
+                       unsigned k, unsigned scale, gba::ObjFullSpriteOverride& out) {
+    unsigned tw, th;
+    const Byte* src;
+    int off_x, off_y;
+    if (k == scale) {
+        tw = rf.width; th = rf.height; src = rf.pixels_4bpp;
+        off_x = rf.offset_x; off_y = rf.offset_y;
+    } else {
+        const auto& s = sax_rescaled(rf, k, scale);
+        tw = s.width; th = s.height; src = s.pixels.data();
+        off_x = rf.offset_x * static_cast<int>(scale) / static_cast<int>(k);
+        off_y = rf.offset_y * static_cast<int>(scale) / static_cast<int>(k);
+    }
+    if (!src || !tw || !th) return false;
+    const int iscale = static_cast<int>(scale);
+    const int fx0 = off_x, fy0 = off_y;
+    const int fx1 = fx0 + static_cast<int>(tw), fy1 = fy0 + static_cast<int>(th);
+    const int nx0 = std::min(fx0, -16 * iscale), ny0 = std::min(fy0, -1 * iscale);
+    const int nx1 = std::max(fx1, 16 * iscale), ny1 = std::max(fy1, 7 * iscale);
+    const unsigned nw = static_cast<unsigned>(nx1 - nx0);
+    const unsigned nh = static_cast<unsigned>(ny1 - ny0);
+    if (sax_ride_key != src || sax_ride_w != nw || sax_ride_h != nh ||
+        sax_ride_scale != scale) {
+        std::vector<std::uint8_t> pad;
+        if (!mf_sax_elevator_pad_pixels(bus.rom_ptr(), bus.rom_size(), pad))
+            return false;
+        const std::size_t stride = (nw + 1u) / 2u;
+        const std::size_t src_stride = (tw + 1u) / 2u;
+        sax_ride_pixels.assign(stride * nh, 0);
+        for (unsigned y = 0; y < th; ++y)
+            for (unsigned x = 0; x < tw; ++x) {
+                const Byte b = src[y * src_stride + x / 2];
+                const unsigned c = (x & 1) ? (b >> 4) : (b & 15);
+                if (!c) continue;
+                const unsigned dx = static_cast<unsigned>(fx0 - nx0) + x;
+                const unsigned dy = static_cast<unsigned>(fy0 - ny0) + y;
+                Byte& dst = sax_ride_pixels[dy * stride + dx / 2];
+                dst = static_cast<Byte>((dx & 1) ? ((dst & 0x0F) | (c << 4))
+                                                : ((dst & 0xF0) | c));
+            }
+        const int pad_x = -16 * iscale - nx0, pad_y = -1 * iscale - ny0;
+        for (int py = 0; py < 8; ++py)
+            for (int px = 0; px < 32; ++px) {
+                const Byte b = pad[py * 16 + px / 2];
+                const unsigned c = (px & 1) ? (b >> 4) : (b & 15);
+                if (!c) continue;
+                for (int dy = 0; dy < iscale; ++dy)
+                    for (int dx = 0; dx < iscale; ++dx) {
+                        const int x = pad_x + px * iscale + dx;
+                        const int y = pad_y + py * iscale + dy;
+                        if (x < 0 || y < 0 || static_cast<unsigned>(x) >= nw ||
+                            static_cast<unsigned>(y) >= nh)
+                            continue;
+                        Byte& dst = sax_ride_pixels[y * stride + x / 2];
+                        dst = static_cast<Byte>((x & 1) ? ((dst & 0x0F) | (c << 4))
+                                                       : ((dst & 0xF0) | c));
+                    }
+            }
+        sax_ride_key = src;
+        sax_ride_w = nw;
+        sax_ride_h = nh;
+        sax_ride_scale = scale;
+    }
+    out.pixels_4bpp = sax_ride_pixels.data();
+    out.width = static_cast<std::uint16_t>(nw);
+    out.height = static_cast<std::uint16_t>(nh);
+    out.offset_x = static_cast<std::int16_t>(nx0);
+    out.offset_y = static_cast<std::int16_t>(ny0);
+    return true;
 }
 
 // Draws Samus-style art over the SA-X: an extra full sprite that replaces the
@@ -372,8 +455,9 @@ bool sax_full_sprite(const gba::GbaBus& bus, const Byte* obj_pal, unsigned scale
     if (riding) {
         // Front-facing elevator frame instead of the side-facing standing
         // frame the game's SA-X pose is showing: the SA-X pack's own
-        // elevator art when it has it (pad included), else the cartridge
-        // Samus frame (the game's pad sprite follows along, see mf_sax).
+        // elevator art when it has it, else the cartridge Samus frame.
+        // The pad is composited under the feet below (neither art carries
+        // it) and the game's pad sprite is hidden for the ride (mf_sax).
         // The OAM matched (and hidden) is still the SA-X's own, so the
         // anchor and slot range come from that list. Colours stay the
         // vanilla SA-X suit's either way (below).
@@ -406,7 +490,9 @@ bool sax_full_sprite(const gba::GbaBus& bus, const Byte* obj_pal, unsigned scale
     out.replace_tile_end = 0;
     out.hflip = rf.hflip;
     out.vflip = rf.vflip;
-    if (k == scale) {
+    if (riding) {
+        if (!sax_composite_pad(bus, rf, k, scale, out)) return false;
+    } else if (k == scale) {
         out.pixels_4bpp = rf.pixels_4bpp;
         out.width = rf.width;
         out.height = rf.height;
@@ -581,6 +667,9 @@ void mf_skin_invalidate_cache() {
     local.indexed_rom_size = 0;
     local.rom_tile_index_built = false;
     sax_scaled.clear();
+    sax_ride_key = nullptr;
+    sax_ride_pixels.clear();
+    sax_ride_w = sax_ride_h = sax_ride_scale = 0;
     sax_hires_scale = 0;
 }
 
