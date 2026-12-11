@@ -361,6 +361,7 @@ int main(int argc, char** argv) {
                                text.find("const HELMET={px:") != std::string::npos;
         const bool map_ok = text.find("data:image/webp;base64,") != std::string::npos;
         const bool content = ok && helmet_ok &&
+                             text.find("const FULL=") != std::string::npos &&
                              text.find("id=\"zoomin\"") != std::string::npos &&
                              text.find("setTransform") != std::string::npos &&
                              (!rom || !rom[0] ||

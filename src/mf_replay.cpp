@@ -41,6 +41,7 @@ constexpr std::uint32_t kSamusY = kSamusData + 0x18;
 // The visited minimap (fills in as the player explores), not the static
 // layout copy at 0x02034800: EWRAM 0x34000 in the decomp layout.
 constexpr std::uint32_t kMinimapData = 0x02034000;
+constexpr std::uint32_t kMinimapLayout = 0x02034800;  // full sector layout copy
 // 0 until the first room since entering gameplay (file load, new game,
 // game over) has loaded: its rising edge marks a (re)spawn into a file.
 constexpr std::uint32_t kFirstRoomLoaded = 0x03000BE3;
@@ -661,6 +662,17 @@ void mf_replay_tick() {
         g_last_map[area].assign(static_cast<std::size_t>(kMapDim * kMapDim),
                                 kMapEmpty);
         g_map_seen[area] = true;
+        // Seed the full sector layout (every room tile incl. undiscovered
+        // hidden rooms) so the viewer can show the whole map with no fog
+        // of war. The visited deltas below overwrite per tile as
+        // exploration happens; the baseline stays EMPTY so they still emit.
+        for (int i = 0; i < kMapDim * kMapDim; ++i) {
+            const std::uint16_t v =
+                r16(kMinimapLayout + 2u * static_cast<std::uint32_t>(i));
+            if (v != kMapEmpty)
+                g_data.map_events.push_back(
+                    {g_elapsed, area, static_cast<std::uint16_t>(i), v});
+        }
     }
     auto& last_map = g_last_map[area];
     for (int i = 0; i < kMapDim * kMapDim; ++i) {
@@ -893,6 +905,7 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
       << "function fmt(t){t=Math.floor(t/10);return Math.floor(t/3600)+':'+String(Math.floor(t/60)%60).padStart(2,'0')+':'+String(t%60).padStart(2,'0');}\n"
       << "function secAt(t){let a=TRACE[0]?TRACE[0][1]:0;for(const s of TRACE){if(s[0]<=t)a=s[1];else break;}return a;}\n"
       << "const TILES={},AID={};let ATIME={};\n"
+         "const FULL={};for(const a in SECTORS){const arr=new Array(1024).fill(EMPTY);for(const e of SECTORS[a].events)arr[e[1]]=e[2];FULL[a]=arr;}\n"
       << "function tilesAt(a,t){const sec=SECTORS[a];if(!sec)return null;"
          "if(!(a in TILES)||t<ATIME[a]){TILES[a]=new Array(1024).fill(EMPTY);AID[a]=0;ATIME[a]=-1;}"
          "const evs=sec.events;while(AID[a]<evs.length&&evs[AID[a]][0]<=t+0.5){const e=evs[AID[a]++];TILES[a][e[1]]=e[2];}"
@@ -914,7 +927,7 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
          "for(let gx=0;gx<=W;gx+=8){ctx.moveTo(gx+.5,0);ctx.lineTo(gx+.5,H);}"
          "for(let gy=0;gy<=H;gy+=8){ctx.moveTo(0,gy+.5);ctx.lineTo(W,gy+.5);}ctx.stroke();\n"
       << " const sec=SECTORS[area];if(!sec){ctx.fillStyle='#8fb0e8';ctx.font='20px sans-serif';ctx.fillText('No map captured for this sector',24,40);return;}\n"
-      << " const tiles=tilesAt(area,curT);\n"
+      << " const tiles=FULL[area];\n"
       << " const mb=MAPBASE[area], img=mb?mapImage(area):null;\n"
          " const useImg=!!(mb&&img&&img.complete&&img.naturalWidth>0);\n"
          " let X,Y,cell;\n"
@@ -928,7 +941,7 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
          "  const c0=Math.min(W,H)/32;ox0=(W-c0*32)/2;oy0=(H-c0*32)/2;\n"
          "  X=mx=>ox0+mx*c0;Y=my=>oy0+my*c0;cell=c0;\n"
          " }\n"
-      << " const lkey=area+'|'+AID[area]+'|'+(useImg?1:0);\n"
+      << " const lkey=area+'|'+(useImg?1:0);\n"
          " if(lkey!==layerKey){layerKey=lkey;const lw=useImg?sx1-sx:W,lh=useImg?sy1-sy:H;\n"
          "  if(layer.width!==lw||layer.height!==lh){layer.width=lw;layer.height=lh;}\n"
          "  lctx.setTransform(1,0,0,1,0,0);lctx.clearRect(0,0,lw,lh);\n"
@@ -938,11 +951,8 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
          "    const cx0=Math.max(tx0,sx),cy0=Math.max(ty0,sy),cx1=Math.min(tx0+mb.tw,sx1),cy1=Math.min(ty0+mb.th,sy1);\n"
          "    const dx=cx0-sx,dy=cy0-sy,dw=cx1-cx0,dh=cy1-cy0;\n"
          "    if(cx1>cx0&&cy1>cy0){\n"
-         "     lctx.globalAlpha=ty===0?0.28:1;\n"
          "     lctx.drawImage(img,cx0,cy0,cx1-cx0,cy1-cy0,dx,dy,dw,dh);\n"
-         "     lctx.globalAlpha=1;\n"
-         "     if(ty===0){lctx.fillStyle='rgba(18,24,46,.45)';lctx.fillRect(dx,dy,dw,dh);}\n"
-         "     else if(ty>=2){lctx.fillStyle='rgba(0,190,90,.18)';lctx.fillRect(dx,dy,dw,dh);}\n"
+         "     if(ty>=2){lctx.fillStyle='rgba(0,190,90,.18)';lctx.fillRect(dx,dy,dw,dh);}\n"
          "     if(ty>=1){lctx.strokeStyle='rgba(205,238,255,.5)';lctx.lineWidth=Math.max(1,Math.round(1/k));lctx.strokeRect(dx+.5,dy+.5,dw-1,dh-1);}\n"
          "    }else{lctx.fillStyle=ty===0?'#3d4258':(ty===2?'#00a050':'#e000c8');lctx.fillRect(mb.ox+x*mb.tw-sx,mb.oy+y*mb.th-sy,mb.tw,mb.th);}}\n"
          "  }else{\n"
