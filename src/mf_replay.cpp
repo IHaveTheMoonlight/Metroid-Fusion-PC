@@ -341,16 +341,10 @@ std::filesystem::path replay_export_path() {
     if (dir.empty()) dir = std::filesystem::current_path(ec);
     dir /= "replays";
     std::filesystem::create_directories(dir, ec);
-    char stamp[32] = {};
-    const std::time_t now = std::time(nullptr);
-    std::tm local{};
-#if defined(_WIN32)
-    localtime_s(&local, &now);
-#else
-    localtime_r(&now, &local);
-#endif
-    std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &local);
-    return dir / (std::string("replay_") + stamp + ".html");
+    // One latest export, overwritten each time, instead of a pile of
+    // timestamped snapshots (mf_replay_write_html removes any older
+    // replay_*.html files beside it).
+    return dir / "replay.html";
 }
 
 std::filesystem::path checkpoint_path() {
@@ -499,7 +493,7 @@ const RecompRuntimeUiItem kMenuItems[] = {
      "ending starts).",
      RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, nullptr, 0, nullptr},
     {kExportItem, "Audio", "Export replay (.html)",
-     "Write the recorded route so far to replays\\replay_*.html next to "
+     "Write the recorded route so far to replays\\replay.html next to "
      "the EXE and open it in a browser.",
      RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, nullptr, 0, nullptr},
     {kResetItem, "Audio", "Start new replay",
@@ -1045,7 +1039,24 @@ bool mf_replay_write_html(const char* path, const MfReplayData& data) {
       << "if(TRACE.length){area=TRACE[0][1];advance();}markTabs();draw();\n"
       << "</script></body></html>\n";
     f.close();
-    return static_cast<bool>(f);
+    if (!f) return false;
+    // Keep just the latest export: remove older timestamped snapshots
+    // beside this file so replays/ does not fill with near-duplicates.
+    {
+        std::error_code ec;
+        const auto dir = std::filesystem::path(path).parent_path();
+        if (!dir.empty()) {
+            for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+                const std::string name = e.path().filename().string();
+                const bool old_export =
+                    name.rfind("replay_", 0) == 0 && name.size() > 5 &&
+                    name.compare(name.size() - 5, 5, ".html") == 0;
+                if (old_export && e.path() != std::filesystem::path(path))
+                    std::filesystem::remove(e.path(), ec);
+            }
+        }
+    }
+    return true;
 }
 
 bool mf_replay_write_checkpoint(const char* path, const MfReplayData& data) {

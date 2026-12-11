@@ -377,6 +377,17 @@ int main(int argc, char** argv) {
                     text.find("[300,2,30,40,1]") != std::string::npos ? 1 : 0,
                     helmet_ok ? 1 : 0, map_ok ? 1 : 0);
         if (!content) failed = 1;
+        {
+            // Writing an export removes older timestamped replay_*.html
+            // snapshots beside it, keeping a single latest file.
+            const auto stale = exe.parent_path() / "replay_20000101_000000.html";
+            { std::ofstream stale_file(stale); stale_file << "stale"; }
+            const bool rewrote = mf_replay_write_html(html.string().c_str(), data);
+            const bool cleaned = rewrote && !std::filesystem::exists(stale, ec) &&
+                                 std::filesystem::exists(html, ec);
+            std::printf("replay cleanup=%d\n", cleaned ? 1 : 0);
+            if (!cleaned) failed = 1;
+        }
         if (!std::getenv("MF_TEST_KEEP")) std::filesystem::remove(html, ec);
 
         // Checkpoint round-trip: samples (with break), beaten flag and

@@ -580,7 +580,7 @@ RecompLauncherCGameOption kOptions[] = {
         "Record replay",
         "Records Samus's route through the map while playing (also in the "
         "in-game menu's Audio section). Export it any time from there, or "
-        "automatically when the ending starts: replays\\replay_*.html next "
+        "automatically when the ending starts: replays\\replay.html next "
         "to the EXE opens in a browser as an animated replay of the run. "
         "The trace resumes after quitting; Start new replay in the Audio "
         "menu clears it for a fresh run. Single player only.",
