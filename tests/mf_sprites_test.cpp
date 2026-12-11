@@ -334,7 +334,7 @@ int main(int argc, char** argv) {
         if (!mf_replay_data().samples.empty()) failed = 1;
         if (mf_replay_export_now()) failed = 1;  // nothing recorded yet
         MfReplayData data;
-        data.map_events = {{0.0f, 1, 167, 0x123}, {15.0f, 1, 168, 0x45}};
+        data.map_events = {{0.0f, 1, 167, 0x1123}, {15.0f, 1, 168, 0x1145}};
         data.item_events = {{15.0f, 1, 9.8f, 5.9f, "Missile Tank"}};
         data.samples = {{0.0f, 1, 3, 7.2f, 5.1f},
                         {15.0f, 1, 3, 9.8f, 5.9f},
@@ -348,7 +348,7 @@ int main(int argc, char** argv) {
                              text.find("[0,1,72,51]") != std::string::npos &&
                              text.find("[300,2,30,40,1]") != std::string::npos &&
                              text.find("Missile Tank") != std::string::npos &&
-                             text.find("[0,167,291]") != std::string::npos;
+                             text.find("[0,167,4387]") != std::string::npos;
         std::printf("replay html=%d content=%d bytes=%zu name=%d p0=%d p2=%d\n",
                     ok ? 1 : 0, content ? 1 : 0, text.size(),
                     text.find("Sector 1 (SRX)") != std::string::npos ? 1 : 0,
@@ -367,7 +367,7 @@ int main(int argc, char** argv) {
                            back.samples[2].brk && back.beaten &&
                            back.map_events.size() == 2 &&
                            back.map_events[0].index == 167 &&
-                           back.map_events[0].value == 0x123 &&
+                           back.map_events[0].value == 0x1123 &&
                            back.item_events.size() == 1 &&
                            back.item_events[0].name == "Missile Tank";
         std::printf("replay checkpoint=%d content=%d samples=%zu\n",
