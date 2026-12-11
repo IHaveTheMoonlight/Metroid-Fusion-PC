@@ -463,6 +463,18 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        {
+            // The baked-in elevator frame (from the author's pack) always
+            // resolves, at the pack's scale, with no ROM needed.
+            MfSkinPack::ResolvedFrame bf{};
+            unsigned bscale = 0;
+            const bool baked = mf_sax_baked_elevator_frame(bf, bscale) &&
+                               bf.pixels_4bpp && bf.width == 50 && bf.height == 80 &&
+                               bscale == 2;
+            std::printf("sax elevator baked=%d %dx%d scale=%d\n", baked ? 1 : 0,
+                        bf.width, bf.height, bscale);
+            ok = ok && baked;
+        }
         std::printf("sax elevator frame=%d pack_has=%d\n", ok ? 1 : 0, pack_has);
         if (!ok) failed = 1;
     }

@@ -522,6 +522,21 @@ bool mf_sax_cartridge_elevator_frame(const std::uint8_t* rom,
     return true;
 }
 
+#include "mf_sax_elevator_art.inc"
+
+bool mf_sax_baked_elevator_frame(MfSkinPack::ResolvedFrame& out, unsigned& scale) {
+    out = {};
+    out.pixels_4bpp = kBakedElevatorPixels;
+    out.width = kBakedElevatorWidth;
+    out.height = kBakedElevatorHeight;
+    out.offset_x = kBakedElevatorOffsetX;
+    out.offset_y = kBakedElevatorOffsetY;
+    out.hide_arm_cannon = true;
+    out.replace_tile_end = 0;
+    scale = kBakedElevatorScale;
+    return true;
+}
+
 bool mf_sax_elevator_pad_pixels(const std::uint8_t* rom, std::size_t rom_size,
                                 std::vector<std::uint8_t>& pixels) {
     // sArmCannonGfx_Elevator_Top (no size header): the ride pad is the

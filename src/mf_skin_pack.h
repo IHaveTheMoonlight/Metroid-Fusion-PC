@@ -133,10 +133,11 @@ bool mf_sax_cartridge_frame(const std::uint8_t* rom, std::size_t rom_size,
 // Samus's front-facing elevator frame (SPOSE_USING_ELEVATOR frame 2): the
 // roaming SA-X's elevator ride draws this in place of the side-facing
 // standing frame the game's SA-X poses give it. The pack form is the
-// binding the SA-X pack carries for that Samus frame (its art includes
-// the pad under the feet); the cartridge form is the same frame built
-// from the ROM (body only: the game's elevator pad sprite supplies the
-// pad). Offsets are relative to the sprite origin, which the elevator
+// binding the SA-X pack carries for that Samus frame; the baked form is
+// the same frame from the author's sprite pack (mf_sax_elevator_art.inc),
+// used when no SA-X pack provides it. Neither carries the pad (in game
+// it rides in Samus's arm-cannon slot); mf_skin composites it under the
+// feet. Offsets are relative to the sprite origin, which the elevator
 // frame shares with the standing frames it replaces.
 bool mf_sax_pack_elevator_frame(const MfSkinPack& pack,
                                 MfSkinPack::ResolvedFrame& out);
@@ -144,6 +145,11 @@ bool mf_sax_pack_has_elevator_frame(const MfSkinPack& pack);
 bool mf_sax_cartridge_elevator_frame(const std::uint8_t* rom,
                                      std::size_t rom_size,
                                      MfSkinPack::ResolvedFrame& out);
+// The front-facing elevator frame baked in from the author's sprite
+// pack (src/mf_sax_elevator_art.inc), for SA-X rides when the installed
+// SA-X pack has no elevator frame of its own. `scale` receives the
+// art's pixels per GBA pixel.
+bool mf_sax_baked_elevator_frame(MfSkinPack::ResolvedFrame& out, unsigned& scale);
 // The elevator pad's native 32x8 pixels (4bpp, stride 16), from the
 // arm-cannon elevator graphics the game draws Samus's ride pad with.
 bool mf_sax_elevator_pad_pixels(const std::uint8_t* rom, std::size_t rom_size,

@@ -237,6 +237,10 @@ gba::ObjFullSpriteOverride resolve_local_full_sprite(const gba::GbaBus& bus,
         out.vflip = rf.vflip;
         hide_arm_cannon = mf_skin_hides_cannon(rf.hide_arm_cannon, rf.armed_cannon,
                                                bus.iwram_ptr());
+        // During her own elevator ride the arm-cannon layer is the pad,
+        // not a cannon: never blank it for a pack frame.
+        if (bus.iwram_ptr()[0x1245] == 23)  // gSamusData.pose == SPOSE_USING_ELEVATOR
+            hide_arm_cannon = false;
         if (bus.iwram_ptr()[0x12e4]) {  // gSamusEcho.active
             auto copy = out;
             if (match_body_oam(bus, oam_off, next_slot, copy, next_slot)) echo = copy;
@@ -389,11 +393,36 @@ bool sax_composite_pad(const gba::GbaBus& bus, const MfSkinPack::ResolvedFrame& 
                                                 : ((dst & 0xF0) | c));
             }
         const int pad_x = -16 * iscale - nx0, pad_y = -1 * iscale - ny0;
+        // Remap pad colours by nearest match from the Fusion suit row
+        // (the palette the pad tiles were drawn for) into the SA-X suit
+        // bank: indices 1-2 are black/orange there and would swallow
+        // most of the pad against the dark shaft.
+        std::uint8_t pad_map[16];
+        for (unsigned n = 0; n < 16; ++n) pad_map[n] = static_cast<std::uint8_t>(n);
+        if (bus.rom_ptr() && bus.rom_size() >= 0x28dddc + 32) {
+            const Byte* from = bus.rom_ptr() + 0x28dd7c;  // Fusion suit row 0
+            const Byte* to = bus.rom_ptr() + 0x28dddc;    // SA-X suit bank
+            auto chan = [](const Byte* bank, unsigned i, unsigned shift) {
+                return static_cast<int>(((bank[i * 2] | (bank[i * 2 + 1] << 8)) >> shift) & 31);
+            };
+            for (unsigned n = 1; n < 16; ++n) {
+                const int r = chan(from, n, 0), g = chan(from, n, 5), b = chan(from, n, 10);
+                int best = 1, best_d = 0x7fffffff;
+                for (unsigned m = 1; m < 16; ++m) {
+                    const int dr = chan(to, m, 0) - r, dg = chan(to, m, 5) - g,
+                              db = chan(to, m, 10) - b;
+                    const int d = dr * dr + dg * dg + db * db;
+                    if (d < best_d) { best_d = d; best = static_cast<int>(m); }
+                }
+                pad_map[n] = static_cast<std::uint8_t>(best);
+            }
+        }
         for (int py = 0; py < 8; ++py)
             for (int px = 0; px < 32; ++px) {
                 const Byte b = pad[py * 16 + px / 2];
-                const unsigned c = (px & 1) ? (b >> 4) : (b & 15);
+                unsigned c = (px & 1) ? (b >> 4) : (b & 15);
                 if (!c) continue;
+                c = pad_map[c];
                 for (int dy = 0; dy < iscale; ++dy)
                     for (int dx = 0; dx < iscale; ++dx) {
                         const int x = pad_x + px * iscale + dx;
@@ -455,15 +484,16 @@ bool sax_full_sprite(const gba::GbaBus& bus, const Byte* obj_pal, unsigned scale
     if (riding) {
         // Front-facing elevator frame instead of the side-facing standing
         // frame the game's SA-X pose is showing: the SA-X pack's own
-        // elevator art when it has it, else the cartridge Samus frame.
-        // The pad is composited under the feet below (neither art carries
-        // it) and the game's pad sprite is hidden for the ride (mf_sax).
-        // The OAM matched (and hidden) is still the SA-X's own, so the
-        // anchor and slot range come from that list. Colours stay the
-        // vanilla SA-X suit's either way (below).
+        // elevator art when it has it, else the frame baked in from the
+        // author's sprite pack (mf_sax_baked_elevator_frame) — never the
+        // cartridge Samus sprite. The pad is composited under the feet
+        // below (neither art carries it) and the game's pad sprite is
+        // hidden for the ride (mf_sax). The OAM matched (and hidden) is
+        // still the SA-X's own, so the anchor and slot range come from
+        // that list. Colours stay the vanilla SA-X suit's either way.
         if (pack.has_frames() && mf_sax_pack_elevator_frame(pack, rf))
             k = pack.scale();
-        else if (!mf_sax_cartridge_elevator_frame(bus.rom_ptr(), bus.rom_size(), rf))
+        else if (!mf_sax_baked_elevator_frame(rf, k))
             return false;
         if (!match_body_oam(bus, oam, 0, out, next_slot, 0x1000u, 0x03ffu) &&
             (!prev_oam ||
