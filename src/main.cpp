@@ -25,51 +25,6 @@
 #include "multiplayer_launch.h"
 #include "gba_netplay_build_identity.h"
 namespace gbarecomp_seam { void mf_download_peer_skins(); }
-#include <algorithm>
-#include <ctime>
-#if defined(_WIN32)
-#include <windows.h>
-#else
-#include <unistd.h>
-#endif
-namespace {
-// Spawns a detached copy of this EXE (local co-op player windows).
-bool mf_spawn_detached(const std::vector<std::string>& argv) {
-    if (argv.empty()) return false;
-#if defined(_WIN32)
-    std::string cmd;
-    for (const auto& a : argv) {
-        if (!cmd.empty()) cmd += ' ';
-        cmd += '"';
-        for (char ch : a) {
-            if (ch == '"') cmd += '\\';
-            cmd += ch;
-        }
-        cmd += '"';
-    }
-    STARTUPINFOA si{};
-    PROCESS_INFORMATION pi{};
-    si.cb = sizeof(si);
-    if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0,
-                        nullptr, nullptr, &si, &pi))
-        return false;
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return true;
-#else
-    const pid_t pid = fork();
-    if (pid < 0) return false;
-    if (pid == 0) {
-        std::vector<char*> cargv;
-        for (auto& a : argv) cargv.push_back(a.data());
-        cargv.push_back(nullptr);
-        execv(cargv[0], cargv.data());
-        _exit(127);
-    }
-    return true;
-#endif
-}
-}  // namespace
 #endif
 int game_launcher_preboot(std::vector<std::string>&, const gbarecomp::RunOptions&);
 #if defined(MF_DEV_TOOLS)
@@ -224,9 +179,6 @@ int main(int argc, char** argv) {
     options.launcher_save_path = "saves/metroid_fusion_usa.sav";
     std::vector<std::string> args(argv, argv + argc);
 #if defined(GBAGAME_NETPLAY)
-    bool local_coop = false;
-    unsigned local_port = 0;
-    std::uint32_t local_session = 0;
     // Two-player co-op sessions. The launcher supplies the room's relay
     // endpoint and seat; direct --netplay-* arguments remain available for
     // diagnostics and LAN testing.
@@ -234,41 +186,6 @@ int main(int argc, char** argv) {
         "metroid-fusion-usa", GBARECOMP_NETPLAY_BUILD_ID,
         "a56ce3d7f8f3f4f4d0468d421fff5dd3ee3aec99a58244377e43aae769dc3fe8");
     mf_configure_coop(*options.netplay);
-    // Local co-op (Extras toggle): host a loopback session and spawn the
-    // player-2 window below. Skipped when a seat was given directly (the
-    // spawned peer window itself, or manual LAN/diagnostic launches).
-    {
-        const bool has_seat = std::any_of(
-            args.begin(), args.end(), [](const std::string& a) {
-                return a == "--netplay-seat" || a.rfind("--netplay-seat=", 0) == 0;
-            });
-        if (!has_seat &&
-            mf_extras_cheat_read(
-                (executable.parent_path() / "config.ini").string().c_str(),
-                "local_coop")) {
-            local_coop = true;
-#if defined(_WIN32)
-            const auto pid = static_cast<unsigned>(GetCurrentProcessId());
-#else
-            const auto pid = static_cast<unsigned>(getpid());
-#endif
-            local_port = 21000u + (pid % 15000u) * 2u;
-            local_session =
-                (pid * 2654435761u) ^ static_cast<std::uint32_t>(std::time(nullptr));
-            if (!local_session) local_session = 1;
-            auto add = [&](const char* key, const std::string& value) {
-                args.emplace_back(key);
-                args.emplace_back(value);
-            };
-            add("--netplay-bind", "127.0.0.1:" + std::to_string(local_port));
-            add("--netplay-peer", "127.0.0.1:" + std::to_string(local_port + 1));
-            add("--netplay-seat", "0");
-            add("--netplay-session", std::to_string(local_session));
-            add("--netplay-slots", "2");
-            std::fprintf(stderr, "[mf] local co-op: hosting on 127.0.0.1:%u (session %u)\n",
-                         local_port, local_session);
-        }
-    }
     try {
         gbarecomp::parse_gba_netplay_arguments(args, *options.netplay);
     } catch (const std::exception& e) {
@@ -308,20 +225,6 @@ int main(int argc, char** argv) {
     if (options.netplay->launcher_session) {
         options.netplay->pump_lobby = {};
         gbarecomp_seam::mf_download_peer_skins();
-    }
-    if (local_coop) {
-        std::vector<std::string> child = {
-            executable.string(), "--window", "--save", "saves/local_coop_p2.sav",
-            "--netplay-bind", "127.0.0.1:" + std::to_string(local_port + 1),
-            "--netplay-peer", "127.0.0.1:" + std::to_string(local_port),
-            "--netplay-seat", "1",
-            "--netplay-session", std::to_string(local_session),
-            "--netplay-slots", "2",
-        };
-        if (mf_spawn_detached(child))
-            std::fprintf(stderr, "[mf] local co-op: player 2 window spawned\n");
-        else
-            std::fprintf(stderr, "[mf] local co-op: failed to spawn player 2 window\n");
     }
 #endif
     if (player_launch) {
