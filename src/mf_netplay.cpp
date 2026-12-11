@@ -505,6 +505,8 @@ struct State {
     bool local_coop_spawned = false;  // peer window already spawned for it
     unsigned local_port = 0;
     uint32_t local_session = 0;
+    std::string local_rom_path;   // host's selected ROM (pinned for the peer)
+    std::string local_bios_path;  // host's selected BIOS (pinned for the peer)
     bool local_ready = false;
     bool auto_ready_sent = false;
     bool launch_pending = false;
@@ -1276,7 +1278,19 @@ bool spawn_local_coop_peer(unsigned port, std::uint32_t session) {
         "--netplay-seat", "1",
         "--netplay-session", std::to_string(session),
         "--netplay-slots", "2",
+        // Pin the peer to the host's exact files/options so the startup
+        // identities match (the caches beside the EXE may resolve a
+        // different ROM/BIOS than the launcher selection).
+        "--netplay-game-options", std::to_string(g.host_game_options & 7u),
     };
+    if (!g.local_rom_path.empty()) {
+        argv.push_back("--rom");
+        argv.push_back(g.local_rom_path);
+    }
+    if (!g.local_bios_path.empty()) {
+        argv.push_back("--bios");
+        argv.push_back(g.local_bios_path);
+    }
 #if defined(_WIN32)
     std::string cmd;
     for (const auto& a : argv) {
@@ -1311,8 +1325,10 @@ bool spawn_local_coop_peer(unsigned port, std::uint32_t session) {
 #endif
 }
 
-int cb_start_local_coop(void*) {
+int cb_start_local_coop(void*, const char* rom_path, const char* bios_path) {
     g.local_coop = true;
+    g.local_rom_path = rom_path ? rom_path : "";
+    g.local_bios_path = bios_path ? bios_path : "";
     return 1;
 }
 
