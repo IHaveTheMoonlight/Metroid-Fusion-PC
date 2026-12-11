@@ -1325,10 +1325,14 @@ bool spawn_local_coop_peer(unsigned port, std::uint32_t session) {
     // The peer redirects its own streams via MF_LOCAL_COOP_PEER_LOG.
     std::vector<char> env_block;
     if (LPSTR env = GetEnvironmentStringsA()) {
-        const std::string extra =
-            "MF_LOCAL_COOP_PEER_LOG=" + log_path + '\0';
-        for (const char* p = env; *p; ++p) env_block.push_back(*p);
-        env_block.push_back('\0');
+        // Copy every string in the block (each NUL-terminated, block
+        // closed by an extra NUL), then append ours before the closer.
+        for (const char* p = env; *p;) {
+            const size_t len = std::strlen(p) + 1;
+            env_block.insert(env_block.end(), p, p + len);
+            p += len;
+        }
+        const std::string extra = "MF_LOCAL_COOP_PEER_LOG=" + log_path;
         env_block.insert(env_block.end(), extra.begin(), extra.end());
         env_block.push_back('\0');
         env_block.push_back('\0');
