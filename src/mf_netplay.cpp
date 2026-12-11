@@ -1290,6 +1290,9 @@ bool spawn_local_coop_peer(unsigned port, std::uint32_t session) {
         "--netplay-seat", "1",
         "--netplay-session", std::to_string(session),
         "--netplay-slots", "2",
+        // Match-parameter parity: the handshake identity includes the
+        // input delay, so the peer must use the host's fill_launch value.
+        "--netplay-delay", "2",
         // Pin the peer to the host's exact files/options so the startup
         // identities match (the caches beside the EXE may resolve a
         // different ROM/BIOS than the launcher selection). Local co-op
