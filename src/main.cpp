@@ -17,6 +17,8 @@
 #include "mf_replay.h"
 #include "recomp_runtime_ui.h"
 #include "mf_tracker.h"
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -32,6 +34,13 @@ int mf_dev_tcp_command(const char*, void (*)(void*, const char*, std::size_t), v
 #endif
 void game_write_launcher_setting(const char*, const char*, const char*);
 int main(int argc, char** argv) {
+    // Spawned local co-op peer: capture our own output to the log file
+    // the host pointed us at (the host cannot redirect a GUI child's
+    // std handles reliably).
+    if (const char* coop_log = std::getenv("MF_LOCAL_COOP_PEER_LOG")) {
+        std::freopen(coop_log, "w", stdout);
+        std::freopen(coop_log, "a", stderr);
+    }
     std::error_code skin_path_error;
     const auto executable = std::filesystem::absolute(argv[0], skin_path_error);
     if (!skin_path_error) {

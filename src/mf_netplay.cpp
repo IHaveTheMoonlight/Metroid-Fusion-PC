@@ -1320,22 +1320,26 @@ bool spawn_local_coop_peer(unsigned port, std::uint32_t session) {
         }
         cmd += '"';
     }
-    HANDLE hlog = CreateFileA(log_path.c_str(), GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    // No STARTF_USESTDHANDLES: a GUI parent's std handles are typically
+    // NULL, and passing those through can kill the child at startup.
+    // The peer redirects its own streams via MF_LOCAL_COOP_PEER_LOG.
+    std::vector<char> env_block;
+    if (LPSTR env = GetEnvironmentStringsA()) {
+        const std::string extra =
+            "MF_LOCAL_COOP_PEER_LOG=" + log_path + '\0';
+        for (const char* p = env; *p; ++p) env_block.push_back(*p);
+        env_block.push_back('\0');
+        env_block.insert(env_block.end(), extra.begin(), extra.end());
+        env_block.push_back('\0');
+        env_block.push_back('\0');
+        FreeEnvironmentStringsA(env);
+    }
     STARTUPINFOA si{};
     PROCESS_INFORMATION pi{};
     si.cb = sizeof(si);
-    if (hlog != INVALID_HANDLE_VALUE) {
-        si.dwFlags |= STARTF_USESTDHANDLES;
-        si.hStdOutput = hlog;
-        si.hStdError = hlog;
-        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    }
-    const bool ok = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr,
-                                   hlog != INVALID_HANDLE_VALUE, 0,
-                                   nullptr, exe_dir.string().c_str(), &si, &pi) != 0;
-    if (hlog != INVALID_HANDLE_VALUE) CloseHandle(hlog);
+    const bool ok = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0,
+                                   env_block.empty() ? nullptr : env_block.data(),
+                                   exe_dir.string().c_str(), &si, &pi) != 0;
     if (!ok) return false;
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
@@ -1344,10 +1348,7 @@ bool spawn_local_coop_peer(unsigned port, std::uint32_t session) {
     const pid_t pid = fork();
     if (pid < 0) return false;
     if (pid == 0) {
-        if (std::FILE* log = std::fopen(log_path.c_str(), "w")) {
-            dup2(fileno(log), fileno(stdout));
-            dup2(fileno(log), fileno(stderr));
-        }
+        setenv("MF_LOCAL_COOP_PEER_LOG", log_path.c_str(), 1);
         std::vector<char*> cargv;
         for (auto& a : argv) cargv.push_back(a.data());
         cargv.push_back(nullptr);
