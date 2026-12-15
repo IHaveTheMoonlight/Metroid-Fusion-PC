@@ -171,8 +171,44 @@ bool match_body_oam(const gba::GbaBus& bus, unsigned oam_off, unsigned first_slo
     for (unsigned slot = first_slot; slot + count <= 128; ++slot) {
         const Byte* obj = bus.oam_ptr() + slot * 8;
         const Byte* part = frame + 2;
-        const int ax = signed_9bit(read16(obj + 2) - read16(part + 2));
-        const int ay = signed_8bit_hw_y(read16(obj) - read16(part));
+        int ax = signed_9bit(read16(obj + 2) - read16(part + 2));
+        int ay = signed_8bit_hw_y(read16(obj) - read16(part));
+        // In widescreen/zoom margins the PPU reads OAM X 256+ as right-margin
+        // columns (g_ws_obj_x_provider); unwrap the anchor the same way, or a
+        // body past native X 256 lands at -256 and vanishes.
+        if (gba::g_ws_obj_x_provider) {
+            int wide_x = 0;
+            if (gba::g_ws_obj_x_provider(static_cast<int>(read16(obj + 2) & 511u), &wide_x))
+                ax = wide_x - signed_9bit(read16(part + 2));
+        }
+        // Vertical (and horizontal) true-position unwrap: the zoom hooks
+        // record each sprite's real screen anchor, so a body whose feet
+        // are past the native bottom (Y >= 192 in the zoomed bottom
+        // margin) is not wrapped to the top by the 8-bit guess above.
+        // That wrap cut the full sprite off at 1.25x zoom.
+        bool world_provided = false;
+        if (gba::g_ws_obj_world_xy_provider) {
+            int wx = 0, wy = 0;
+            if (gba::g_ws_obj_world_xy_provider(
+                    static_cast<int>(slot), static_cast<int>(read16(obj + 2) & 511u),
+                    static_cast<int>(read16(obj) & 255u), &wx, &wy)) {
+                world_provided = true;
+                ax = wx - signed_9bit(read16(part + 2));
+                const int praw = static_cast<int>(read16(part) & 255u);
+                const int pdy = praw >= 128 ? praw - 256 : praw;
+                ay = wy - pdy;
+            }
+        }
+        // Fallback X unwrap for the expanded view: a body in the right
+        // margin (true X 256..383) reads back as a negative 9-bit value;
+        // anything below -128 can only be that case (a body that far left
+        // would have no visible parts), so fold it back by one wrap.
+        // Without this the full sprite vanishes/blips at the right edge
+        // whenever the anchor provider misses a frame.
+        if (!world_provided) {
+            while (ax < -128) ax += 512;
+            while (ax >= 384) ax -= 512;
+        }
         unsigned i = 0;
         for (; i < count; ++i) {
             const Byte* e = obj + i * 8;
@@ -301,6 +337,20 @@ constexpr unsigned sax_data_offset = 0x1458;
 constexpr unsigned sax_palette_offset = 0x4d90;
 // The Samus-layout SA-X suit bank: the colours Samus-format art is drawn in.
 constexpr unsigned sax_suit_bank = 0x28dddc;
+// sSamusPal_Speedboost0/1_BothRows: Samus's Speed Booster colour cycle.
+constexpr unsigned sax_boost_bank0 = 0x28de9c;
+constexpr unsigned sax_boost_bank1 = 0x28debc;
+// gSaXData pose SA_X_POSE_MID_AIR: the SA-X's screw-attack spin.
+constexpr Byte sax_pose_screw_attack = 5;
+// sSaXPalette_MidAir: the SA-X's 4 screw-attack rows (plain, bright, plain,
+// dark), indexed like its own sprite's palette (sSaXPalette_Default).
+constexpr unsigned sax_screw_palette = 0x2b4368;
+// For each SA-X suit bank index (Samus-format art), the SA-X sprite index
+// of the same colour, so the screw rows can colour Samus-format art.
+constexpr Byte sax_suit_to_sax_index[16] = {14, 1, 8, 9, 10, 1, 2, 11, 6, 5, 7, 3, 12, 13, 4, 15};
+// For each index of Samus's screw-attack frames (drawn for her screw
+// colours: white, yellows, pale greens, cyans), the SA-X screw index to use.
+constexpr Byte sax_screw_index[16] = {0, 2, 8, 9, 11, 10, 3, 13, 5, 1, 1, 1, 1, 1, 1, 1};
 
 bool g_sax_enabled = false;
 bool g_sax_cartridge_look = false;
@@ -472,6 +522,11 @@ bool sax_full_sprite(const gba::GbaBus& bus, const Byte* obj_pal, unsigned scale
     // because the game's SA-X has no front-facing elevator frame at all.
     const bool riding = mf_sax_elevator_riding();
     if (!pack.has_frames() && !g_sax_cartridge_look && !riding) return false;
+    // Its Speed Booster / shinespark: the booster colours, and during a
+    // shinespark Samus's spark frame in place of the game's held pose.
+    MfSaxBoostView boost{};
+    const bool boost_on = !riding && mf_sax_boost_view(&boost);
+    const bool forced = boost_on && boost.frame_oam != 0;
     MfSkinPack::ResolvedFrame rf{};
     unsigned next_slot = 0;
     unsigned k = 1;   // the art's pixels per GBA pixel
@@ -502,11 +557,38 @@ bool sax_full_sprite(const gba::GbaBus& bus, const Byte* obj_pal, unsigned scale
         prev_oam = oam;
         prev_gfx = gfx;
         prev_armed = armed;
+    } else if (forced) {
+        // The pack's binding for that Samus frame, else the cartridge one.
+        // The SA-X holds a standing pose meanwhile (mf_sax), so its OAM gives
+        // the anchor and the slots to hide, as for the elevator ride.
+        if (pack.has_frames() &&
+            pack.find_frame(boost.frame_oam, rf, boost.frame_body, boost.frame_legs, false))
+            k = pack.scale();
+        else if (mf_sax_cartridge_samus_frame(bus.rom_ptr(), bus.rom_size(), boost.frame_oam,
+                                              boost.frame_body, boost.frame_legs, rf))
+            k = 1;
+        else
+            return false;
+        if (!match_body_oam(bus, oam, 0, out, next_slot, 0x1000u, 0x03ffu) &&
+            (!prev_oam ||
+             !match_body_oam(bus, prev_oam, 0, out, next_slot, 0x1000u, 0x03ffu)))
+            return false;
+        prev_oam = oam;
+        prev_gfx = gfx;
+        prev_armed = armed;
     } else if (try_frame(oam, gfx, armed)) {
         prev_oam = oam;
         prev_gfx = gfx;
         prev_armed = armed;
     } else if (!prev_oam || prev_oam == oam || !try_frame(prev_oam, prev_gfx, prev_armed)) {
+        static unsigned miss_oam = 0, miss_gfx = 0;
+        static const bool trace = std::getenv("MF_SKIN_TRACE") != nullptr;
+        if (trace && (oam != miss_oam || gfx != miss_gfx)) {
+            std::fprintf(stderr, "[skin-trace] sax frame miss oam=0x%x gfx=0x%x armed=%d\n",
+                         oam, gfx, armed ? 1 : 0);
+            miss_oam = oam;
+            miss_gfx = gfx;
+        }
         return false;
     }
     // Row 5 is the hit flash (the roaming SA-X can be shot): the same art in
@@ -540,14 +622,40 @@ bool sax_full_sprite(const gba::GbaBus& bus, const Byte* obj_pal, unsigned scale
         std::copy_n(obj_pal + bank * 32, 32, colours);
         return true;
     }
-    // During the ride the colours are the vanilla SA-X suit's, whatever
-    // pack colours the front-facing art came with.
-    const Byte* suit = riding ? nullptr : pack.find(MfSkinPack::palette_key | sax_suit_bank);
-    if (!suit) {
-        if (bus.rom_size() < sax_suit_bank + 32) return false;
-        suit = bus.rom_ptr() + sax_suit_bank;
-    }
     const Byte* live = obj_pal + bank * 32;
+    // Screw Attack: the game is cycling the SA-X's green screw colours
+    // through its palette row (already faded). The art is Samus's
+    // screw-attack frame, drawn for her screw colours, so each of those
+    // indices takes the matching SA-X screw colour.
+    if (!riding && !forced && sax[1] == sax_pose_screw_attack) {
+        for (unsigned i = 0; i < 16; ++i) {
+            colours[i * 2] = live[sax_screw_index[i] * 2];
+            colours[i * 2 + 1] = live[sax_screw_index[i] * 2 + 1];
+        }
+        return true;
+    }
+    // During the ride the colours are the vanilla SA-X suit's, whatever
+    // pack colours the front-facing art came with. While its Speed Booster
+    // is on they are the SA-X's green screw-attack glow, alternating
+    // between its plain and bright rows as Samus's booster colours do
+    // (the pack's own booster colours when it has them).
+    const bool glow = boost_on && boost.glow;
+    const unsigned colour_bank =
+        glow ? (boost.palette_phase ? sax_boost_bank1 : sax_boost_bank0) : sax_suit_bank;
+    const Byte* suit = riding ? nullptr : pack.find(MfSkinPack::palette_key | colour_bank);
+    Byte green[32];
+    if (!suit && glow && bus.rom_size() >= sax_screw_palette + 64) {
+        const Byte* row = bus.rom_ptr() + sax_screw_palette + (boost.palette_phase ? 0 : 32);
+        for (unsigned i = 0; i < 16; ++i) {
+            green[i * 2] = row[sax_suit_to_sax_index[i] * 2];
+            green[i * 2 + 1] = row[sax_suit_to_sax_index[i] * 2 + 1];
+        }
+        suit = green;
+    }
+    if (!suit) {
+        if (bus.rom_size() < colour_bank + 32) return false;
+        suit = bus.rom_ptr() + colour_bank;
+    }
     const Byte* unfaded = ram + sax_palette_offset;
     if (std::memcmp(unfaded, live, 32) == 0 ||
         !mf_fade_palette_like(unfaded, live, suit, colours))
@@ -595,6 +703,16 @@ void add_sax(gba::ObjPresentationView& view, const gba::GbaBus& bus, const Byte*
     view.hires_scale = scale;
     sax.palette_bank = static_cast<std::uint8_t>(bank);
     view.extra_sprite = sax;
+    // Speed Booster echo: the same frame at an earlier position, behind it.
+    MfSaxBoostView boost{};
+    if (mf_sax_boost_view(&boost) && boost.echo) {
+        gba::ObjFullSpriteOverride echo = sax;
+        echo.anchor_x = static_cast<std::int16_t>(sax.anchor_x + boost.echo_dx);
+        echo.anchor_y = static_cast<std::int16_t>(sax.anchor_y + boost.echo_dy);
+        echo.key = static_cast<std::uint16_t>((sax.key & 0xff00u) |
+                                              std::min(0xffu, unsigned(sax.hide_oam_end)));
+        view.extra_echo_sprite = echo;
+    }
 }
 
 gba::ObjPresentationView samus_only_view(const Byte* vram, const Byte* pal);

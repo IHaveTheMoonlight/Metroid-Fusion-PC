@@ -1962,7 +1962,13 @@ void coop_session_init(std::uint32_t game_options, unsigned local_seat) {
     g_coop_options = game_options;
     g_coop_local_seat = local_seat;
     g_local_coop_active = gbarecomp_seam::mf_local_coop_active();
-    g_pickup_alerts_enabled = mf_coop_pickup_alerts_enabled();
+    // Online lobbies agree pickup alerts as a host-controlled match option
+    // (on by default); local co-op has no lobby and follows the launcher's
+    // Q.O.L/Extras switch instead.
+    g_pickup_alerts_enabled =
+        (game_options & MF_COOP_OPT_LOBBY_LAUNCH) != 0
+            ? (game_options & MF_COOP_OPT_PICKUP_ALERTS) != 0
+            : mf_coop_pickup_alerts_enabled();
     reset_pickup_alerts();
     mf_music_reload();
     mf_music_netplay_begin(&coop_music_playback_active);

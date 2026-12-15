@@ -1030,6 +1030,13 @@ int main() {
         };
         CHECK(red_dom(entry(9)));   // bright dome red
         CHECK(red_dom(entry(10)));  // dark dome red
+        // Cheek/outline tones are red-dominant too (they read blue-grey
+        // at icon size if left as-is).
+        for (int idx : {13, 15}) {
+            const uint16_t c = entry(idx);
+            const int r = (c >> 10) & 31, g = (c >> 5) & 31, b = c & 31;
+            CHECK(r > g && r > b);
+        }
         const uint16_t visor = entry(11);
         CHECK(((visor >> 5) & 31) > ((visor >> 10) & 31) &&
               ((visor >> 5) & 31) > (visor & 31));  // visor stays green

@@ -1,5 +1,5 @@
 diff --git a/src/common/backends/imgui/launcher_imgui.cpp b/src/common/backends/imgui/launcher_imgui.cpp
-index b041502..cb68cb0 100644
+index b041502..eed9446 100644
 --- a/src/common/backends/imgui/launcher_imgui.cpp
 +++ b/src/common/backends/imgui/launcher_imgui.cpp
 @@ -28,6 +28,17 @@
@@ -3614,7 +3614,7 @@ index b041502..cb68cb0 100644
  void draw_restore_defaults_modal(LauncherModel* m) {
      if (m->defaults_modal_open) ImGui::OpenPopup("Restore default settings?");
      ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-@@ -13042,18 +15569,3538 @@ void draw_restore_defaults_modal(LauncherModel* m) {
+@@ -13042,18 +15569,3548 @@ void draw_restore_defaults_modal(LauncherModel* m) {
      }
  }
  
@@ -6804,6 +6804,11 @@ index b041502..cb68cb0 100644
 +                                             const uint32_t cur_o = np->lobby_game_options_get(np->ctx);
 +                                             np->lobby_game_options_set(np->ctx, cur_o ^ 4u);
 +                                         }, nullptr));
++                opts.push_back(st_choice("Pickup alerts", (gopts & 8u) ? "On" : "Off",
++                                         [np](int) {
++                                             const uint32_t cur_o = np->lobby_game_options_get(np->ctx);
++                                             np->lobby_game_options_set(np->ctx, cur_o ^ 8u);
++                                         }, nullptr));
 +            }
 +            opts.push_back(st_action_opt("Create lobby", nullptr, [m] { st_np_create(m); }, nullptr));
 +        } else {
@@ -6857,6 +6862,10 @@ index b041502..cb68cb0 100644
 +        } else if (has_game_opts && L.info == 5) {
 +            text = "Instant pickups (Off by default): item and event banners no longer "
 +                   "freeze Samus for anyone in the match; jingles still play.";
++        } else if (has_game_opts && L.info == 6) {
++            text = "Pickup alerts (On by default): shows a banner on screen when a "
++                   "teammate picks up an item, upgrade, tank, security lock or map. "
++                   "Turn off to hide the banners for everyone in the match.";
 +        } else {
 +            text = host
 +                ? (s_st_np_private
@@ -7065,6 +7074,7 @@ index b041502..cb68cb0 100644
 +                if (gopts & 1u) add_tag("Healthlink");
 +                if (gopts & 2u) add_tag("Deathlink");
 +                if (gopts & 4u) add_tag("Instant pickups");
++                if (gopts & 8u) add_tag("Pickup alerts");
 +                if (!tags.empty()) text += "\nOptions: " + tags;
 +            }
 +        }
@@ -7154,7 +7164,7 @@ index b041502..cb68cb0 100644
      ImGui::PopStyleColor();
  
      /* The lobby room is a full-screen view keyed to seat state: seated in a
-@@ -13077,13 +19124,41 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13077,13 +19134,41 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
          }
      }
  
@@ -7201,7 +7211,7 @@ index b041502..cb68cb0 100644
      // Header brand mark. Drawn only when the profile ships one: a profile can
      // opt out (empty brand, e.g. N64 which leads with its wordmark), in which
      // case g_brand never loads and the title block starts flush-left with no
-@@ -13091,7 +19166,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13091,7 +19176,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
      // console that ships its OWN (typically wide) wordmark (SystemProfile.brand
      // — the NES pill, the Genesis logo) draws it larger, sized to a target
      // HEIGHT with proportional width so the logo reads clearly.
@@ -7210,7 +7220,7 @@ index b041502..cb68cb0 100644
          const SystemProfile* hprof = (const SystemProfile*)m->profile;
          const bool own_brand = hprof && hprof->brand && hprof->brand[0];
          float brand_w = 44.0f, brand_h = 33.0f;
-@@ -13100,10 +19175,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13100,10 +19185,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
              brand_w = brand_h * (float)g_brand.w / (float)g_brand.h;   // preserve aspect
              if (brand_w > 130.0f) brand_w = 130.0f;                    // sane upper bound
          }
@@ -7222,7 +7232,7 @@ index b041502..cb68cb0 100644
          float fit_h = px(brand_h);
          if (g_brand.h > 0) {
              float s = (px(brand_w) / g_brand.w < px(brand_h) / g_brand.h)
-@@ -13115,18 +19187,83 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13115,18 +19197,83 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
          ImGui::SetCursorPosY(hdr_top);
      }
      ImGui::BeginGroup();
@@ -7318,7 +7328,7 @@ index b041502..cb68cb0 100644
          }
      ImGui::EndGroup();
      {   // right-aligned top-level navigation
-@@ -13139,8 +19276,34 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13139,8 +19286,34 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
              const int count = 1 + (m->mods ? 1 : 0) +
                                (m->has_assist_tools ? 1 : 0) +
                                ((m->credits_text && m->credits_text[0]) ? 1 : 0);
@@ -7354,7 +7364,7 @@ index b041502..cb68cb0 100644
              ImGui::SetCursorPos(ImVec2(right - total, y));
              if (ImGui::Button(ui_text("Settings"), ImVec2(w, px(34))))
                  launcher_model_set_view(m, LNG_VIEW_SETTINGS);
-@@ -13151,7 +19314,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13151,7 +19324,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
              }
              if (m->has_assist_tools) {
                  ImGui::SameLine(0, gap);
@@ -7363,7 +7373,7 @@ index b041502..cb68cb0 100644
                      launcher_model_set_view(m, LNG_VIEW_ASSIST_TOOLS);
              }
              if (m->credits_text && m->credits_text[0]) {
-@@ -13211,17 +19374,27 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13211,17 +19384,27 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
          ImVec2 u = ImGui::GetCursorScreenPos();
          float fw = ImGui::GetContentRegionAvail().x;
          ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -7392,7 +7402,7 @@ index b041502..cb68cb0 100644
      float body_h = ImGui::GetContentRegionAvail().y - footer_h;
      if (body_h < px(80.0f)) body_h = px(80.0f);
      begin_container("body", ImVec2(0, body_h));
-@@ -13240,22 +19413,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+@@ -13240,22 +19423,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
      end_container();
  
      draw_footer(m, th, footer_h);
@@ -7416,7 +7426,7 @@ index b041502..cb68cb0 100644
      ImGui::End();
      (void)logical_h;
  }
-@@ -13350,7 +19508,7 @@ bool try_capture(LauncherModel* m, const SDL_Event& ev) {
+@@ -13350,7 +19518,7 @@ bool try_capture(LauncherModel* m, const SDL_Event& ev) {
      // axis push (past a dead threshold) commits. PSX only accepts events from
      // the player's selected Input source device.
      if (m->capturing && m->capture_pad) {
@@ -7425,7 +7435,7 @@ index b041502..cb68cb0 100644
              if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
                  const int button = (int)LNG_EVGBTN(ev);
                  uint32_t mask = launcher_input_gamepad_button_mask(
-@@ -13564,7 +19722,7 @@ bool try_capture(LauncherModel* m, const SDL_Event& ev) {
+@@ -13564,7 +19732,7 @@ bool try_capture(LauncherModel* m, const SDL_Event& ev) {
          // the legacy setter — capture_slot is always 0 for them.
          const SystemProfile* prof = (const SystemProfile*)m->profile;
          const bool alt_slots = prof && prof->controller.binds_per_input >= 2;
@@ -7434,7 +7444,7 @@ index b041502..cb68cb0 100644
              launcher_model_set_captured_key(m, (int)LNG_EVSCAN(ev));
          else if (alt_slots && prof->id && !strcmp(prof->id, "n64"))
              launcher_binds_set_field(m, m->cfg_player + 1, m->capture_btn, m->capture_slot,
-@@ -13651,6 +19809,8 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13651,6 +19819,8 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
       * KEY would have to be physically held, and the window would not have
       * focus to receive it. */
      s_pad_nav_armed = false;
@@ -7443,7 +7453,7 @@ index b041502..cb68cb0 100644
  #if defined(__ANDROID__)
      io.ConfigFlags |= ImGuiConfigFlags_IsTouchScreen;
  #endif
-@@ -13677,6 +19837,12 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13677,6 +19847,12 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
  #endif
      g_th = th;
      LNG_ImplSDL_InitForOpenGL(p->window, p->gl);
@@ -7456,7 +7466,7 @@ index b041502..cb68cb0 100644
  #ifdef LNG_GLES2
      ImGui_ImplOpenGL3_Init("#version 100");   // GLES 2 GLSL (host ANGLE backend)
  #else
-@@ -13689,6 +19855,22 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13689,6 +19865,22 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
      g_boxart = launcher_texture_load(
          asset(m->boxart_path && m->boxart_path[0] ? m->boxart_path
                                                    : "assets/img/boxart.tga").c_str());
@@ -7479,7 +7489,7 @@ index b041502..cb68cb0 100644
      // Controller art comes from the active SystemProfile's ControllerSpec —
      // never hardcoded console filenames in this common backend. Conventions:
      // a 32-bit TGA carries real alpha -> the plain alpha-respecting loader;
-@@ -13737,7 +19919,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13737,7 +19929,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
          if (bprof && bprof->wordmark_image && bprof->wordmark_image[0])
              g_wordmark = launcher_texture_load(
                  asset((std::string("assets/img/") + bprof->wordmark_image).c_str()).c_str());
@@ -7494,7 +7504,7 @@ index b041502..cb68cb0 100644
      // Transfer Pak cartridge art (only a console with accessory ports needs
      // it): real GB cart PNGs keyed by cart_kind, empty shell at index 0 (see
      // g_cart / draw_tpak_cart).
-@@ -13773,6 +19962,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13773,6 +19972,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
      launcher_boot_timing_mark("rui:textures_loaded");
  
      std::string font_path = asset("assets/fonts/LatoLatin-Regular.ttf");
@@ -7509,7 +7519,7 @@ index b041502..cb68cb0 100644
      // Optional Japanese subset, merged over the Latin base when present (PMS-J).
      // Games that don't ship it stay Latin-only (fopen in apply_scale fails
      // silently), so this path is inert for every other console.
-@@ -13782,6 +19979,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13782,6 +19989,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
      std::string emoji_font_path =
          asset("assets/fonts/OpenMoji-black-glyf.ttf");
      float applied_scale = 0.0f;
@@ -7517,7 +7527,7 @@ index b041502..cb68cb0 100644
      launcher_debug_init();
      /* The ignore/block list, from beside the executable. Loaded once here
       * rather than lazily on the netplay page: the file is the authority for
-@@ -13838,7 +20036,18 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13838,7 +20046,18 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
                   * motion and would arm this on the very first frame, which is
                   * precisely the case this exists to catch. A button press is
                   * unambiguous; an axis value is not. */
@@ -7536,7 +7546,7 @@ index b041502..cb68cb0 100644
                  break;
              default:
                  break;
-@@ -13849,11 +20058,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13849,11 +20068,14 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
          launcher_platform_refresh_metrics(p);
          /* Also when a never-seen emoji was registered last frame: the atlas
           * is static, so it is rebuilt once here, before NewFrame. */
@@ -7552,7 +7562,7 @@ index b041502..cb68cb0 100644
              if (!first_present_marked)
                  launcher_boot_timing_mark("rui:fonts_built");
          }
-@@ -13960,6 +20172,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13960,6 +20182,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
      launcher_input_shutdown();
      launcher_boot_timing_mark("rui:input_closed");
      launcher_texture_free(&g_boxart);
@@ -7560,7 +7570,7 @@ index b041502..cb68cb0 100644
      launcher_texture_free(&g_pad);
      launcher_texture_free(&g_pad_analog);
      launcher_texture_free(&g_pad_digital);
-@@ -13970,6 +20183,8 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+@@ -13970,6 +20193,8 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
      launcher_texture_free(&g_verdict_none);
      launcher_texture_free(&g_memcard);
      launcher_texture_free(&g_wordmark);
@@ -11995,7 +12005,7 @@ index 16a1a2b..30da23f 100644
      // One battery save per cartridge: the runtime presents EEPROM/flash/SRAM
      // uniformly as a single .sav next to the ROM (or game.toml [save].path).
 diff --git a/src/recomp_launcher.h b/src/recomp_launcher.h
-index e936e9e..03bb70c 100644
+index e936e9e..21c2797 100644
 --- a/src/recomp_launcher.h
 +++ b/src/recomp_launcher.h
 @@ -101,8 +101,19 @@ typedef struct RecompLauncherCNetplayLobby {
@@ -12056,8 +12066,8 @@ index e936e9e..03bb70c 100644
 +     * required to enter). NULL or 0 means public / unknown. */
 +    int (*lobby_is_private)(void* ctx);
 +    /* Optional (append-only): game-defined multiplayer lobby option bitmask
-+     * (bit 0 = Healthlink, bit 1 = Deathlink, bit 2 = Instant pickups).
-+     * NULL = none offered. */
++     * (bit 0 = Healthlink, bit 1 = Deathlink, bit 2 = Instant pickups,
++     * bit 3 = Pickup alerts). NULL = none offered. */
 +    uint32_t (*lobby_game_options_get)(void* ctx);
 +    void (*lobby_game_options_set)(void* ctx, uint32_t options);
 +    /* Optional (append-only): arm a same-machine local co-op launch (a

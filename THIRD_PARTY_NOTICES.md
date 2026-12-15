@@ -39,6 +39,11 @@ The font and image notices retained from recomp-ui are reproduced in
 The Windows release uses shared launcher artwork from recomp-ui. Samus Aran,
 Metroid and related character designs remain Nintendo's intellectual property.
 
+The SA-X sprites built into the game (`assets/sprites/sax_builtin.mfs`, and
+the front-facing elevator frame in `src/mf_sax_elevator_art.inc` taken from
+them) are fan art by **TheMa-X**, included with credit. The SA-X design is
+Nintendo's.
+
 ## Source and license texts
 
 Full license texts and the retained font/image notices are kept in

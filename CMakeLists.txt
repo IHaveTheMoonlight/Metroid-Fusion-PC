@@ -80,6 +80,22 @@ if(WIN32)
     set_source_files_properties(src/app.rc PROPERTIES
         COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/src")
 endif()
+# The SA-X sprite pack built into the EXE (SA-X art by TheMa-X). Linked in as
+# the Windows resource MF_BUILTIN_SAX (src/mf_builtin_pack.cpp); an installed
+# full-body sax.mfs still replaces it. Set to an empty path to build without.
+set(MF_BUILTIN_SAX_PACK "${CMAKE_CURRENT_SOURCE_DIR}/assets/sprites/sax_builtin.mfs"
+    CACHE FILEPATH "SA-X sprite pack built into the EXE")
+if(WIN32 AND MF_BUILTIN_SAX_PACK AND EXISTS "${MF_BUILTIN_SAX_PACK}")
+    file(TO_CMAKE_PATH "${MF_BUILTIN_SAX_PACK}" MF_BUILTIN_SAX_PACK_PATH)
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/mf_builtin_sax.rc.in"
+        "MF_BUILTIN_SAX RCDATA \"${MF_BUILTIN_SAX_PACK_PATH}\"
+")
+    configure_file("${CMAKE_CURRENT_BINARY_DIR}/mf_builtin_sax.rc.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/mf_builtin_sax.rc" COPYONLY)
+    target_sources(MetroidFusionRecomp PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/mf_builtin_sax.rc")
+    set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/mf_builtin_sax.rc" PROPERTIES
+        OBJECT_DEPENDS "${MF_BUILTIN_SAX_PACK}")
+endif()
 # Test-only guest-RAM writes over --tcp. Never enable for release builds.
 option(MF_DEV_TOOLS "Development TCP commands (never ship)" OFF)
 if(MF_DEV_TOOLS)
@@ -98,7 +114,7 @@ if(GBARECOMP_NETPLAY)
 endif()
 
 include("${RECOMP_UI_ROOT}/recomp_ui.cmake")
-add_library(game_launcher_ui STATIC src/game_launcher_boot.cpp src/mf_options.cpp src/mf_netplay.cpp src/mf_update.cpp src/mf_skin_pack.cpp src/mf_text_no_freeze.cpp src/mf_music.cpp src/mf_sound_catalog.cpp src/mf_sound_retail.cpp src/mf_sprites.cpp src/mf_audio_decode.cpp src/stb_vorbis.c)
+add_library(game_launcher_ui STATIC src/game_launcher_boot.cpp src/mf_options.cpp src/mf_netplay.cpp src/mf_update.cpp src/mf_skin_pack.cpp src/mf_builtin_pack.cpp src/mf_text_no_freeze.cpp src/mf_music.cpp src/mf_sound_catalog.cpp src/mf_sound_retail.cpp src/mf_sprites.cpp src/mf_audio_decode.cpp src/stb_vorbis.c)
 target_compile_definitions(game_launcher_ui PRIVATE MF_CUSTOM_NETPLAY=1 RECOMP_UI_HAS_NETPLAY_HOST=1)
 if(WIN32)
     # WinHTTP is part of Windows; no libcurl DLL to ship.

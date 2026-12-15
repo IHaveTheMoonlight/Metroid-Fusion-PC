@@ -204,6 +204,7 @@ The full campaign has not been played through. See
   research metadata (MIT). No decomp implementation is linked.
 - The open-source GBA BIOS replacement follows the VBA-M/Normmatt lineage and is
   distributed as a separate GPLv2 file.
+- SA-X sprites by TheMa-X (the roaming SA-X's built-in sprite pack).
 - The Metroid Fusion game itself is Nintendo's.
 
 See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and the `licenses/`

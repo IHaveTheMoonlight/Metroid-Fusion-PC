@@ -250,6 +250,8 @@ int get_debug_menu() { return read_option("debug_menu") ? 1 : 0; }
 void set_debug_menu(int value) { write_option("debug_menu", value); }
 int get_warp_keeps_progress() { return read_option("warp_keeps_progress") ? 1 : 0; }
 void set_warp_keeps_progress(int value) { write_option("warp_keeps_progress", value); }
+int get_charged_shots() { return read_option("charged_shots") ? 1 : 0; }
+void set_charged_shots(int value) { write_option("charged_shots", value); }
 
 // Difficulty for new files (difficulty 0-2) and the text language (language
 // 0-5, in kLanguageChoices order; mf_language.cpp maps it to the game's).
@@ -533,7 +535,8 @@ RecompLauncherCGameOption kOptions[] = {
         "fusion.coop_pickup_notifications",
         "Co-op pickup alerts",
         "Shows a banner on screen when a teammate picks up an item, upgrade, "
-        "tank, security lock or map in multiplayer. On by default.",
+        "tank, security lock or map in local co-op. On by default. In online "
+        "lobbies the host's Pickup alerts setting decides.",
         get_coop_pickup_alerts,
         set_coop_pickup_alerts,
     },
@@ -635,6 +638,11 @@ const RecompLauncherCGameOption kCheats[] = {
      "save file until you save; a Game Over still goes back to your last "
      "save. Single player only; needs Cheats on.",
      get_warp_keeps_progress, set_warp_keeps_progress},
+    {"fusion.charged_shots", "Every shot charged",
+     "Every beam shot fires as a charged attack, no need to hold B and no "
+     "Charge Beam item needed. Missiles are unchanged. Single player only; "
+     "needs Cheats on.",
+     get_charged_shots, set_charged_shots},
 };
 
 }  // namespace

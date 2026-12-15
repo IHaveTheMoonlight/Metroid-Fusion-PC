@@ -87,6 +87,8 @@ namespace {
 
 // --- Guest layout ---------------------------------------------------------------
 constexpr uint32_t kInGameHandler = 0x0800DD24;
+constexpr uint32_t kSamusCheckShooting = 0x08005C84;  // sets gSamusData.newProjectile
+constexpr uint32_t kChargeShotTrap = 0x08000060;       // header logo data, never executed
 constexpr uint32_t kSamusSetHurtPose = 0x08009790;
 constexpr uint32_t kInGameTimerUpdate = 0x08068660;
 constexpr uint32_t kSamusCheckPlayLowHealthSound = 0x0800C134;
@@ -144,6 +146,8 @@ constexpr uint32_t gEquipment = 0x03001310;
 constexpr uint32_t kCurrentEnergy = gEquipment + 0x0, kMaxEnergy = gEquipment + 0x2;
 constexpr uint32_t kCurrentMissiles = gEquipment + 0x4, kMaxMissiles = gEquipment + 0x6;
 constexpr uint32_t kCurrentPowerBombs = gEquipment + 0x8, kMaxPowerBombs = gEquipment + 0x9;
+constexpr uint32_t kBeamStatus = gEquipment + 0xA;          // BF_CHARGE_BEAM = bit 0
+constexpr uint32_t kNewProjectile = gSamusData + 0x09;      // 1 = beam, 5 = charged beam
 constexpr uint32_t gNonGameplayRam = 0x03001484;
 constexpr uint32_t gColorFading = 0x03004E58;  // type, stage, fadeTimer
 constexpr uint32_t gCurrentArea = 0x0300002C, gCurrentRoom = 0x0300002D;
@@ -179,6 +183,10 @@ MfExtrasOptions g_opts;
 bool g_active = false;  // solo run with the hooks installed
 std::string g_config_path;
 bool g_infinite_health = false, g_infinite_missiles = false, g_infinite_pbs = false;
+bool g_charged_shots = false;
+bool g_charge_ok = false, g_charge_registered = false;
+bool g_charge_active = false;  // re-entry guard for the trap dispatch
+uint32_t g_charge_return = 0;
 bool g_reveal_map = false, g_reveal_items = false, g_reveal_blocks = false;
 bool g_debug_menu = false;
 bool g_warp_keep = false;
@@ -216,6 +224,7 @@ constexpr const char* kRevealItemsKey = "reveal_items";
 constexpr const char* kRevealBlocksKey = "reveal_blocks";
 constexpr const char* kDebugMenuKey = "debug_menu";
 constexpr const char* kWarpKeepKey = "warp_keeps_progress";
+constexpr const char* kChargedShotsKey = "charged_shots";
 // "assist." keys are greyed out by the runtime while Cheats are off.
 constexpr const char* kHealthItem = "assist.mf_infinite_health";
 constexpr const char* kMissilesItem = "assist.mf_infinite_missiles";
@@ -225,6 +234,7 @@ constexpr const char* kRevealItemsItem = "assist.mf_reveal_items";
 constexpr const char* kRevealBlocksItem = "assist.mf_reveal_blocks";
 constexpr const char* kDebugMenuItem = "assist.mf_debug_menu";
 constexpr const char* kWarpKeepItem = "assist.mf_warp_keeps_progress";
+constexpr const char* kChargedShotsItem = "assist.mf_charged_shots";
 
 const RecompRuntimeUiItem kMenuItems[] = {
     {kHealthItem, "Cheats", "Infinite health",
@@ -262,6 +272,10 @@ const RecompRuntimeUiItem kMenuItems[] = {
      "Randomizer seeds: Warp to start takes you to the starting room with "
      "everything you have done since your last save kept, instead of loading "
      "that save. Nothing is saved until you save.",
+     RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, nullptr, 0, nullptr},
+    {kChargedShotsItem, "Cheats", "Every shot charged",
+     "Every beam shot fires as a charged attack, no need to hold B to "
+     "charge and no Charge Beam item needed. Missiles are unchanged.",
      RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, nullptr, 0, nullptr},
 };
 
@@ -374,6 +388,40 @@ int on_set_hurt_pose(uint32_t, int, ArmCpuState*) {
         w16(kCurrentEnergy, max ? max : 1);
     }
     return 0;
+}
+
+// Every shot charged: run SamusCheckShooting with a return trap, then
+// upgrade a plain beam projectile to a charged one. (Pinning the charge
+// counter in on_in_game cannot do this: the press frame overwrites it
+// and fires a normal beam immediately.) No Charge Beam item required:
+// the charged-beam spawn path falls back to a charged normal beam, so
+// shots behave as charged attacks with whatever beams are owned.
+int on_charge_shot_entry(uint32_t addr, int, ArmCpuState* cpu) {
+    if (!cpu || g_charge_active || !cheats_on() || !g_charged_shots ||
+        r8(gDemoState) != 0)
+        return 0;
+    g_charge_active = true;
+    g_charge_return = cpu->R[14];
+    cpu->R[14] = kChargeShotTrap | 1u;
+    cpu->R[15] = addr;
+    return 1;
+}
+int on_charge_shot_trap(uint32_t, int, ArmCpuState* cpu) {
+    if (!cpu || !g_charge_return) return 0;
+    g_charge_active = false;
+    if (cheats_on() && g_charged_shots && r8(kNewProjectile) == 1) {
+        // NEW_PROJ_BEAM -> NEW_PROJ_CHARGED_BEAM
+        w8(kNewProjectile, 5);
+        static const bool trace = [] {
+            const char* v = std::getenv("MF_EXTRAS_TRACE");
+            return v && v[0] == '1';
+        }();
+        if (trace) std::fprintf(stderr, "[extras] shot charged (beams=0x%02X)\n",
+                                static_cast<unsigned>(r8(kBeamStatus)));
+    }
+    cpu->R[15] = g_charge_return & ~1u;
+    g_charge_return = 0;
+    return 1;
 }
 
 // --- Accurate clock -----------------------------------------------------------------
@@ -1005,6 +1053,7 @@ const Cheat kCheatList[] = {
     {kRevealBlocksItem, kRevealBlocksKey, &g_reveal_blocks},
     {kDebugMenuItem, kDebugMenuKey, &g_debug_menu},
     {kWarpKeepItem, kWarpKeepKey, &g_warp_keep},
+    {kChargedShotsItem, kChargedShotsKey, &g_charged_shots},
 };
 const Cheat* find_cheat(const char* item) {
     if (!item) return nullptr;
@@ -1063,6 +1112,7 @@ void mf_extras_init(const std::uint8_t* rom, std::size_t size, const char* confi
     g_reveal_blocks = mf_extras_cheat_read(g_config_path.c_str(), kRevealBlocksKey);
     g_debug_menu = mf_extras_cheat_read(g_config_path.c_str(), kDebugMenuKey);
     g_warp_keep = mf_extras_cheat_read(g_config_path.c_str(), kWarpKeepKey);
+    g_charged_shots = mf_extras_cheat_read(g_config_path.c_str(), kChargedShotsKey);
     g_warp_ok = false;
     g_warp_stage = 0;
     g_warp_unsaved = false;
@@ -1118,15 +1168,30 @@ void mf_extras_init(const std::uint8_t* rom, std::size_t size, const char* confi
         }
         gba_mod_set_function_hook_enabled(kWarpHookId, 1);
     }
+    // Every-shot-charged (separate signature gate, like warp/debug, so a
+    // ROM whose SamusCheckShooting entry differs only loses this cheat).
+    g_charge_ok = rom_bytes(rom, size, kSamusCheckShooting, {0x10, 0xB5, 0x00, 0x24});
+    if (g_charge_ok) {
+        if (!g_charge_registered) {
+            gba_mod_register_function_entry_plugin("mf-extras-charge-shot",
+                                                   kSamusCheckShooting, 1, &on_charge_shot_entry);
+            gba_mod_register_function_entry_plugin("mf-extras-charge-shot-trap",
+                                                   kChargeShotTrap, 1, &on_charge_shot_trap);
+            g_charge_registered = true;
+        }
+        gba_mod_set_function_hook_enabled("mf-extras-charge-shot", 1);
+        gba_mod_set_function_hook_enabled("mf-extras-charge-shot-trap", 1);
+    }
     g_active = true;
     std::fprintf(stderr,
                  "extras: doors=%d elevators=%d clock=%d no_alarm=%d text=%d map_stats=%d "
                  "cheats(health=%d missiles=%d pbs=%d map=%d/%d items=%d blocks=%d/%d debug=%d/%d "
-                 "warp=%d/%d)\n",
+                 "warp=%d/%d charged=%d/%d)\n",
                  g_opts.fast_doors, g_opts.fast_elevators, g_opts.accurate_clock,
                  g_opts.no_low_health_alarm, g_opts.fast_text, g_opts.map_stats, g_infinite_health,
                  g_infinite_missiles, g_infinite_pbs, g_reveal_map, g_map_ok, g_reveal_items,
-                 g_reveal_blocks, g_blocks_ok, g_debug_menu, g_debug_ok, g_warp_keep, g_warp_ok);
+                 g_reveal_blocks, g_blocks_ok, g_debug_menu, g_debug_ok, g_warp_keep, g_warp_ok,
+                 g_charged_shots, g_charge_ok ? 1 : 0);
 }
 
 const void* mf_extras_menu_items(std::size_t* count) {
@@ -1160,5 +1225,6 @@ int mf_extras_ui_enabled(const char* key) {
     if (c->flag == &g_reveal_items) return g_map_ok && g_reveal_map ? 1 : 0;
     if (c->flag == &g_reveal_blocks) return g_blocks_ok ? 1 : 0;
     if (c->flag == &g_warp_keep) return g_warp_ok ? 1 : 0;
+    if (c->flag == &g_charged_shots) return g_charge_ok ? 1 : 0;
     return 1;
 }

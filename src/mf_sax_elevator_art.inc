@@ -1,4 +1,5 @@
-// Generated from the installed samus.mfs (MFS4, scale 2): the
+// Generated from the installed samus.mfs (MFS4, scale 2; SA-X art by
+// TheMa-X): the
 // front-facing Samus elevator frame (SPOSE_USING_ELEVATOR frame 2,
 // binding oam 0x2CAD54 / body 0x2C7F96 / legs 0x2C80B8), baked in so
 // the roaming SA-X can ride front-facing without the cartridge

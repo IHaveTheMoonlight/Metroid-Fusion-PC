@@ -40,12 +40,14 @@ struct MapRect {
 // map, navigating around dead ends and U-bends instead of getting stuck in
 // greedy Manhattan local minima. When Samus has a non-zero travel heading
 // (samus_dx, samus_dy), prefers intercepting 1-2 screens ahead of her.
-template <typename IsRoomTile, typename CanStep>
-bool choose_sector_step_ex(int cur_x, int cur_y, int prev_x, int prev_y,
-                           int samus_x, int samus_y, int samus_dx, int samus_dy,
-                           const MapRect& samus_room, int bias_pct, uint32_t rng,
-                           IsRoomTile&& is_room, CanStep&& can_step,
-                           int* out_x, int* out_y) {
+// With is_goal, it heads for the goal tiles instead (the door tiles into
+// Samus's room) whenever any of them can be seeded.
+template <typename IsRoomTile, typename CanStep, typename IsGoal>
+bool choose_sector_step_goal(int cur_x, int cur_y, int prev_x, int prev_y,
+                             int samus_x, int samus_y, int samus_dx, int samus_dy,
+                             const MapRect& samus_room, int bias_pct, uint32_t rng,
+                             IsRoomTile&& is_room, CanStep&& can_step, IsGoal&& is_goal,
+                             int* out_x, int* out_y) {
     constexpr int kDim = 32;
     constexpr int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
     if (cur_x < 0 || cur_x >= kDim || cur_y < 0 || cur_y >= kDim) return false;
@@ -83,7 +85,10 @@ bool choose_sector_step_ex(int cur_x, int cur_y, int prev_x, int prev_y,
     };
 
     bool seeded = false;
-    if (samus_dx != 0 || samus_dy != 0) {
+    for (int y = 0; y < kDim; ++y)
+        for (int x = 0; x < kDim; ++x)
+            if (is_goal(x, y) && seed_goal(x, y)) seeded = true;
+    if (!seeded && (samus_dx != 0 || samus_dy != 0)) {
         for (int step = 1; step <= 4; ++step) {
             const int ix = samus_x + samus_dx * step;
             const int iy = samus_y + samus_dy * step;
@@ -182,6 +187,18 @@ bool choose_sector_step_ex(int cur_x, int cur_y, int prev_x, int prev_y,
     *out_x = cur_x + kDirs[chosen][0];
     *out_y = cur_y + kDirs[chosen][1];
     return true;
+}
+
+template <typename IsRoomTile, typename CanStep>
+bool choose_sector_step_ex(int cur_x, int cur_y, int prev_x, int prev_y,
+                           int samus_x, int samus_y, int samus_dx, int samus_dy,
+                           const MapRect& samus_room, int bias_pct, uint32_t rng,
+                           IsRoomTile&& is_room, CanStep&& can_step,
+                           int* out_x, int* out_y) {
+    return choose_sector_step_goal(cur_x, cur_y, prev_x, prev_y, samus_x, samus_y,
+                                   samus_dx, samus_dy, samus_room, bias_pct, rng,
+                                   is_room, can_step, [](int, int) { return false; },
+                                   out_x, out_y);
 }
 
 template <typename IsRoomTile>

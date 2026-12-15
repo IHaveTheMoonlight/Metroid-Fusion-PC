@@ -1034,6 +1034,7 @@ struct PackState {
     bool exists = false;
     bool valid = false;
     bool colours_only = false;
+    bool builtin = false;   // SA-X: `pack` is the built-in pack (+ the file's colours)
     FileStamp stamp{};
     MfSkinPack pack;
     SplitPack split;
@@ -1062,16 +1063,25 @@ const PackState& refreshed_pack_state(int target) {
     state.checked = true;
     state.exists = stamp.exists;
     state.stamp = stamp;
-    if (!stamp.exists) return state;
     std::string bytes;
-    if (!read_file(path, bytes)) return state;
-    state.valid = state.pack.load(bytes) && !state.pack.empty();
-    state.split_ok = split_pack(bytes, state.split);
-    if (state.split_ok && !state.split.has_frames &&
-        !state.split.records.empty()) {
-        state.colours_only = true;
-        for (const auto& r : state.split.records)
-            if (!(r.first & 0x80000000u)) state.colours_only = false;
+    if (stamp.exists && read_file(path, bytes)) {
+        state.valid = state.pack.load(bytes) && !state.pack.empty();
+        state.split_ok = split_pack(bytes, state.split);
+        if (state.split_ok && !state.split.has_frames &&
+            !state.split.records.empty()) {
+            state.colours_only = true;
+            for (const auto& r : state.split.records)
+                if (!(r.first & 0x80000000u)) state.colours_only = false;
+        }
+    }
+    // Without a full-body sax.mfs the game draws the SA-X with the pack built
+    // into the EXE (recoloured by a colours-only sax.mfs): preview that.
+    MfSkinPack builtin;
+    if (target == kTargetSaX && (!state.valid || !state.pack.has_frames()) &&
+        mf_builtin_sax_pack(builtin)) {
+        if (state.valid) builtin.merge_palettes(state.pack);
+        state.pack = std::move(builtin);
+        state.builtin = true;
     }
     return state;
 }
@@ -1080,6 +1090,12 @@ int pack_status(char* out, size_t cap, int target) {
     if (!out || cap == 0) return 0;
     const char* name = pack_name(target);
     const PackState& state = refreshed_pack_state(target);
+    if (state.builtin && (!state.exists || state.colours_only)) {
+        std::snprintf(out, cap, state.exists ? "Built-in SA-X pack (art by TheMa-X) · %s colours"
+                                             : "Built-in SA-X pack (art by TheMa-X) · no %s",
+                      name);
+        return 1;
+    }
     if (!state.exists) {
         if (target == kTargetSaX)
             std::snprintf(out, cap, sax_cartridge_look() ? "Cartridge Samus in SA-X colours (no %s)"
@@ -1141,7 +1157,12 @@ int palette_get_cb(void*, int page_bank, std::uint16_t out[16]) {
     if (bank < 0 || !out) return 0;
     default_bank(bank, out);
     const PackState& state = refreshed_pack_state(g_target);
-    if (state.split_ok) {
+    if (state.builtin) {
+        // The built-in pack's colours, with the file's on top (merged).
+        if (const std::uint8_t* p = state.pack.find(0x80000000u | kSuitBanks[bank]))
+            for (int i = 0; i < 16; ++i)
+                out[i] = static_cast<std::uint16_t>((p[i * 2] | p[i * 2 + 1] << 8) & 0x7fff);
+    } else if (state.split_ok) {
         const auto it = state.split.records.find(0x80000000u | kSuitBanks[bank]);
         if (it != state.split.records.end())
             for (int i = 0; i < 16; ++i) out[i] = rd16(it->second, i * 2u) & 0x7fff;

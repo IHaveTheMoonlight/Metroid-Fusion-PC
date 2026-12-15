@@ -62,7 +62,7 @@ By default the SA-X enemy keeps its own vanilla sprite, whatever `samus.mfs` hol
 How a full-body SA-X pack's art is found:
 
 - Each SA-X frame is looked up first as a binding keyed by the SA-X's own OAM frame (`oam`) and graphics (`body` = the frame's `pGraphics + 2`, `legs` = `0`), so a pack can draw SA-X frames directly.
-- Otherwise the frame goes through a built-in pose map (`src/mf_sax_frames.inc`, generated from the decompilation) to the closest Samus frame (running, standing, aiming, spin jump and so on) and its arm cannon frame, and that frame's Samus binding is used. A mapped Samus binding is used only if it hides the arm cannon (flag bit 2) or is a morph-ball frame, because the SA-X's own cannon is hidden while the art is drawn. Otherwise the cartridge Samus frame shows.
+- Otherwise the frame goes through a built-in pose map (`src/mf_sax_frames.inc`, generated from the decompilation) to the closest Samus frame (running, standing, aiming, screw attack and so on; its screw attack is drawn in the SA-X's green screw colours, mapped from Samus's screw-attack palette indices) and its arm cannon frame, and that frame's Samus binding is used. A mapped Samus binding is used only if it hides the arm cannon (flag bit 2) or is a morph-ball frame, because the SA-X's own cannon is hidden while the art is drawn. Otherwise the cartridge Samus frame shows.
 - The SA-X poses with no Samus equivalent (the Restricted Lab cutscene, being covered by Metroids, transforming) keep the SA-X's own sprite.
 
 ## Validation Rules (Enforced by Both C++ Loader and Online Lobby Server)

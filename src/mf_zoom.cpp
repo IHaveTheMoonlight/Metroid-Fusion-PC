@@ -265,10 +265,15 @@ int world_obj_xy_provider(int oam_index, int raw_x, int raw_y, int* out_x, int* 
 // Extra draw-distance margins in subpixels (4 per pixel) for the active view.
 inline void active_margins_subpx(int& left, int& right, int& vert) {
     const bool wide = g_ws_active != 0u;
-    // +16px slack past the visible side & vertical margins so wide/tall sprites
-    // and shots enter cleanly without popping in (1.25x zoom adds 20px top/bottom).
-    left = (wide && g_ws_extra_left > 0u) ? static_cast<int>(g_ws_extra_left + 16u) * 4 : 0;
-    right = (wide && g_ws_extra_right > 0u) ? static_cast<int>(g_ws_extra_right + 16u) * 4 : 0;
+    // Slack past the visible margins so wide sprites enter cleanly without
+    // popping in/out at the edge: the origin-based cull test would
+    // otherwise drop a sprite whose centre just crossed the margin while
+    // its trailing parts are still on screen (visible as blipping at the
+    // right edge). 64px covers the widest body parts (the SA-X's ~40px).
+    // Vertical keeps the smaller slack: drawDistanceTop already covers
+    // tall sprites there, and 1.25x zoom adds 20px top/bottom.
+    left = (wide && g_ws_extra_left > 0u) ? static_cast<int>(g_ws_extra_left + 64u) * 4 : 0;
+    right = (wide && g_ws_extra_right > 0u) ? static_cast<int>(g_ws_extra_right + 64u) * 4 : 0;
     vert = (g_mode.load(std::memory_order_relaxed) == kMfZoom125) ? ((20 + 16) * 4) : 0;
 }
 

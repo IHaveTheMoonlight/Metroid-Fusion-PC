@@ -1,6 +1,7 @@
 #include "gba_bus.h"
 #include "gba_ppu.h"
 #include "mf_coop.h"
+#include "mf_sax.h"
 #include "mf_skin.h"
 #include "mf_skin_pack.h"
 #include "mf_widescreen.h"
@@ -31,6 +32,8 @@ void mf_widescreen_set_rom(const std::uint8_t*, std::size_t) {}
 bool mf_widescreen_minimap_x(const gba::GbaBus*, int*) { return false; }
 namespace gbarecomp { class HostOverlay; }
 void mf_lighting_overlay(gbarecomp::HostOverlay*) {}
+bool mf_sax_elevator_riding() { return false; }
+bool mf_sax_boost_view(MfSaxBoostView*) { return false; }
 
 namespace {
 constexpr unsigned rom_base = 0x08000000;

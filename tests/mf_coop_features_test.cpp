@@ -384,6 +384,38 @@ void test_healthlink_and_deathlink() {
         const bool drew_when_off = std::any_of(fb.begin(), fb.end(), [](std::uint8_t b) { return b != 0; });
         CHECK(!drew_when_off, "compose_coop suppresses pickup alerts when option is disabled");
         launch->game_rules.session_shutdown();
+
+        // Online lobby launches follow the host's Pickup alerts option (bit 3
+        // of the lobby game options) instead of each player's local Q.O.L
+        // switch: the lobby bit turns banners on even with the local option
+        // off, and its absence hides them even when the local option is on.
+        gbarecomp::GbaMultiplayerSession sim3(make_two_seat_config());
+        setup_test_session(sim3, hp_rom, bios, true);
+        init_playing_ram(sim3.machine(0).bus, 150, 299, 0, 1);
+        init_playing_ram(sim3.machine(1).bus, 150, 299, 1, 2);
+        launch->game_rules.session_init(MF_COOP_OPT_LOBBY_LAUNCH | MF_COOP_OPT_PICKUP_ALERTS, 0);
+        sim3.machine(1).bus.iwram_ptr()[0x5000] = 5;
+        launch->game_rules.run_frame(sim3, buttons.data(), 2);
+        std::fill(fb.begin(), fb.end(), 0);
+        launch->game_rules.compose(sim3, 0, fb.data(), fb.size(), pstate);
+        const bool drew_lobby_on = std::any_of(fb.begin(), fb.end(), [](std::uint8_t b) { return b != 0; });
+        CHECK(drew_lobby_on, "lobby Pickup alerts On draws banners even with the local Q.O.L option off");
+        launch->game_rules.session_shutdown();
+
+        for (int i = 0; i < count; ++i)
+            if (std::string(opts[i].key) == "fusion.coop_pickup_notifications") opts[i].set(1);
+        gbarecomp::GbaMultiplayerSession sim4(make_two_seat_config());
+        setup_test_session(sim4, hp_rom, bios, true);
+        init_playing_ram(sim4.machine(0).bus, 150, 299, 0, 1);
+        init_playing_ram(sim4.machine(1).bus, 150, 299, 1, 2);
+        launch->game_rules.session_init(MF_COOP_OPT_LOBBY_LAUNCH, 0);
+        sim4.machine(1).bus.iwram_ptr()[0x5000] = 5;
+        launch->game_rules.run_frame(sim4, buttons.data(), 2);
+        std::fill(fb.begin(), fb.end(), 0);
+        launch->game_rules.compose(sim4, 0, fb.data(), fb.size(), pstate);
+        const bool drew_lobby_off = std::any_of(fb.begin(), fb.end(), [](std::uint8_t b) { return b != 0; });
+        CHECK(!drew_lobby_off, "lobby Pickup alerts Off hides banners even with the local Q.O.L option on");
+        launch->game_rules.session_shutdown();
         fs::remove_all(dir, ec);
     }
 }

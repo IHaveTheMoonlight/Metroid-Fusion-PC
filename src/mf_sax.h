@@ -32,3 +32,21 @@ void mf_sax_init(const std::uint8_t* rom, std::size_t size, bool roaming,
 // front-facing elevator frame then, and the pad follows it. False when
 // roaming is off or no ride is in progress.
 bool mf_sax_elevator_riding();
+
+// How the roaming SA-X's Speed Booster looks this frame, for the skin layer:
+// `glow` while it boosts (the game's booster palette, phase 0/1 as Samus's
+// sSamusPal_Speedboost0/1 alternate), and one echo of its current frame
+// `echo_dx`/`echo_dy` GBA pixels from where it is now (an earlier position,
+// as gSamusEcho draws Samus's) while it boosts and briefly after. It glows
+// too while it holds a shinespark charge and through a shinespark, when
+// `frame_oam` names the Samus frame to draw in place of its own (ROM offsets
+// of her OAM list and body/legs graphics, as samus.mfs bindings key them;
+// 0 otherwise). Returns false when there is nothing to draw.
+struct MfSaxBoostView {
+    bool glow = false;
+    int palette_phase = 0;
+    bool echo = false;
+    int echo_dx = 0, echo_dy = 0;
+    unsigned frame_oam = 0, frame_body = 0, frame_legs = 0;
+};
+bool mf_sax_boost_view(MfSaxBoostView* out);

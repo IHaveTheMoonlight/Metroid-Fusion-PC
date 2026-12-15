@@ -87,24 +87,6 @@ index e624e49..4a0b27f 100644
  ## Game application
  
  Emerald and Mario Kart desktop builds enable `GBARECOMP_NETPLAY` by default;
-diff --git a/external/arm-recomp-core b/external/arm-recomp-core
---- a/external/arm-recomp-core
-+++ b/external/arm-recomp-core
-@@ -1 +1 @@
--Subproject commit c626f4e53fcdca0c72d2a7d34d41663d87c7e175
-+Subproject commit c626f4e53fcdca0c72d2a7d34d41663d87c7e175-dirty
-diff --git a/external/rbengine b/external/rbengine
---- a/external/rbengine
-+++ b/external/rbengine
-@@ -1 +1 @@
--Subproject commit 2a03e73693acee0fb78076ea058642c931bef12e
-+Subproject commit 2a03e73693acee0fb78076ea058642c931bef12e-dirty
-diff --git a/external/recomp-net b/external/recomp-net
---- a/external/recomp-net
-+++ b/external/recomp-net
-@@ -1 +1 @@
--Subproject commit d3524c6fef49dcfd511d2de7df4ba5a6e7900732
-+Subproject commit d3524c6fef49dcfd511d2de7df4ba5a6e7900732-dirty
 diff --git a/src/armv4t/runtime_arm.cpp b/src/armv4t/runtime_arm.cpp
 index a69176d..0625f3a 100644
 --- a/src/armv4t/runtime_arm.cpp
@@ -1493,7 +1475,7 @@ index 6dfb874..2ca0ffd 100644
  // ─────────────────────────────────────────────────────────────────────
  // MemoryBus — the bus interface generated code talks to.
 diff --git a/src/gba/gba_ppu.cpp b/src/gba/gba_ppu.cpp
-index 2b220c9..8a46e7c 100644
+index 2b220c9..0cbce73 100644
 --- a/src/gba/gba_ppu.cpp
 +++ b/src/gba/gba_ppu.cpp
 @@ -3,15 +3,470 @@
@@ -1629,7 +1611,7 @@ index 2b220c9..8a46e7c 100644
 +    std::vector<uint8_t> pixel_flags;
 +    std::vector<HiresScanlineBlend> line_blend;
 +    std::vector<HiresObjDraw> draws;
-+    std::array<int, 131> last_draw_for_oam{};
++    std::array<int, 132> last_draw_for_oam{};
 +    // Tile pack: OBJ tiles, per-OAM decisions for this frame (attributes and
 +    // -1 unknown / 0 no replacement / 1 pack draw), and the BG capture.
 +    std::vector<HiresPackObjTile> pack_obj_tiles;
@@ -3501,7 +3483,7 @@ index 2b220c9..8a46e7c 100644
                      int tex_x = ((pa * dx + pb * dy) >> 8) + half_sw;
                      int tex_y = ((pc * dx + pd * dy) >> 8) + half_sh;
                      if (tex_x < 0 || tex_x >= sw) continue;
-@@ -1258,18 +2345,95 @@ void render_scanline_internal(uint8_t* rgb,
+@@ -1258,18 +2345,96 @@ void render_scanline_internal(uint8_t* rgb,
              if (line < 0 || line >= draw_h) continue;
              bool hflip = (attr1 & 0x1000u) != 0;
              bool vflip = (attr1 & 0x2000u) != 0;
@@ -3534,10 +3516,11 @@ index 2b220c9..8a46e7c 100644
 +                emit_obj(tex_x, tex_y, sx + dx);
 +            }
 +        }
-+        for (unsigned copy = 0; copy < 3; ++copy) {
++        for (unsigned copy = 0; copy < 4; ++copy) {
 +            if (copy < 2 ? !has_full_sprite : !has_extra_sprite) continue;
 +            const auto& fs = copy == 0 ? custom.full_sprite
-+                           : copy == 1 ? custom.echo_sprite : custom.extra_sprite;
++                           : copy == 1 ? custom.echo_sprite
++                           : copy == 2 ? custom.extra_sprite : custom.extra_echo_sprite;
 +            if (!fs.pixels_4bpp) continue;
 +            const int sk = static_cast<int>(std::max(1u, custom.hires_scale));
 +            auto fdiv = [](int a, int b) -> int {
@@ -3609,7 +3592,7 @@ index 2b220c9..8a46e7c 100644
              }
          }
      }
-@@ -1277,6 +2441,62 @@ void render_scanline_internal(uint8_t* rgb,
+@@ -1277,6 +2442,62 @@ void render_scanline_internal(uint8_t* rgb,
      // BLDY brightness coefficient (clamped to 16/16 = full).
      uint32_t bldy = static_cast<uint32_t>(io[0x54] | (io[0x55] << 8)) & 0x1Fu;
      if (bldy > 16u) bldy = 16u;
@@ -3672,7 +3655,7 @@ index 2b220c9..8a46e7c 100644
      for (uint32_t x = 0; x < kScreenWidth; ++x) {
          uint8_t* dst = row + x * 3;
          // Alpha blend top (1st target) with the layer below (2nd target). Per
-@@ -1285,29 +2505,69 @@ void render_scanline_internal(uint8_t* rgb,
+@@ -1285,29 +2506,69 @@ void render_scanline_internal(uint8_t* rgb,
          // EVA=0/EVB=16 is a valid blend (1st target fully fades into the 2nd) —
          // the Oak-intro character fade endpoint that previously snapped back to
          // opaque, leaving body/feet (BG2 + semi-transparent OBJ) out of sync.
@@ -3752,7 +3735,7 @@ index 2b220c9..8a46e7c 100644
  // ── Wide (view-expanded) scanline compositor ────────────────────────────────
  // Renders output scanline `y` into an `out_w`-pixel row, where output column x
  // maps to hardware column hx = x - ox (ox = left margin). This path is ONLY
-@@ -1322,55 +2582,52 @@ void render_scanline_internal(uint8_t* rgb,
+@@ -1322,55 +2583,52 @@ void render_scanline_internal(uint8_t* rgb,
  // (left) and x>=240 sprites (right) both appear in the margins. Signed `y`
  // addresses authored vertical rows, where raw OAM/affine/bitmap extrapolation
  // is prohibited; only validated game providers may contribute content.
@@ -3835,7 +3818,7 @@ index 2b220c9..8a46e7c 100644
                                   kVanW, kVanH);
          obj_window_mask = obj_window_storage;
      }
-@@ -1391,44 +2648,71 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1391,44 +2649,71 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
          // Do not invent an OBJ-window stencil for a different scanline.
          return objwin_en ? 0u : static_cast<uint16_t>(winout & 0x3Fu);
      };
@@ -3944,7 +3927,7 @@ index 2b220c9..8a46e7c 100644
      auto layer_enabled = [&](uint32_t x, uint32_t layer_bit) -> bool {
          return (window_controls[x] & (1u << layer_bit)) != 0;
      };
-@@ -1445,31 +2729,68 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1445,31 +2730,68 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
      PixelCandidate top[GbaPpu::kMaxRenderWidth];
      PixelCandidate second[GbaPpu::kMaxRenderWidth];
      const uint16_t backdrop_color = load_u16_le(&pal[0]);
@@ -4035,7 +4018,7 @@ index 2b220c9..8a46e7c 100644
      };
  
      uint32_t bg_mode = dispcnt & 0x07u;
-@@ -1491,9 +2812,29 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1491,9 +2813,29 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
          uint32_t width_px = width_tiles * 8u;
          uint32_t height_px = height_tiles * 8u;
          uint32_t block_cols = width_tiles / 32u;
@@ -4068,7 +4051,7 @@ index 2b220c9..8a46e7c 100644
                  (!native_row || hx < 0 || hx >= static_cast<int>(kVanW));
              // Minish supplies room-map entries for margins independently of
              // the native 240px WIN0/WIN1 HUD/dialog masks. Ignore only their
-@@ -1503,7 +2844,7 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1503,7 +2845,7 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
              int sample_y = y;
              bool remapped = false;
              bool xy_remapped = false;
@@ -4077,7 +4060,7 @@ index 2b220c9..8a46e7c 100644
                  int provided_x = hx, provided_y = y;
                  const int action = g_ws_bg_xy_provider(layer, hx, y, &provided_x, &provided_y);
                  if (action < 0) continue;
-@@ -1512,12 +2853,13 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1512,12 +2854,13 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
                      remapped = xy_remapped = true;
                  }
              }
@@ -4095,7 +4078,7 @@ index 2b220c9..8a46e7c 100644
                      static_cast<int>(y), &provided_hx);
                  if (action < 0) continue;
                  if (action > 0) { sample_hx = provided_hx; remapped = true; }
-@@ -1531,12 +2873,17 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1531,12 +2874,17 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
              // established WINOUT/fail-closed behavior.
              if (remapped && (xy_remapped || hx < 0 || hx >= static_cast<int>(kVanW)) &&
                  sample_hx >= 0 && sample_hx < static_cast<int>(kVanW) &&
@@ -4114,7 +4097,7 @@ index 2b220c9..8a46e7c 100644
              uint32_t tile_x = tex_x >> 3;
              uint32_t tile_y = tex_y >> 3;
              uint32_t block = (tile_x >> 5) + (tile_y >> 5) * block_cols;
-@@ -1552,9 +2899,17 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1552,9 +2900,17 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
              if (sample_hx < 0 || sample_hx >= 240 || sample_y < 0 || sample_y >= 160) {
                  if (g_ws_tilemap_provider) {
                      uint16_t ext;
@@ -4135,7 +4118,7 @@ index 2b220c9..8a46e7c 100644
                      if (action == kWsTilemapReplace) {
                          entry = ext;
                      } else if (action != kWsTilemapKeepWrapped) {
-@@ -1562,37 +2917,67 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1562,37 +2918,67 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
                      }
                  }
              }
@@ -4233,7 +4216,7 @@ index 2b220c9..8a46e7c 100644
          }
      };
      auto render_affine_bg = [&](uint32_t layer, uint32_t cnt_off,
-@@ -1604,6 +2989,8 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1604,6 +2990,8 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
          uint32_t screen_base = ((bgcnt >> 8) & 0x1Fu) * 0x800u;
          bool wrap            = (bgcnt & 0x2000u) != 0;
          uint32_t size_code   = (bgcnt >> 14) & 0x3u;
@@ -4242,7 +4225,7 @@ index 2b220c9..8a46e7c 100644
          int bg_pixels = 128 << size_code;
          int bg_tiles  = bg_pixels / 8;
          int bg_priority = static_cast<int>(bgcnt & 0x3u);
-@@ -1624,6 +3011,8 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1624,6 +3012,8 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
              g_ws_affine_filter_provider &&
              g_ws_affine_filter_provider(
                  static_cast<int>(layer), static_cast<int>(y));
@@ -4251,7 +4234,7 @@ index 2b220c9..8a46e7c 100644
          auto sample_color = [&](int32_t tex_x, int32_t tex_y,
                                  uint16_t* out_color) -> bool {
              if (wrap) {
-@@ -1635,12 +3024,10 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1635,12 +3025,10 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
              }
              const uint32_t map_off =
                  screen_base + (tex_y >> 3) * bg_tiles + (tex_x >> 3);
@@ -4264,7 +4247,7 @@ index 2b220c9..8a46e7c 100644
              const uint8_t pal_idx = vram[tile_addr];
              if (pal_idx == 0) return false;
              *out_color = load_u16_le(&pal[pal_idx * 2]);
-@@ -1689,6 +3076,7 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1689,6 +3077,7 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
                      color = c00;
                  }
              }
@@ -4272,7 +4255,7 @@ index 2b220c9..8a46e7c 100644
              submit(x, color,
                     static_cast<int>(bg_priority * 256 + 128 + layer),
                     static_cast<uint8_t>(layer),
-@@ -1710,6 +3098,7 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1710,6 +3099,7 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
          int bg_priority = static_cast<int>(bgcnt & 0x3u);
  
          const bool     direct = (bg_mode != 4);
@@ -4280,7 +4263,7 @@ index 2b220c9..8a46e7c 100644
          const int      bmp_w  = (bg_mode == 5) ? 160 : 240;
          const int      bmp_h  = (bg_mode == 5) ? 128 : 160;
          const uint32_t bpp    = direct ? 2u : 1u;
-@@ -1737,7 +3126,6 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1737,7 +3127,6 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
              const uint32_t off = frame_base +
                  (static_cast<uint32_t>(tex_y) * static_cast<uint32_t>(bmp_w) +
                   static_cast<uint32_t>(tex_x)) * bpp;
@@ -4288,7 +4271,7 @@ index 2b220c9..8a46e7c 100644
              uint16_t color;
              if (direct) {
                  color = load_u16_le(&vram[off]);
-@@ -1795,33 +3183,71 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1795,33 +3184,71 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
                      const std::uint8_t alpha = overlay->alpha_q4[source];
                      if (alpha == 0 || alpha > 16) continue;
                      const PixelCandidate old_top = top[x];
@@ -4376,7 +4359,7 @@ index 2b220c9..8a46e7c 100644
              bool rot_scale = (attr0 & 0x0100u) != 0;
              bool disable_or_double = (attr0 & 0x0200u) != 0;
              if (!rot_scale && disable_or_double) continue;
-@@ -1833,17 +3259,63 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1833,17 +3260,63 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
              int sw = kSpriteWH[shape][size][0];
              int sh = kSpriteWH[shape][size][1];
              int sy = static_cast<int>(attr0 & 0xFFu);
@@ -4441,7 +4424,7 @@ index 2b220c9..8a46e7c 100644
                  } else if (g_ws_obj_x_provider &&
                      g_ws_obj_x_provider(raw_sx, &provided_sx)) {
                      sx = provided_sx;
-@@ -1851,27 +3323,100 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1851,27 +3324,100 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
                      sx -= 0x200;
                  }
              };
@@ -4556,7 +4539,7 @@ index 2b220c9..8a46e7c 100644
                  // Opt-in policy: hardware-faithful OBJ placement only within
                  // the native viewport; margin columns never show sprites the
                  // guest believed were off-screen.
-@@ -1879,42 +3424,45 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1879,42 +3425,45 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
                      (screen_x < static_cast<int>(ox) ||
                       screen_x >= static_cast<int>(ox) + static_cast<int>(kVanW)))
                      return;
@@ -4632,7 +4615,7 @@ index 2b220c9..8a46e7c 100644
                  // Preserve the existing callback timing exactly while focus
                  // is inactive. When active, resolve the game-owned widened X
                  // first, then apply pure data-only focus before clipping.
-@@ -1937,9 +3485,11 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1937,9 +3486,11 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
                  int half_bh = bh >> 1;
                  int half_sw = sw >> 1;
                  int half_sh = sh >> 1;
@@ -4647,7 +4630,7 @@ index 2b220c9..8a46e7c 100644
                      int tex_x = ((pa * dx + pb * dy) >> 8) + half_sw;
                      int tex_y = ((pc * dx + pd * dy) >> 8) + half_sh;
                      if (tex_x < 0 || tex_x >= sw) continue;
-@@ -1958,26 +3508,106 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1958,26 +3509,113 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
              }
              const int draw_w = scaled_extent(sw, focus_result.scale_q8_8);
              const int draw_h = scaled_extent(sh, focus_result.scale_q8_8);
@@ -4687,10 +4670,11 @@ index 2b220c9..8a46e7c 100644
                           sx + dx + static_cast<int>(ox));
              }
          }
-+        for (unsigned copy = 0; copy < 3; ++copy) {
++        for (unsigned copy = 0; copy < 4; ++copy) {
 +            if (copy < 2 ? !has_full_sprite : !has_extra_sprite) continue;
 +            const auto& fs = copy == 0 ? custom.full_sprite
-+                           : copy == 1 ? custom.echo_sprite : custom.extra_sprite;
++                           : copy == 1 ? custom.echo_sprite
++                           : copy == 2 ? custom.extra_sprite : custom.extra_echo_sprite;
 +            if (!fs.pixels_4bpp) continue;
 +            const int sk = static_cast<int>(std::max(1u, custom.hires_scale));
 +            auto fdiv = [](int a, int b) -> int {
@@ -4735,7 +4719,13 @@ index 2b220c9..8a46e7c 100644
 +                    const int screen_x = gx + static_cast<int>(ox);
 +                    if (screen_x < 0 || screen_x >= static_cast<int>(out_w)) continue;
 +                    if (g_ws_obj_native_clip && (gx < 0 || gx >= static_cast<int>(kVanW))) continue;
-+                    if (!layer_enabled(static_cast<uint32_t>(screen_x), 4)) continue;
++                    // Same rule as ordinary OAM (authorized_obj_margin): a
++                    // room's WINOUT disables OBJ outside native X [0,240),
++                    // but authorized margins are real room space, so a
++                    // whole-body sprite crossing the edge stays visible.
++                    const bool margin_pass = g_ws_obj_margin_window_passthrough &&
++                        (!native_row || gx < 0 || gx >= static_cast<int>(kVanW));
++                    if (!margin_pass && !layer_enabled(static_cast<uint32_t>(screen_x), 4)) continue;
 +                    std::array<uint8_t, 16> counts{};
 +                    uint8_t best_c = 0, best_n = 0, opaque = 0;
 +                    for (int sy_sub = 0; sy_sub < sk; ++sy_sub) {
@@ -4766,7 +4756,7 @@ index 2b220c9..8a46e7c 100644
      }
  
      uint32_t bldy = static_cast<uint32_t>(io[0x54] | (io[0x55] << 8)) & 0x1Fu;
-@@ -1999,55 +3629,161 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
+@@ -1999,55 +3637,161 @@ void render_scanline_wide(uint8_t* rgb, int y, uint16_t dispcnt,
                      (!layer_enabled(x, 4) && !g_ws_authored_margin_layers)) continue;
                  submit(x, pixel.color, pixel.priority * 256 + (pixel.order & 127), 4,
                         false, (second_targets & (1u << 4)) != 0);
@@ -4957,7 +4947,7 @@ index 2b220c9..8a46e7c 100644
  }  // namespace
  
  void GbaPpu::render(uint8_t* rgb,
-@@ -2065,8 +3801,10 @@ void GbaPpu::render(uint8_t* rgb,
+@@ -2065,8 +3809,10 @@ void GbaPpu::render(uint8_t* rgb,
          return;
      }
      const uint32_t ow = render_width();
@@ -4969,7 +4959,7 @@ index 2b220c9..8a46e7c 100644
      }
  }
  
-@@ -2328,7 +4066,13 @@ void GbaPpu::render_scanline(uint32_t y,
+@@ -2328,7 +4074,13 @@ void GbaPpu::render_scanline(uint32_t y,
                               const uint8_t* vram,
                               const uint8_t* oam,
                               const uint8_t* pal) {
@@ -4984,7 +4974,7 @@ index 2b220c9..8a46e7c 100644
      // BG2/BG3 affine coordinates are backed by hidden current-reference
      // registers. With constant PB/PD, ref + y*delta is equivalent. Mario Kart
      // HBlank-DMAs PA/PB/PC/PD/X/Y for every road scanline, however: each X/Y
-@@ -2336,8 +4080,8 @@ void GbaPpu::render_scanline(uint32_t y,
+@@ -2336,8 +4088,8 @@ void GbaPpu::render_scanline(uint32_t y,
      // multiplied by the absolute screen Y. Track the hardware accumulator and
      // rewrite a local IO image so the established compositor receives the
      // effective reference for this line through its ref + y*delta interface.
@@ -4995,7 +4985,7 @@ index 2b220c9..8a46e7c 100644
      for (unsigned index = 0; index < affine_line_.size(); ++index) {
          AffineLineState& state = affine_line_[index];
          const uint32_t base = index == 0 ? 0x20u : 0x30u;
-@@ -2356,31 +4100,51 @@ void GbaPpu::render_scanline(uint32_t y,
+@@ -2356,31 +4108,51 @@ void GbaPpu::render_scanline(uint32_t y,
  
          const int32_t pb = read_s16(io, base + 0x02u);
          const int32_t pd = read_s16(io, base + 0x06u);
@@ -5061,7 +5051,7 @@ index 2b220c9..8a46e7c 100644
  }
  
  void GbaPpu::note_affine_reference_write(unsigned bg, bool y_axis) {
-@@ -2393,7 +4157,15 @@ void GbaPpu::note_affine_reference_write(unsigned bg, bool y_axis) {
+@@ -2393,7 +4165,15 @@ void GbaPpu::note_affine_reference_write(unsigned bg, bool y_axis) {
  void GbaPpu::render_presentation_scanline(const GbaPpu& source, uint32_t y,
                                            uint16_t dispcnt, const uint8_t* io,
                                            const uint8_t* vram, const uint8_t* oam,
@@ -5078,7 +5068,7 @@ index 2b220c9..8a46e7c 100644
      affine_line_ = source.affine_line_;
      render_scanline(y, dispcnt, io, vram, oam, pal);
  }
-@@ -2408,9 +4180,850 @@ void GbaPpu::latch_framebuffer(uint16_t dispcnt,
+@@ -2408,9 +4188,850 @@ void GbaPpu::latch_framebuffer(uint16_t dispcnt,
  }
  
  void GbaPpu::mark_framebuffer_latched() {
@@ -5931,10 +5921,10 @@ index 2b220c9..8a46e7c 100644
 +
  }  // namespace gba
 diff --git a/src/gba/gba_ppu.h b/src/gba/gba_ppu.h
-index e81b343..9c4bf47 100644
+index e81b343..fec99d9 100644
 --- a/src/gba/gba_ppu.h
 +++ b/src/gba/gba_ppu.h
-@@ -21,12 +21,123 @@
+@@ -21,12 +21,125 @@
  #include <array>
  #include <cstdint>
  #include <cstddef>
@@ -5988,6 +5978,8 @@ index e81b343..9c4bf47 100644
 +    // entries in [hide_oam_begin, hide_oam_end) instead of a tile range, and
 +    // may use any palette bank below palette_banks.
 +    ObjFullSpriteOverride extra_sprite{};
++    // Its Speed Booster echo: drawn like extra_sprite, without hiding OAM.
++    ObjFullSpriteOverride extra_echo_sprite{};
 +};
 +extern ObjPresentationView (*g_obj_presentation_provider)(const uint8_t* vram, const uint8_t* pal);
 +
@@ -6058,7 +6050,7 @@ index e81b343..9c4bf47 100644
  class GbaPpu {
  public:
      // Hardware constants.
-@@ -42,26 +153,32 @@ public:
+@@ -42,26 +155,32 @@ public:
          kLinesTotal * kCyclesPerScanline;                                       // 280896
  
      GbaPpu();
@@ -6094,7 +6086,7 @@ index e81b343..9c4bf47 100644
  
      // Events that fired during a tick. The caller routes these to
      // the IRQ controller (gating on the DISPSTAT enable bits the BIOS
-@@ -179,8 +296,27 @@ public:
+@@ -179,8 +298,27 @@ public:
      void mark_framebuffer_latched();
      const uint8_t* latched_framebuffer() const { return latched_fb_.data(); }
      bool has_latched_framebuffer() const { return has_latched_fb_; }
@@ -6122,7 +6114,7 @@ index e81b343..9c4bf47 100644
      friend class SimulationStateCodec;
      PresentationObserver* presentation_ = nullptr; // borrowed; not serialized
      uint32_t scanline_        = 0;   // 0..227
-@@ -188,8 +324,8 @@ private:
+@@ -188,8 +326,8 @@ private:
      uint32_t cycle_in_dot_    = 0;   // 0..3
      uint16_t vcount_          = 0;
      uint64_t frame_count_     = 0;
@@ -6133,7 +6125,7 @@ index e81b343..9c4bf47 100644
      // work_fb_ is the scanline compositor's target: render_scanline() writes
      // each line here as the PPU reaches it, so mid-frame it holds a mix of the
      // frame in progress (top) and the previous frame (bottom). latched_fb_
-@@ -199,9 +335,16 @@ private:
+@@ -199,9 +337,16 @@ private:
      // directly produced a horizontal one-frame-stale tear band at whatever
      // scanline the guest happened to have rendered to (the Minish Cap
      // walk-scroll "warble").
@@ -6152,7 +6144,7 @@ index e81b343..9c4bf47 100644
  
      struct AffineLineState {
          int32_t x = 0;
-@@ -218,6 +361,11 @@ private:
+@@ -218,6 +363,11 @@ private:
      uint32_t extra_right_  = 0;
      uint32_t extra_top_    = 0;
      uint32_t extra_bottom_ = 0;
@@ -6164,7 +6156,7 @@ index e81b343..9c4bf47 100644
  };
  
  // Widescreen margin tilemap provider (Step C; see gba_ppu.cpp). Set by the
-@@ -232,6 +380,15 @@ enum WsTilemapProviderResult : int {
+@@ -232,6 +382,15 @@ enum WsTilemapProviderResult : int {
  };
  extern "C" int (*g_ws_tilemap_provider)(int bg, int hw_x, int screen_y,
                                          uint16_t* out_entry);
@@ -6180,7 +6172,7 @@ index e81b343..9c4bf47 100644
  // Optional per-game presentation remap for regular BG samples in the expanded
  // renderer. The callback receives the physical output X and may suppress the
  // sample (-1), leave the hardware X unchanged (0), or provide an authentic
-@@ -264,6 +421,7 @@ extern "C" int (*g_ws_obj_x_provider)(int raw_x, int* out_x);
+@@ -264,6 +423,7 @@ extern "C" int (*g_ws_obj_x_provider)(int raw_x, int* out_x);
  // Richer per-game OBJ placement hook for screen-space UI. Called only by the
  // expanded renderer and before g_ws_obj_x_provider; receives the OAM index and
  // raw attributes so a game can distinguish HUD sprites from world objects.
@@ -6188,7 +6180,7 @@ index e81b343..9c4bf47 100644
  extern "C" int (*g_ws_obj_attr_x_provider)(int oam_index,
                                              std::uint16_t attr0,
                                              std::uint16_t attr1,
-@@ -275,6 +433,37 @@ extern "C" int (*g_ws_obj_attr_x_provider)(int oam_index,
+@@ -275,6 +435,37 @@ extern "C" int (*g_ws_obj_attr_x_provider)(int oam_index,
  // providers above run first and may re-place known-safe sprites. Default 0
  // keeps the established expanded-viewport OBJ test.
  extern "C" int g_ws_obj_native_clip;

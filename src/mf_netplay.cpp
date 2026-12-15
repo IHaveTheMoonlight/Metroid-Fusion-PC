@@ -13,6 +13,7 @@
 #include "multiplayer_launch.h"
 #include "runtime.h"
 #include "mini_json.h"
+#include "mf_coop.h"
 #include "mf_skin_pack.h"
 #include "sha1.h"
 
@@ -491,7 +492,9 @@ struct State {
     bool in_room = false;
     bool host = false;
     bool is_private = false;
-    uint32_t host_game_options = 0;  // pre-create host selection (all off by default)
+    // pre-create host selection: Healthlink/Deathlink/Instant pickups off,
+    // Pickup alerts on (matching the Q.O.L/Extras default).
+    uint32_t host_game_options = MF_COOP_OPT_PICKUP_ALERTS;
     uint32_t room_game_options = 0;  // active room's agreed multiplayer options
     int seat = 0;
     int max_slots = kMinPlayers;
@@ -685,6 +688,7 @@ bool poll_room() {
         if (v.flag("healthlink", (g.room_game_options & 1u) != 0)) opts |= 1u;
         if (v.flag("deathlink", (g.room_game_options & 2u) != 0)) opts |= 2u;
         if (v.flag("instant_pickups", (g.room_game_options & 4u) != 0)) opts |= 4u;
+        if (v.flag("pickup_alerts", (g.room_game_options & 8u) != 0)) opts |= 8u;
         g.room_game_options = opts;
     }
     g.relay = v.str("relay", g.relay);
@@ -1011,6 +1015,7 @@ int cb_create(void*, const char* lobby_name, char* host_endpoint,
         ",\"healthlink\":" + ((g.host_game_options & 1u) ? "true" : "false") +
         ",\"deathlink\":" + ((g.host_game_options & 2u) ? "true" : "false") +
         ",\"instant_pickups\":" + ((g.host_game_options & 4u) ? "true" : "false") +
+        ",\"pickup_alerts\":" + ((g.host_game_options & 8u) ? "true" : "false") +
         ",\"bind\":" + quote(kRelayBind) + ",\"version\":" + quote(kVersion) +
         identity_fields() + "}";
     const HttpResponse r = mf_api_request("POST", "/mf/lobby/create", body);
@@ -1038,6 +1043,7 @@ int cb_create(void*, const char* lobby_name, char* host_endpoint,
         if (v.flag("healthlink", (g.host_game_options & 1u) != 0)) opts |= 1u;
         if (v.flag("deathlink", (g.host_game_options & 2u) != 0)) opts |= 2u;
         if (v.flag("instant_pickups", (g.host_game_options & 4u) != 0)) opts |= 4u;
+        if (v.flag("pickup_alerts", (g.host_game_options & 8u) != 0)) opts |= 8u;
         g.room_game_options = opts;
     }
     g.in_room = true;
@@ -1119,6 +1125,7 @@ int cb_join(void*, const char* lobby_id, const char* password, char* guest_bind)
         if (v.flag("healthlink", false)) opts |= 1u;
         if (v.flag("deathlink", false)) opts |= 2u;
         if (v.flag("instant_pickups", false)) opts |= 4u;
+        if (v.flag("pickup_alerts", true)) opts |= 8u;  // on by default
         g.room_game_options = opts;
     }
     g.in_room = true;
@@ -1244,6 +1251,7 @@ int cb_request_start(void*, const RecompLauncherCSettings*) {
             if (room.flag("healthlink", (g.room_game_options & 1u) != 0)) opts |= 1u;
             if (room.flag("deathlink", (g.room_game_options & 2u) != 0)) opts |= 2u;
             if (room.flag("instant_pickups", (g.room_game_options & 4u) != 0)) opts |= 4u;
+            if (room.flag("pickup_alerts", (g.room_game_options & 8u) != 0)) opts |= 8u;
             g.room_game_options = opts;
         }
         parse_members(room, g.host, g.seat);
@@ -1464,7 +1472,9 @@ int cb_fill_launch(void*, RecompLauncherCNetplayLaunch* out) {
     for (int seat = 0; seat < players; ++seat)
         out->slot_port[seat] = seat;
 #if defined(RECOMP_LAUNCHER_HAS_GAME_OPTIONS)
-    out->game_options = g.room_game_options;
+    // Mark that these options came from a lobby agreement, so co-op follows
+    // the host's Pickup alerts choice rather than each player's local Q.O.L switch.
+    out->game_options = g.room_game_options | MF_COOP_OPT_LOBBY_LAUNCH;
 #endif
     return 1;
 }
@@ -1539,7 +1549,7 @@ RecompLauncherCNetplayCallbacks make_callbacks() {
         return g.in_room ? g.room_game_options : g.host_game_options;
     };
     c.lobby_game_options_set = [](void*, uint32_t options) {
-        g.host_game_options = options & 7u;
+        g.host_game_options = options & 15u;
     };
 #endif
     return c;
