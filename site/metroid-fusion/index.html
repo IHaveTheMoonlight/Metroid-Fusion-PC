@@ -25,11 +25,11 @@
       <h1>Metroid Fusion PC</h1>
       <p>Play your Metroid Fusion ROM on Windows, solo or in online co-op with up to four players.</p>
       <div class="page-actions">
-        <a class="button primary" href="/metroid-fusion/downloads/MetroidFusionPC-windows-x64-v1.3.18.zip" download>Download for Windows</a>
+        <a class="button primary" href="/metroid-fusion/downloads/MetroidFusionPC-windows-x64-v1.3.20.zip" download>Download for Windows</a>
         <a class="button" href="#changelog">Changelog</a>
         <a class="button" href="https://discord.gg/PE5XAfsuud">Discord</a>
       </div>
-      <p class="release-meta">Windows 10 or 11, 64-bit · Version 1.3.18 · ZIP</p>
+      <p class="release-meta">Windows 10 or 11, 64-bit · Version 1.3.20 · ZIP</p>
     </header>
 
     <section class="release-section">
@@ -49,7 +49,7 @@
           <li>Open <code>MetroidFusionPC.exe</code> and select <strong>Play</strong>.</li>
         </ol>
         <p>Version 1.1.0 and later can update through the launcher. To update version 1.0.0, download the ZIP.</p>
-        <p>Version 1.3.18 ZIP SHA-256 <code>4c227e51ad1b41c022a43270b7c48c03365408f58b0ffe758113e879ef52acc6</code></p>
+        <p>Version 1.3.20 ZIP SHA-256 <code>7ffeb18c693de040afa66971e866fa90046a82f1e9643d935019792336a941d3</code></p>
       </div>
     </section>
 
@@ -98,6 +98,23 @@
       <h2>Changelog</h2>
       <div class="release-body">
         <div class="release-log">
+          <div>
+            <h3>1.3.20 <time datetime="2026-12-15">2026-12-15</time></h3>
+            <ul>
+              <li><strong>Roaming SA-X: Speed Booster, shinespark, built-in sprite pack &amp; smarter hunting.</strong> Ships with a built-in full-body SA-X sprite pack (art by TheMa-X; custom <code>sax.mfs</code> packs still replace it, and <strong>Cartridge Samus look</strong> is now an option). The SA-X charges a faster Speed Booster (breaking speed blocks with green screw colours and echo trails), stores and fires shinesparks, uses 50-damage Power Bombs (difficulty-scaled) to flush campers, keeps damage across rooms during a pursuit, walks strictly through real ROM doors and elevators (randomizer-safe) without free aggro, rides elevators front-facing with its pad, and appears as a red helmet icon on the pause map. Fixed screen-edge/zoom clipping, glowing hurtboxes, shinespark audio hang, and enemy tile-slot glitches.</li>
+              <li><strong>Local co-op &amp; online lobby Pickup alerts.</strong> Added a <strong>LOCAL CO-OP</strong> button in the launcher for two-window loopback co-op on one PC with independent Player 1 / Player 2 controls (second gamepad or rebindable <code>[player2]</code> keys in <code>keybinds.ini</code>). Online lobbies now include a host-controlled <strong>Pickup alerts</strong> option (On by default) alongside Healthlink, Deathlink, and Instant pickups.</li>
+              <li><strong>Run replay viewer.</strong> Records your route and automatically exports a single self-contained <code>replays/replay.html</code> (on quit, leaving gameplay, or ending) with native-resolution stitched sector maps, zoom/pan, item pickup markers and timestamps, fresh-run resets, and ROM/slot-stamped checkpoints.</li>
+              <li><strong>Cheats &amp; Q.O.L.</strong> Added <strong>Every shot charged</strong> (every beam shot fires charged without holding B or owning Charge Beam, single-player only) and <strong>Warp keeps progress</strong> (keeps items, map, and clock on randomizer Warp to start without overwriting your save). <strong>Single wall jump</strong> now works during Screw Attack, and Roaming SA-X / Infection levels use dropdown pickers.</li>
+              <li><strong>Audio, sprites &amp; camera zoom polish.</strong> Added a real-time FFT spectrum level meter on the Music/SFX page, per-track volume trim and loop points, an in-game <strong>Now playing</strong> indicator, reference-sheet <code>MFS4</code> sprite pack importing, preview-sheet BMP export, launcher pack/list caching, and camera zoom-out fixes for liquid rows and sprite-slot flashes.</li>
+            </ul>
+          </div>
+          <div>
+            <h3>1.3.19 <time datetime="2026-12-09">2026-12-09</time></h3>
+            <ul>
+              <li><strong>Roaming SA-X AI: fixed doorway &amp; directional swiveling.</strong> Fixed <code>SPRITE_STATUS_FACING_RIGHT</code> (<code>1&lt;&lt;9</code>) and <code>SPRITE_STATUS_X_FLIP</code> (<code>1&lt;&lt;6</code>) bitmasks (eliminating on-the-spot swiveling when chasing rightward and fixing right-facing Super Missiles), fixed <code>SPOSE_USING_ELEVATOR</code> (<code>23</code>), decoded <code>CLIPDATA_TILEMAP_FLAG</code> (<code>0x8000</code>) dynamic tiles and live <code>gHatchData</code> state so SA-X steps cleanly through opened doors and broken blocks instead of getting trapped swiveling inside doorways, added slope/tank/stop-enemy passability and a room-edge doorway emergence guard, removed the <code>far_behind</code> cooldown bypass, and eliminated the 1-frame <code>kPoseRunningInit</code> fallthrough bounce.</li>
+              <li><strong>Roaming SA-X AI: overhang-safe vertical jumps &amp; relentless closing.</strong> Upward jumps next to solid overhanging platforms now climb vertically up the clear shaft column until SA-X&#x27;s feet clear the platform top before boosting horizontally onto the ledge (preventing ceiling head-bonks and falls), with upgraded 3-block jump arcs, Space-Jump apex recovery boosts, and a brief 28-frame sprint window between Ice Beam shots so SA-X closes distance instead of standing still firing beams.</li>
+            </ul>
+          </div>
           <div>
             <h3>1.3.18 <time datetime="2026-12-08">2026-12-08</time></h3>
             <ul>
