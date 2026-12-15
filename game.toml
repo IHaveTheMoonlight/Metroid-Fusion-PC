@@ -319,6 +319,11 @@ mode = "thumb"
 note = "GetSpriteWeakness: keeps charged Ice Beam shots damaging the roaming SA-X instead of freezing it"
 
 [[mod_function_hook]]
+addr = 0x0800FE18
+mode = "thumb"
+note = "SpriteUtilTakeDamageFromSprite: the roaming SA-X's Power Bombs hit for 50 (difficulty-scaled)"
+
+[[mod_function_hook]]
 addr = 0x08020284
 mode = "thumb"
 note = "Gunship: fast save loading skips the beam-down wait right after spawning"

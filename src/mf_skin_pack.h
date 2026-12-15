@@ -56,6 +56,9 @@ public:
     unsigned scale() const { return scale_; }
     std::size_t tile_byte_size() const { return 32u * scale_ * scale_; }
     bool has_frames() const { return !bindings_.empty(); }
+    // Takes `other`'s palette records over this pack's (a colours-only pack
+    // recolouring full-body art).
+    void merge_palettes(const MfSkinPack& other);
     bool empty() const { return records_.empty() && bindings_.empty(); }
 
 private:
@@ -95,9 +98,14 @@ const MfSkinPack& mf_local_skin();
 const MfSkinPack& mf_peer_skin(unsigned seat);
 
 // The SA-X enemy's own pack (sax.mfs next to the EXE): a full-body pack drawn
-// over the SA-X, or just colours. Without one the SA-X is drawn as the
-// cartridge Samus (mf_sax_cartridge_frame) in the SA-X suit colours.
+// over the SA-X, or just colours. Without a full-body sax.mfs the SA-X uses
+// the pack built into the EXE (recoloured by a colours-only sax.mfs); builds
+// without one keep the vanilla SA-X sprite, or the cartridge Samus look.
 void mf_load_local_sax_skin(const std::filesystem::path& path);
+// The built-in SA-X pack (assets/sprites/sax_builtin.mfs, SA-X art by
+// TheMa-X), linked in as a resource; empty when the build has none.
+std::string_view mf_builtin_sax_pack_bytes();
+bool mf_builtin_sax_pack(MfSkinPack& out);
 const MfSkinPack& mf_local_sax_skin();
 
 // One SA-X body frame (ROM offsets of its OAM list and top-gfx data, as in
@@ -129,5 +137,38 @@ bool mf_sax_resolve_frame(const MfSkinPack& pack, std::uint32_t sax_oam,
 bool mf_sax_cartridge_frame(const std::uint8_t* rom, std::size_t rom_size,
                             std::uint32_t sax_oam, std::uint32_t sax_gfx,
                             MfSkinPack::ResolvedFrame& out);
+
+// Samus's front-facing elevator frame (SPOSE_USING_ELEVATOR frame 2): the
+// roaming SA-X's elevator ride draws this in place of the side-facing
+// standing frame the game's SA-X poses give it. The pack form is the
+// binding the SA-X pack carries for that Samus frame; the baked form is
+// the same frame from the author's sprite pack (mf_sax_elevator_art.inc),
+// used when no SA-X pack provides it. Neither carries the pad (in game
+// it rides in Samus's arm-cannon slot); mf_skin composites it under the
+// feet. Offsets are relative to the sprite origin, which the elevator
+// frame shares with the standing frames it replaces.
+bool mf_sax_pack_elevator_frame(const MfSkinPack& pack,
+                                MfSkinPack::ResolvedFrame& out);
+bool mf_sax_pack_has_elevator_frame(const MfSkinPack& pack);
+bool mf_sax_cartridge_elevator_frame(const std::uint8_t* rom,
+                                     std::size_t rom_size,
+                                     MfSkinPack::ResolvedFrame& out);
+// Any Samus frame (ROM offsets of her OAM list and body/legs graphics, as
+// samus.mfs bindings key them) drawn from `rom` at 1x without its arm
+// cannon, for SA-X moves the game's SA-X has no frames for (its
+// shinespark) when the SA-X pack does not cover them. Offsets are relative
+// to the sprite origin.
+bool mf_sax_cartridge_samus_frame(const std::uint8_t* rom, std::size_t rom_size,
+                                  std::uint32_t oam, std::uint32_t body, std::uint32_t legs,
+                                  MfSkinPack::ResolvedFrame& out);
+// The front-facing elevator frame baked in from the author's sprite
+// pack (src/mf_sax_elevator_art.inc), for SA-X rides when the installed
+// SA-X pack has no elevator frame of its own. `scale` receives the
+// art's pixels per GBA pixel.
+bool mf_sax_baked_elevator_frame(MfSkinPack::ResolvedFrame& out, unsigned& scale);
+// The elevator pad's native 32x8 pixels (4bpp, stride 16), from the
+// arm-cannon elevator graphics the game draws Samus's ride pad with.
+bool mf_sax_elevator_pad_pixels(const std::uint8_t* rom, std::size_t rom_size,
+                                std::vector<std::uint8_t>& pixels);
 void mf_set_peer_skin(unsigned seat, MfSkinPack pack);
 void mf_clear_peer_skins();

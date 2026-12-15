@@ -53,6 +53,15 @@
 //     alone, so blocks break exactly as before and a hidden tank still has to
 //     be uncovered. BlockDestroyBombChainBlock gets the original tile back
 //     first, because it draws the rubble from the tile it finds.
+//   * Warp keeps progress (randomizer seeds): MARS's "Warp to start" writes
+//     the starting room into the save slot's EWRAM copy and reloads it, so
+//     everything since the last save is lost. Just before that reload
+//     (EasySleepMenuSubroutine's `bl ReloadAtStart`) the game's own
+//     Sram_QuickSave(1) runs first, returning to a header trap, so the slot
+//     holds the current progress; Samus's own state (pose, speed, animation)
+//     is put back as it was saved, the way the warp has always loaded her.
+//     A slot that was never saved would load as a new game, so it counts as
+//     saved for that one reload. The save file is only written when you save.
 
 #include "mf_extras.h"
 
@@ -72,10 +81,14 @@
 #include <string>
 #include <vector>
 
+extern "C" unsigned long long g_runtime_state_epoch;
+
 namespace {
 
 // --- Guest layout ---------------------------------------------------------------
 constexpr uint32_t kInGameHandler = 0x0800DD24;
+constexpr uint32_t kSamusCheckShooting = 0x08005C84;  // sets gSamusData.newProjectile
+constexpr uint32_t kChargeShotTrap = 0x08000060;       // header logo data, never executed
 constexpr uint32_t kSamusSetHurtPose = 0x08009790;
 constexpr uint32_t kInGameTimerUpdate = 0x08068660;
 constexpr uint32_t kSamusCheckPlayLowHealthSound = 0x0800C134;
@@ -98,6 +111,20 @@ constexpr uint32_t kPauseScreenMapHandler = 0x0807552C;
 constexpr uint32_t kPauseDebugStores[] = {0x08076A2E, 0x080771EA};
 constexpr uint32_t kMinimapCopyTileGfx = 0x08075368;       // literal +0x58: sMinimapTilesGfx
 constexpr uint32_t kBlockDestroyBombChainBlock = 0x0806AF4C;
+// Warp keeps progress. MARS replaces EasySleepMenuSubroutine's sleep code
+// from 0x0807EE12 (start-warp.s); its reload step is the bl at 0x0807EE40.
+constexpr uint32_t kWarpMenuCode = 0x0807EE12;
+constexpr uint32_t kWarpReloadCall = 0x0807EE40;
+constexpr uint32_t kSramQuickSave = 0x0807F3AC;   // (1): world data + SramWrite_ToEwram
+constexpr uint32_t kSaveFilePointers = 0x0858225C;  // the 3 slots' EWRAM copies
+constexpr uint32_t kWarpTrap = 0x08000090;          // header logo data, never executed
+constexpr uint32_t gCurrentSaveSlot = 0x03000B8D;
+constexpr uint32_t gFileInfo = 0x03000B94;          // 3 x 0x14; +0: the slot has a save
+constexpr uint32_t kFileInfoSize = 0x14;
+constexpr uint32_t kSaveFileSize = 0x1200;
+constexpr uint32_t kSaveChecksum = 0x10;            // u32 sum, then its complement
+constexpr uint32_t kSaveSamusState = 0x60;          // gSamusData .. 0x0300130F
+constexpr uint32_t kSaveSamusStateSize = 0x64;      // up to gEquipment (+0xC4)
 constexpr uint32_t kBlockApplyClipdataAction = 0x0806B424;  // literal +0x34: tilemap behaviors
 constexpr uint32_t kBgClipSetBg1BlockValueCommon = 0x0806C6E4;  // literal +0xCC: sCommonTilemap
 constexpr uint32_t kMinimapTilesGfx = 0x08561FA8;
@@ -119,6 +146,8 @@ constexpr uint32_t gEquipment = 0x03001310;
 constexpr uint32_t kCurrentEnergy = gEquipment + 0x0, kMaxEnergy = gEquipment + 0x2;
 constexpr uint32_t kCurrentMissiles = gEquipment + 0x4, kMaxMissiles = gEquipment + 0x6;
 constexpr uint32_t kCurrentPowerBombs = gEquipment + 0x8, kMaxPowerBombs = gEquipment + 0x9;
+constexpr uint32_t kBeamStatus = gEquipment + 0xA;          // BF_CHARGE_BEAM = bit 0
+constexpr uint32_t kNewProjectile = gSamusData + 0x09;      // 1 = beam, 5 = charged beam
 constexpr uint32_t gNonGameplayRam = 0x03001484;
 constexpr uint32_t gColorFading = 0x03004E58;  // type, stage, fadeTimer
 constexpr uint32_t gCurrentArea = 0x0300002C, gCurrentRoom = 0x0300002D;
@@ -154,9 +183,15 @@ MfExtrasOptions g_opts;
 bool g_active = false;  // solo run with the hooks installed
 std::string g_config_path;
 bool g_infinite_health = false, g_infinite_missiles = false, g_infinite_pbs = false;
+bool g_charged_shots = false;
+bool g_charge_ok = false, g_charge_registered = false;
+bool g_charge_active = false;  // re-entry guard for the trap dispatch
+uint32_t g_charge_return = 0;
 bool g_reveal_map = false, g_reveal_items = false, g_reveal_blocks = false;
 bool g_debug_menu = false;
+bool g_warp_keep = false;
 bool g_map_ok = false, g_blocks_ok = false, g_debug_ok = false;  // the ROM has what each needs
+bool g_warp_ok = false;
 // Map tile (0-1023) -> the same tile without its item dot: plain tile in
 // bits 0-9, flips to XOR in bits 10-11, bit 15 set when there is one.
 uint16_t g_strip_item[1024] = {};
@@ -188,6 +223,8 @@ constexpr const char* kRevealMapKey = "reveal_map";
 constexpr const char* kRevealItemsKey = "reveal_items";
 constexpr const char* kRevealBlocksKey = "reveal_blocks";
 constexpr const char* kDebugMenuKey = "debug_menu";
+constexpr const char* kWarpKeepKey = "warp_keeps_progress";
+constexpr const char* kChargedShotsKey = "charged_shots";
 // "assist." keys are greyed out by the runtime while Cheats are off.
 constexpr const char* kHealthItem = "assist.mf_infinite_health";
 constexpr const char* kMissilesItem = "assist.mf_infinite_missiles";
@@ -196,6 +233,8 @@ constexpr const char* kRevealMapItem = "assist.mf_reveal_map";
 constexpr const char* kRevealItemsItem = "assist.mf_reveal_items";
 constexpr const char* kRevealBlocksItem = "assist.mf_reveal_blocks";
 constexpr const char* kDebugMenuItem = "assist.mf_debug_menu";
+constexpr const char* kWarpKeepItem = "assist.mf_warp_keeps_progress";
+constexpr const char* kChargedShotsItem = "assist.mf_charged_shots";
 
 const RecompRuntimeUiItem kMenuItems[] = {
     {kHealthItem, "Cheats", "Infinite health",
@@ -228,6 +267,15 @@ const RecompRuntimeUiItem kMenuItems[] = {
      "instead of the status screen you can set energy, ammo, items, security "
      "levels, maps, the story event and the time, or quick save. Takes "
      "effect the next time you pause. Changes stay if you save.",
+     RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, nullptr, 0, nullptr},
+    {kWarpKeepItem, "Cheats", "Warp keeps progress",
+     "Randomizer seeds: Warp to start takes you to the starting room with "
+     "everything you have done since your last save kept, instead of loading "
+     "that save. Nothing is saved until you save.",
+     RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, nullptr, 0, nullptr},
+    {kChargedShotsItem, "Cheats", "Every shot charged",
+     "Every beam shot fires as a charged attack, no need to hold B to "
+     "charge and no Charge Beam item needed. Missiles are unchanged.",
      RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, nullptr, 0, nullptr},
 };
 
@@ -340,6 +388,40 @@ int on_set_hurt_pose(uint32_t, int, ArmCpuState*) {
         w16(kCurrentEnergy, max ? max : 1);
     }
     return 0;
+}
+
+// Every shot charged: run SamusCheckShooting with a return trap, then
+// upgrade a plain beam projectile to a charged one. (Pinning the charge
+// counter in on_in_game cannot do this: the press frame overwrites it
+// and fires a normal beam immediately.) No Charge Beam item required:
+// the charged-beam spawn path falls back to a charged normal beam, so
+// shots behave as charged attacks with whatever beams are owned.
+int on_charge_shot_entry(uint32_t addr, int, ArmCpuState* cpu) {
+    if (!cpu || g_charge_active || !cheats_on() || !g_charged_shots ||
+        r8(gDemoState) != 0)
+        return 0;
+    g_charge_active = true;
+    g_charge_return = cpu->R[14];
+    cpu->R[14] = kChargeShotTrap | 1u;
+    cpu->R[15] = addr;
+    return 1;
+}
+int on_charge_shot_trap(uint32_t, int, ArmCpuState* cpu) {
+    if (!cpu || !g_charge_return) return 0;
+    g_charge_active = false;
+    if (cheats_on() && g_charged_shots && r8(kNewProjectile) == 1) {
+        // NEW_PROJ_BEAM -> NEW_PROJ_CHARGED_BEAM
+        w8(kNewProjectile, 5);
+        static const bool trace = [] {
+            const char* v = std::getenv("MF_EXTRAS_TRACE");
+            return v && v[0] == '1';
+        }();
+        if (trace) std::fprintf(stderr, "[extras] shot charged (beams=0x%02X)\n",
+                                static_cast<unsigned>(r8(kBeamStatus)));
+    }
+    cpu->R[15] = g_charge_return & ~1u;
+    g_charge_return = 0;
+    return 1;
 }
 
 // --- Accurate clock -----------------------------------------------------------------
@@ -760,6 +842,80 @@ int on_pause_debug(uint32_t pc, int, ArmCpuState* cpu) {
 constexpr const char* kPauseDebugHookId = "mf-extras-pause-debug";
 bool g_debug_registered = false;
 
+// Warp keeps progress: at the warp's reload call, save to the slot's EWRAM
+// copy first (Sram_QuickSave(1), returning to kWarpTrap), then let the
+// reload run. Stage 1: the save is running; 2: let the reload call through.
+uint32_t g_save_files[3] = {};
+int g_warp_stage = 0;
+unsigned long long g_warp_epoch = 0;
+uint32_t g_warp_file = 0;
+uint8_t g_warp_samus[kSaveSamusStateSize] = {};
+ArmCpuState g_warp_saved{};
+// A slot never saved loads as a new game; it is marked saved for the reload
+// only, so a Game Over afterwards still starts over as before.
+bool g_warp_unsaved = false;
+
+bool warp_keeps_progress() {
+    return cheats_on() && g_warp_ok && g_warp_keep && r8(gDemoState) == 0;
+}
+int on_warp_reload(uint32_t pc, int, ArmCpuState* cpu) {
+    if (pc == kWarpReloadCall + 4) {  // the reload has loaded the slot
+        if (g_warp_unsaved) w8(gFileInfo + kFileInfoSize * r8(gCurrentSaveSlot), 0);
+        g_warp_unsaved = false;
+        return 0;
+    }
+    if (!cpu || pc != kWarpReloadCall) return 0;
+    if (g_warp_stage != 0 && g_warp_epoch != g_runtime_state_epoch) g_warp_stage = 0;
+    if (g_warp_stage == 2) {
+        g_warp_stage = 0;
+        return 0;
+    }
+    if (g_warp_stage != 0 || !warp_keeps_progress()) return 0;
+    const uint8_t slot = r8(gCurrentSaveSlot);
+    if (slot >= 3) return 0;
+    const uint8_t* file = ptr(g_save_files[slot], kSaveFileSize);
+    if (!file) return 0;
+    g_warp_file = g_save_files[slot];
+    std::memcpy(g_warp_samus, file + kSaveSamusState, sizeof(g_warp_samus));
+    g_warp_saved = *cpu;
+    g_warp_epoch = g_runtime_state_epoch;
+    g_warp_stage = 1;
+    cpu->R[0] = 1;
+    cpu->R[14] = kWarpTrap | 1u;
+    cpu->R[15] = kSramQuickSave;
+    return 1;
+}
+int on_warp_trap(uint32_t, int, ArmCpuState* cpu) {
+    if (!cpu || g_warp_stage != 1) return 0;
+    if (uint8_t* file = ptr(g_warp_file, kSaveFileSize)) {
+        // Samus herself as last saved (the reload starts her on a save pad
+        // pose either way), then the slot's checksum as SramWrite_ToEwram
+        // computes it.
+        std::memcpy(file + kSaveSamusState, g_warp_samus, sizeof(g_warp_samus));
+        uint32_t sum = 0, word = 0, zero = 0, ones = ~0u;
+        std::memcpy(file + kSaveChecksum, &zero, 4);
+        std::memcpy(file + kSaveChecksum + 4, &ones, 4);
+        for (uint32_t i = 0; i < kSaveFileSize; i += 4) {
+            std::memcpy(&word, file + i, 4);
+            sum += word;
+        }
+        const uint32_t inverse = ~sum;
+        std::memcpy(file + kSaveChecksum, &sum, 4);
+        std::memcpy(file + kSaveChecksum + 4, &inverse, 4);
+    }
+    const uint32_t info = gFileInfo + kFileInfoSize * r8(gCurrentSaveSlot);
+    g_warp_unsaved = r8(info) == 0;
+    if (g_warp_unsaved) w8(info, 1);
+    std::memcpy(cpu->R, g_warp_saved.R, sizeof(cpu->R));
+    cpu->cpsr = g_warp_saved.cpsr;
+    cpu->R[15] = kWarpReloadCall;
+    g_warp_stage = 2;
+    std::fprintf(stderr, "extras: warp keeps progress\n");
+    return 1;
+}
+constexpr const char* kWarpHookId = "mf-extras-warp";
+bool g_warp_registered = false;
+
 // Once a frame from InGameHandler.
 void update_reveals() {
     if (r16(gMainGameMode) != kGameModeInGame) return;
@@ -846,6 +1002,41 @@ bool rom_bytes(const std::uint8_t* rom, std::size_t size, uint32_t addr,
     return std::memcmp(rom + off, want.begin(), want.size()) == 0;
 }
 
+// MARS's Warp to start (start-warp.s): the sleep menu code it writes, a bl
+// at 0x0807EE40 to a ReloadAtStart that starts `push {r4, r5, lr}` and
+// writes the slot's area (`strb r0, [r1, #0x1D]`), the stock
+// Sram_QuickSave, and save slots in EWRAM.
+bool warp_layout(const std::uint8_t* rom, std::size_t size) {
+    if (!rom_bytes(rom, size, kWarpMenuCode,
+                   {0x0D, 0x4C, 0xA3, 0x78, 0x01, 0x2B, 0x09, 0xDC, 0x0C, 0x4A, 0x10, 0x88,
+                    0x0C, 0x49, 0x08, 0x40, 0x10, 0x80, 0x01, 0x20, 0x00, 0x21, 0xF5, 0xF7,
+                    0x20, 0xFD, 0x29, 0xE0, 0x08, 0x2B, 0x06, 0xDA, 0x5B, 0x08, 0x25, 0xD3,
+                    0x07, 0x49, 0x08, 0x88, 0x01, 0x30, 0x08, 0x80, 0x20, 0xE0}) ||
+        !rom_bytes(rom, size, kWarpReloadCall + 4, {0x1D, 0xE0}) ||
+        !rom_bytes(rom, size, kSramQuickSave, {0x00, 0xB5, 0x81, 0xB0, 0x00, 0x06, 0x00, 0x0E}))
+        return false;
+    const std::size_t call = kWarpReloadCall - 0x08000000u;
+    if (call + 4 > size) return false;
+    const uint16_t hi = static_cast<uint16_t>(rom[call] | rom[call + 1] << 8);
+    const uint16_t lo = static_cast<uint16_t>(rom[call + 2] | rom[call + 3] << 8);
+    if ((hi & 0xF800) != 0xF000 || (lo & 0xF800) != 0xF800) return false;
+    int32_t offset = static_cast<int32_t>((hi & 0x7FFu) << 12 | (lo & 0x7FFu) << 1);
+    if (offset & 0x400000) offset -= 0x800000;
+    const uint32_t reload = kWarpReloadCall + 4 + static_cast<uint32_t>(offset);
+    if (!rom_bytes(rom, size, reload, {0x30, 0xB5}) ||
+        !rom_bytes(rom, size, reload + 0x10, {0x48, 0x77}))
+        return false;
+    for (int slot = 0; slot < 3; ++slot) {
+        const std::size_t off = kSaveFilePointers - 0x08000000u + 4u * slot;
+        if (off + 4 > size) return false;
+        std::memcpy(&g_save_files[slot], rom + off, 4);
+        if (g_save_files[slot] < 0x02000000u ||
+            g_save_files[slot] - 0x02000000u + kSaveFileSize > 0x40000u)
+            return false;
+    }
+    return true;
+}
+
 bool registered = false;
 
 struct Cheat {
@@ -861,6 +1052,8 @@ const Cheat kCheatList[] = {
     {kRevealItemsItem, kRevealItemsKey, &g_reveal_items},
     {kRevealBlocksItem, kRevealBlocksKey, &g_reveal_blocks},
     {kDebugMenuItem, kDebugMenuKey, &g_debug_menu},
+    {kWarpKeepItem, kWarpKeepKey, &g_warp_keep},
+    {kChargedShotsItem, kChargedShotsKey, &g_charged_shots},
 };
 const Cheat* find_cheat(const char* item) {
     if (!item) return nullptr;
@@ -918,6 +1111,12 @@ void mf_extras_init(const std::uint8_t* rom, std::size_t size, const char* confi
     g_reveal_items = mf_extras_cheat_read(g_config_path.c_str(), kRevealItemsKey);
     g_reveal_blocks = mf_extras_cheat_read(g_config_path.c_str(), kRevealBlocksKey);
     g_debug_menu = mf_extras_cheat_read(g_config_path.c_str(), kDebugMenuKey);
+    g_warp_keep = mf_extras_cheat_read(g_config_path.c_str(), kWarpKeepKey);
+    g_charged_shots = mf_extras_cheat_read(g_config_path.c_str(), kChargedShotsKey);
+    g_warp_ok = false;
+    g_warp_stage = 0;
+    g_warp_unsaved = false;
+    if (g_warp_registered) gba_mod_set_function_hook_enabled(kWarpHookId, 0);
     g_map_applied = g_items_applied = false;
     std::memset(g_map_added, 0, sizeof(g_map_added));
     g_map_raw_pending = false;
@@ -959,14 +1158,40 @@ void mf_extras_init(const std::uint8_t* rom, std::size_t size, const char* confi
         registered = true;
     }
     for (const Hook& h : kHooks) gba_mod_set_function_hook_enabled(h.id, 1);
+    g_warp_ok = warp_layout(rom, size);
+    if (g_warp_ok) {
+        if (!g_warp_registered) {
+            gba_mod_register_function_entry_plugin(kWarpHookId, kWarpReloadCall, 1, &on_warp_reload);
+            gba_mod_register_function_entry_plugin(kWarpHookId, kWarpReloadCall + 4, 1, &on_warp_reload);
+            gba_mod_register_function_entry_plugin(kWarpHookId, kWarpTrap, 1, &on_warp_trap);
+            g_warp_registered = true;
+        }
+        gba_mod_set_function_hook_enabled(kWarpHookId, 1);
+    }
+    // Every-shot-charged (separate signature gate, like warp/debug, so a
+    // ROM whose SamusCheckShooting entry differs only loses this cheat).
+    g_charge_ok = rom_bytes(rom, size, kSamusCheckShooting, {0x10, 0xB5, 0x00, 0x24});
+    if (g_charge_ok) {
+        if (!g_charge_registered) {
+            gba_mod_register_function_entry_plugin("mf-extras-charge-shot",
+                                                   kSamusCheckShooting, 1, &on_charge_shot_entry);
+            gba_mod_register_function_entry_plugin("mf-extras-charge-shot-trap",
+                                                   kChargeShotTrap, 1, &on_charge_shot_trap);
+            g_charge_registered = true;
+        }
+        gba_mod_set_function_hook_enabled("mf-extras-charge-shot", 1);
+        gba_mod_set_function_hook_enabled("mf-extras-charge-shot-trap", 1);
+    }
     g_active = true;
     std::fprintf(stderr,
                  "extras: doors=%d elevators=%d clock=%d no_alarm=%d text=%d map_stats=%d "
-                 "cheats(health=%d missiles=%d pbs=%d map=%d/%d items=%d blocks=%d/%d debug=%d/%d)\n",
+                 "cheats(health=%d missiles=%d pbs=%d map=%d/%d items=%d blocks=%d/%d debug=%d/%d "
+                 "warp=%d/%d charged=%d/%d)\n",
                  g_opts.fast_doors, g_opts.fast_elevators, g_opts.accurate_clock,
                  g_opts.no_low_health_alarm, g_opts.fast_text, g_opts.map_stats, g_infinite_health,
                  g_infinite_missiles, g_infinite_pbs, g_reveal_map, g_map_ok, g_reveal_items,
-                 g_reveal_blocks, g_blocks_ok, g_debug_menu, g_debug_ok);
+                 g_reveal_blocks, g_blocks_ok, g_debug_menu, g_debug_ok, g_warp_keep, g_warp_ok,
+                 g_charged_shots, g_charge_ok ? 1 : 0);
 }
 
 const void* mf_extras_menu_items(std::size_t* count) {
@@ -999,5 +1224,7 @@ int mf_extras_ui_enabled(const char* key) {
     if (c->flag == &g_reveal_map) return g_map_ok ? 1 : 0;
     if (c->flag == &g_reveal_items) return g_map_ok && g_reveal_map ? 1 : 0;
     if (c->flag == &g_reveal_blocks) return g_blocks_ok ? 1 : 0;
+    if (c->flag == &g_warp_keep) return g_warp_ok ? 1 : 0;
+    if (c->flag == &g_charged_shots) return g_charge_ok ? 1 : 0;
     return 1;
 }

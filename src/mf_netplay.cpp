@@ -13,6 +13,7 @@
 #include "multiplayer_launch.h"
 #include "runtime.h"
 #include "mini_json.h"
+#include "mf_coop.h"
 #include "mf_skin_pack.h"
 #include "sha1.h"
 
@@ -491,7 +492,9 @@ struct State {
     bool in_room = false;
     bool host = false;
     bool is_private = false;
-    uint32_t host_game_options = 0;  // pre-create host selection (all off by default)
+    // pre-create host selection: Healthlink/Deathlink/Instant pickups off,
+    // Pickup alerts on (matching the Q.O.L/Extras default).
+    uint32_t host_game_options = MF_COOP_OPT_PICKUP_ALERTS;
     uint32_t room_game_options = 0;  // active room's agreed multiplayer options
     int seat = 0;
     int max_slots = kMinPlayers;
@@ -501,6 +504,12 @@ struct State {
     uint32_t session = 0;
     std::string bind_endpoint;
     bool started = false;
+    bool local_coop = false;          // loopback launch armed by the launcher button
+    bool local_coop_spawned = false;  // peer window already spawned for it
+    unsigned local_port = 0;
+    uint32_t local_session = 0;
+    std::string local_rom_path;   // host's selected ROM (pinned for the peer)
+    std::string local_bios_path;  // host's selected BIOS (pinned for the peer)
     bool local_ready = false;
     bool auto_ready_sent = false;
     bool launch_pending = false;
@@ -679,6 +688,7 @@ bool poll_room() {
         if (v.flag("healthlink", (g.room_game_options & 1u) != 0)) opts |= 1u;
         if (v.flag("deathlink", (g.room_game_options & 2u) != 0)) opts |= 2u;
         if (v.flag("instant_pickups", (g.room_game_options & 4u) != 0)) opts |= 4u;
+        if (v.flag("pickup_alerts", (g.room_game_options & 8u) != 0)) opts |= 8u;
         g.room_game_options = opts;
     }
     g.relay = v.str("relay", g.relay);
@@ -1005,6 +1015,7 @@ int cb_create(void*, const char* lobby_name, char* host_endpoint,
         ",\"healthlink\":" + ((g.host_game_options & 1u) ? "true" : "false") +
         ",\"deathlink\":" + ((g.host_game_options & 2u) ? "true" : "false") +
         ",\"instant_pickups\":" + ((g.host_game_options & 4u) ? "true" : "false") +
+        ",\"pickup_alerts\":" + ((g.host_game_options & 8u) ? "true" : "false") +
         ",\"bind\":" + quote(kRelayBind) + ",\"version\":" + quote(kVersion) +
         identity_fields() + "}";
     const HttpResponse r = mf_api_request("POST", "/mf/lobby/create", body);
@@ -1032,6 +1043,7 @@ int cb_create(void*, const char* lobby_name, char* host_endpoint,
         if (v.flag("healthlink", (g.host_game_options & 1u) != 0)) opts |= 1u;
         if (v.flag("deathlink", (g.host_game_options & 2u) != 0)) opts |= 2u;
         if (v.flag("instant_pickups", (g.host_game_options & 4u) != 0)) opts |= 4u;
+        if (v.flag("pickup_alerts", (g.host_game_options & 8u) != 0)) opts |= 8u;
         g.room_game_options = opts;
     }
     g.in_room = true;
@@ -1113,6 +1125,7 @@ int cb_join(void*, const char* lobby_id, const char* password, char* guest_bind)
         if (v.flag("healthlink", false)) opts |= 1u;
         if (v.flag("deathlink", false)) opts |= 2u;
         if (v.flag("instant_pickups", false)) opts |= 4u;
+        if (v.flag("pickup_alerts", true)) opts |= 8u;  // on by default
         g.room_game_options = opts;
     }
     g.in_room = true;
@@ -1238,6 +1251,7 @@ int cb_request_start(void*, const RecompLauncherCSettings*) {
             if (room.flag("healthlink", (g.room_game_options & 1u) != 0)) opts |= 1u;
             if (room.flag("deathlink", (g.room_game_options & 2u) != 0)) opts |= 2u;
             if (room.flag("instant_pickups", (g.room_game_options & 4u) != 0)) opts |= 4u;
+            if (room.flag("pickup_alerts", (g.room_game_options & 8u) != 0)) opts |= 8u;
             g.room_game_options = opts;
         }
         parse_members(room, g.host, g.seat);
@@ -1249,8 +1263,182 @@ int cb_request_start(void*, const RecompLauncherCSettings*) {
 int cb_launch_pending(void*) { return g.launch_pending ? 1 : 0; }
 void cb_clear_launch_pending(void*) { g.launch_pending = false; }
 
+std::filesystem::path self_executable_path() {
+#if defined(_WIN32)
+    char buf[1024] = {};
+    const DWORD n = GetModuleFileNameA(nullptr, buf, sizeof(buf));
+    if (n && n < sizeof(buf)) return buf;
+#elif defined(__linux__)
+    char buf[4096] = {};
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) return std::string(buf, static_cast<size_t>(n));
+#endif
+    return g.directory / "MetroidFusionPC.exe";
+}
+
+// Detached copy of this EXE as the local co-op peer window (seat 1).
+// Paths are absolutized against the EXE directory (the child's working
+// directory is not guaranteed), and the peer's stdout/stderr go to
+// saves/local_coop_peer.log so a failed start is diagnosable.
+bool spawn_local_coop_peer(unsigned port, std::uint32_t session) {
+    const auto exe = self_executable_path();
+    const auto exe_dir = exe.parent_path();
+    auto absolutize = [&](const std::string& p) {
+        std::filesystem::path path(p);
+        if (path.is_relative()) path = exe_dir / path;
+        std::error_code ec;
+        auto abs = std::filesystem::absolute(path, ec);
+        return ec ? path.string() : abs.string();
+    };
+    std::vector<std::string> argv = {
+        exe.string(), "--window", "--save",
+        absolutize("saves/local_coop_p2.sav"),
+        "--netplay-bind", "127.0.0.1:" + std::to_string(port + 1),
+        "--netplay-peer", "127.0.0.1:" + std::to_string(port),
+        "--netplay-seat", "1",
+        "--netplay-session", std::to_string(session),
+        "--netplay-slots", "2",
+        // Match-parameter parity: the handshake identity includes the
+        // input delay, so the peer must use the host's fill_launch value.
+        "--netplay-delay", "2",
+        // Pin the peer to the host's exact files/options so the startup
+        // identities match (the caches beside the EXE may resolve a
+        // different ROM/BIOS than the launcher selection). Local co-op
+        // always launches with game options 0 on both sides.
+        "--netplay-game-options", "0",
+        "--netplay-per-player-input",
+    };
+    if (!g.local_rom_path.empty()) {
+        argv.push_back("--rom");
+        argv.push_back(absolutize(g.local_rom_path));
+    }
+    if (!g.local_bios_path.empty()) {
+        argv.push_back("--bios");
+        argv.push_back(absolutize(g.local_bios_path));
+    }
+    const auto log_path = absolutize("saves/local_coop_peer.log");
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(
+            std::filesystem::path(log_path).parent_path(), ec);
+    }
+#if defined(_WIN32)
+    std::string cmd;
+    for (const auto& a : argv) {
+        if (!cmd.empty()) cmd += ' ';
+        cmd += '"';
+        for (char ch : a) {
+            if (ch == '"') cmd += '\\';
+            cmd += ch;
+        }
+        cmd += '"';
+    }
+    // No STARTF_USESTDHANDLES: a GUI parent's std handles are typically
+    // NULL, and passing those through can kill the child at startup.
+    // The peer redirects its own streams via MF_LOCAL_COOP_PEER_LOG.
+    std::vector<char> env_block;
+    if (LPSTR env = GetEnvironmentStringsA()) {
+        // Copy every string in the block (each NUL-terminated, block
+        // closed by an extra NUL), then append ours before the closer.
+        for (const char* p = env; *p;) {
+            const size_t len = std::strlen(p) + 1;
+            env_block.insert(env_block.end(), p, p + len);
+            p += len;
+        }
+        const std::string extra = "MF_LOCAL_COOP_PEER_LOG=" + log_path;
+        env_block.insert(env_block.end(), extra.begin(), extra.end());
+        env_block.push_back('\0');
+        env_block.push_back('\0');
+        FreeEnvironmentStringsA(env);
+    }
+    STARTUPINFOA si{};
+    PROCESS_INFORMATION pi{};
+    si.cb = sizeof(si);
+    const bool ok = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0,
+                                   env_block.empty() ? nullptr : env_block.data(),
+                                   exe_dir.string().c_str(), &si, &pi) != 0;
+    if (!ok) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+#else
+    const pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        setenv("MF_LOCAL_COOP_PEER_LOG", log_path.c_str(), 1);
+        std::vector<char*> cargv;
+        for (auto& a : argv) cargv.push_back(a.data());
+        cargv.push_back(nullptr);
+        execv(cargv[0], cargv.data());
+        _exit(127);
+    }
+    return true;
+#endif
+}
+
+int cb_start_local_coop(void*, const char* rom_path, const char* bios_path) {
+    g.local_coop = true;
+    g.local_rom_path = rom_path ? rom_path : "";
+    g.local_bios_path = bios_path ? bios_path : "";
+    return 1;
+}
+
 int cb_fill_launch(void*, RecompLauncherCNetplayLaunch* out) {
-    if (!out || !g.in_room || !g.started) return 0;
+    if (!out) return 0;
+    if (g.local_coop && !g.in_room) {
+        // Same-machine second window: host this loopback session (only
+        // once), spawning the peer window as a side effect.
+        if (!g.local_coop_spawned) {
+            g.local_coop_spawned = true;
+#if defined(_WIN32)
+            const auto pid = static_cast<unsigned>(GetCurrentProcessId());
+#else
+            const auto pid = static_cast<unsigned>(getpid());
+#endif
+            g.local_port = 21000u + (pid % 15000u) * 2u;
+            g.local_session =
+                (pid * 2654435761u) ^ static_cast<std::uint32_t>(std::time(nullptr));
+            if (!g.local_session) g.local_session = 1;
+            if (!spawn_local_coop_peer(g.local_port, g.local_session)) {
+                g.last_error = "Could not start the second window";
+                return 0;
+            }
+            std::fprintf(stderr, "[mf] local co-op: hosting on 127.0.0.1:%u\n",
+                         g.local_port);
+        }
+        std::memset(out, 0, sizeof(*out));
+        out->enabled = 1;
+        out->local_slot = 0;
+        out->input_player = -1;
+        std::snprintf(out->bind_hostport, sizeof(out->bind_hostport),
+                      "127.0.0.1:%u", g.local_port);
+        std::snprintf(out->peer_hostport, sizeof(out->peer_hostport),
+                      "127.0.0.1:%u", g.local_port + 1);
+        out->session_id = g.local_session;
+        out->input_delay = 2;
+        out->input_prediction = 6;
+        out->max_slots = 2;
+        out->player_count = 2;
+        out->occupied_mask = 3;
+        out->rollback = 1;
+        out->slot_port_valid = 1;
+        out->slot_port[0] = 0;
+        out->slot_port[1] = 1;
+        out->local_coop_per_player_input = 1;
+#if defined(RECOMP_LAUNCHER_HAS_GAME_OPTIONS)
+        out->game_options = 0;
+#endif
+        {
+            std::ofstream host_log(g.directory / "saves" / "local_coop_host.log",
+                                   std::ios::app);
+            host_log << "local launch port=" << g.local_port
+                     << " session=" << g.local_session
+                     << " slot_port=" << out->slot_port[0] << "," << out->slot_port[1]
+                     << " host_game_options=" << g.host_game_options << "\n";
+        }
+        return 1;
+    }
+    if (!g.in_room || !g.started) return 0;
     std::memset(out, 0, sizeof(*out));
     out->enabled = 1;
     out->local_slot = g.seat;
@@ -1284,7 +1472,9 @@ int cb_fill_launch(void*, RecompLauncherCNetplayLaunch* out) {
     for (int seat = 0; seat < players; ++seat)
         out->slot_port[seat] = seat;
 #if defined(RECOMP_LAUNCHER_HAS_GAME_OPTIONS)
-    out->game_options = g.room_game_options;
+    // Mark that these options came from a lobby agreement, so co-op follows
+    // the host's Pickup alerts choice rather than each player's local Q.O.L switch.
+    out->game_options = g.room_game_options | MF_COOP_OPT_LOBBY_LAUNCH;
 #endif
     return 1;
 }
@@ -1328,6 +1518,7 @@ RecompLauncherCNetplayCallbacks make_callbacks() {
     c.launch_pending = cb_launch_pending;
     c.clear_launch_pending = cb_clear_launch_pending;
     c.fill_launch = cb_fill_launch;
+    c.start_local_coop = cb_start_local_coop;
     c.last_error = cb_last_error;
     c.clear_last_error = cb_clear_last_error;
     c.input_delay_get = cb_input_delay_get;
@@ -1358,7 +1549,7 @@ RecompLauncherCNetplayCallbacks make_callbacks() {
         return g.in_room ? g.room_game_options : g.host_game_options;
     };
     c.lobby_game_options_set = [](void*, uint32_t options) {
-        g.host_game_options = options & 7u;
+        g.host_game_options = options & 15u;
     };
 #endif
     return c;
@@ -1379,6 +1570,12 @@ bool mf_http_get(const std::string& url, long timeout_seconds, std::string* body
     if (status) *status = r.status;
     if (error) *error = r.error;
     return r.error.empty() && r.status != 0;
+}
+
+// True when this session is the same-machine two-window local co-op
+// (host armed by the launcher button, or the spawned peer window).
+bool mf_local_coop_active() {
+    return g.local_coop || std::getenv("MF_LOCAL_COOP_PEER_LOG") != nullptr;
 }
 
 void mf_download_peer_skins() {
