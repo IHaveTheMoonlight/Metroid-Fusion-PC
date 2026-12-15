@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.21 — 2026-12-15
+
+- **Fixed Netplay launcher freezes and removed the lobby ready-up requirement.** Lobby authentication, login polling, lobby list refreshes, room status polling, leaving a room, and custom `samus.mfs` skin uploads now run asynchronously off the UI thread so the launcher never freezes when entering Netplay, joining a lobby, or pressing Start. Custom Samus skins are uploaded as raw binary in 64 KiB chunks (halving upload size and avoiding timeouts on large full-body packs), and both client and server no longer require players to ready up before the host can start the match.
+
 ## 1.3.20 — 2026-12-15
 
 - **Pickup alerts is now a lobby option too.** The co-op pickup alert banner can now be toggled by the host on the Netplay **NEW LOBBY** screen (**Pickup alerts**, **On** by default) alongside Healthlink, Deathlink and Instant pickups. The choice is stored with the lobby, shown in the lobby's options list, and applies to everyone in the match (the lobby server carries it too). Local co-op, which has no lobby, still follows the **Co-op pickup alerts** switch under Q.O.L/Extras.

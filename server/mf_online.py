@@ -204,7 +204,7 @@ class Room:
             "seat": 0,
             "account": account["account_id"],
             "name": account["name"],
-            "ready": False,
+            "ready": True,
             "host": True,
             "rom": "",
             "build": "",
@@ -439,7 +439,7 @@ async def lobby_join(request: web.Request) -> web.Response:
         # The account name, like the host's. Older launchers sent an empty
         # name for signed-in players, which showed every guest as "Player".
         "name": account["name"] or _name(data),
-        "ready": False,
+        "ready": True,
         "host": False,
         **_identity(data),
     })
@@ -598,8 +598,15 @@ def _valid_samus_skin(skin: bytes) -> bool:
 
 async def lobby_ready(request: web.Request) -> web.Response:
     account = _require_account(request)
-    data = await _body(request)
-    code = _text(data, "code", 8).strip().upper()
+    is_binary = (request.content_type or "").lower() == "application/octet-stream"
+    if is_binary:
+        code = (request.query.get("code") or "").strip().upper()
+        if not code or len(code) > 8:
+            raise web.HTTPBadRequest(reason="Invalid code")
+        data = {}
+    else:
+        data = await _body(request)
+        code = _text(data, "code", 8).strip().upper()
     room = ROOMS.get(code)
     if room is None:
         return _json_error("That room no longer exists", 404)
@@ -608,21 +615,32 @@ async def lobby_ready(request: web.Request) -> web.Response:
         return _json_error("You are not in that room", 403)
     if room.started:
         return _json_error("That match has already started", 409)
-    ready = bool(data.get("ready"))
-    encoded = data.get("samus_skin", "")
     skin = b""
-    if ready and encoded:
-        if not isinstance(encoded, str) or len(encoded) > MAX_SKIN_BYTES * 2:
+    if is_binary:
+        ready = True
+        raw = await request.read()
+        if len(raw) > MAX_SKIN_BYTES:
             return _json_error("Invalid Samus skin")
-        try:
-            skin = bytes.fromhex(encoded)
-        except ValueError:
-            return _json_error("Invalid Samus skin")
-        if not _valid_samus_skin(skin):
-            return _json_error("Invalid Samus skin")
+        if raw:
+            if not _valid_samus_skin(raw):
+                return _json_error("Invalid Samus skin")
+            skin = raw
+    else:
+        ready = bool(data.get("ready", True))
+        encoded = data.get("samus_skin", "")
+        if ready and encoded:
+            if not isinstance(encoded, str) or len(encoded) > MAX_SKIN_BYTES * 2:
+                return _json_error("Invalid Samus skin")
+            try:
+                skin = bytes.fromhex(encoded)
+            except ValueError:
+                return _json_error("Invalid Samus skin")
+            if not _valid_samus_skin(skin):
+                return _json_error("Invalid Samus skin")
     member["samus_skin"] = skin
     member["ready"] = ready
-    _update_identity(member, data)
+    if not is_binary:
+        _update_identity(member, data)
     room.last_active = time.time()
     return web.json_response(room.public(account))
 
@@ -656,8 +674,6 @@ async def lobby_start(request: web.Request) -> web.Response:
         return _json_error("Only the host can start", 403)
     if len(room.members) < MIN_MEMBERS:
         return _json_error("Waiting for at least one more player", 409)
-    if not all(member["ready"] for member in room.members):
-        return _json_error("Every player must be ready", 409)
     mismatch = _identity_mismatch(room)
     if mismatch:
         return _json_error(mismatch, 409)

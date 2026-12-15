@@ -171,8 +171,15 @@ async def main():
             assert r.status == 400
         r = await client.post(ready, headers=ha, json={"code": code, "ready": True, "samus_skin": host_skin.hex()})
         assert r.status == 200, await r.text()
-        r = await client.post("/api/mf/lobby/start", headers=ha, json={"code": code})
-        assert r.status == 409
+        # Raw binary skin upload on /api/mf/lobby/ready?code=... works and validates too.
+        r = await client.post(f"{ready}?code={code}",
+                              headers={**hb, "Content-Type": "application/octet-stream"},
+                              data=b"not-a-skin")
+        assert r.status == 400
+        r = await client.post(f"{ready}?code={code}",
+                              headers={**hb, "Content-Type": "application/octet-stream"},
+                              data=guest_skin)
+        assert r.status == 200, await r.text()
         # Same build, different ROM file: the room lists both and refuses to start.
         build, host_rom, guest_rom = "c" * 64, "1" * 40, "2" * 40
         r = await client.post(ready, headers=ha, json={"code": code, "ready": True, "samus_skin": host_skin.hex(),
@@ -215,6 +222,19 @@ async def main():
         assert r.status == 401
         r = await client.post(ready, headers=hb, json={"code": code, "ready": False})
         assert r.status == 409
+
+        # A fresh 2-player lobby can start immediately with no ready-up step.
+        r = await client.post("/api/mf/lobby/create", headers=ha, json={"name": "No ready gate"})
+        assert r.status == 200, await r.text()
+        nr_code = (await r.json())["code"]
+        assert (await r.json())["members"][0]["ready"] is True
+        r = await client.post("/api/mf/lobby/join", headers=hb, json={"code": nr_code})
+        assert r.status == 200, await r.text()
+        assert all(m["ready"] for m in (await r.json())["members"])
+        r = await client.post("/api/mf/lobby/start", headers=ha, json={"code": nr_code})
+        assert r.status == 200 and (await r.json())["started"] is True, await r.text()
+        r = await client.post("/api/mf/lobby/leave", headers=ha, json={"code": nr_code})
+        assert r.status == 200
 
         # The first packet is replayed when the second peer registers.
         # Subsequent packets are forwarded directly.

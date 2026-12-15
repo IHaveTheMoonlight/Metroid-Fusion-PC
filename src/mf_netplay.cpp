@@ -58,7 +58,7 @@ using json::Value;
 
 constexpr const char* kDefaultApiBase = "https://uwucammie.com/api";
 constexpr const char* kProject = "metroid-fusion";
-constexpr const char* kVersion = "1.3.20";   // also the self-update version
+constexpr const char* kVersion = "1.3.21";   // also the self-update version
 constexpr int kMinPlayers = 2;
 constexpr int kMaxPlayers = 4;
 
@@ -90,7 +90,8 @@ std::wstring wide(const std::string& s) {
 
 HttpResponse http_request(const std::string& method, const std::string& url,
                           const std::string& body, const std::string& bearer,
-                          long timeout_seconds = 12, std::size_t max_bytes = SIZE_MAX) {
+                          long timeout_seconds = 12, std::size_t max_bytes = SIZE_MAX,
+                          const std::string& content_type = "application/json") {
     HttpResponse out;
     URL_COMPONENTS parts{};
     parts.dwStructSize = sizeof(parts);
@@ -132,16 +133,33 @@ HttpResponse http_request(const std::string& method, const std::string& url,
         return out;
     }
     std::wstring headers = L"Accept: application/json\r\n"
-                           L"Content-Type: application/json\r\n"
+                           L"Content-Type: " + wide(content_type) + L"\r\n"
                            L"Origin: https://uwucammie.com\r\n";
     if (!bearer.empty()) headers += L"Authorization: Bearer " + wide(bearer) + L"\r\n";
     WinHttpAddRequestHeaders(request, headers.c_str(), static_cast<DWORD>(-1),
                              WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
-    BOOL ok = WinHttpSendRequest(request,
-                                 WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                 body.empty() ? WINHTTP_NO_REQUEST_DATA : (LPVOID)body.data(),
-                                 static_cast<DWORD>(body.size()),
-                                 static_cast<DWORD>(body.size()), 0);
+    BOOL ok = FALSE;
+    const DWORD total_len = static_cast<DWORD>(body.size());
+    if (body.size() > 65536) {
+        // Stream large uploads in 64 KiB chunks so WinHTTP resets the send
+        // timeout per chunk instead of timing out across the whole payload.
+        ok = WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                WINHTTP_NO_REQUEST_DATA, 0, total_len, 0);
+        std::size_t off = 0;
+        while (ok && off < body.size()) {
+            const DWORD chunk = static_cast<DWORD>(
+                std::min<std::size_t>(65536, body.size() - off));
+            DWORD written = 0;
+            ok = WinHttpWriteData(request, body.data() + off, chunk, &written);
+            if (!ok || written == 0) { ok = FALSE; break; }
+            off += written;
+        }
+    } else {
+        ok = WinHttpSendRequest(request,
+                                WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                body.empty() ? WINHTTP_NO_REQUEST_DATA : (LPVOID)body.data(),
+                                total_len, total_len, 0);
+    }
     if (ok) ok = WinHttpReceiveResponse(request, nullptr);
     if (ok) {
         DWORD status = 0, size = sizeof(status);
@@ -194,7 +212,8 @@ void ensure_curl() {
 
 HttpResponse http_request(const std::string& method, const std::string& url,
                           const std::string& body, const std::string& bearer,
-                          long timeout_seconds = 12, std::size_t max_bytes = SIZE_MAX) {
+                          long timeout_seconds = 12, std::size_t max_bytes = SIZE_MAX,
+                          const std::string& content_type = "application/json") {
     ensure_curl();
     HttpResponse out;
     CURL* curl = curl_easy_init();
@@ -204,7 +223,8 @@ HttpResponse http_request(const std::string& method, const std::string& url,
     }
     struct curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, "Accept: application/json");
-    headers = curl_slist_append(headers, "Content-Type: application/json");
+    const std::string ct_header = "Content-Type: " + content_type;
+    headers = curl_slist_append(headers, ct_header.c_str());
     headers = curl_slist_append(headers, "User-Agent: MetroidFusionPC/1.0");
     // The uwucammie site rejects state-changing requests without its Origin.
     headers = curl_slist_append(headers, "Origin: https://uwucammie.com");
@@ -511,8 +531,15 @@ struct State {
     std::string local_rom_path;   // host's selected ROM (pinned for the peer)
     std::string local_bios_path;  // host's selected BIOS (pinned for the peer)
     bool local_ready = false;
-    bool auto_ready_sent = false;
+    bool skin_upload_started = false;
     bool launch_pending = false;
+    uint64_t room_gen = 0;
+    bool room_poll_in_flight = false;
+    uint64_t list_gen = 0;
+    bool list_in_flight = false;
+    bool list_wanted_after_auth = false;
+    bool auth_in_flight = false;
+    bool login_poll_in_flight = false;
     std::vector<Member> members;
     std::string build;              // this game's netplay build identity
     std::string mismatch_warned;    // last lobby mismatch reported to the player
@@ -530,6 +557,126 @@ struct State {
 };
 
 State g;
+
+struct AuthSnapshot {
+    std::string base;
+    std::string token;
+    std::string session_id;
+    std::string session_secret;
+};
+
+struct BgApiResult {
+    HttpResponse response;
+    bool token_refreshed = false;
+    std::string new_token;
+    long long new_token_expires = 0;
+    std::string new_account_name;
+    std::string new_account_id;
+    bool session_expired = false;
+};
+
+// Results posted by detached HTTP worker threads and drained by cb_pump() on
+// the UI thread. Intentionally heap-leaked (like RelayPinger) so a worker
+// finishing during process exit never touches a destroyed mutex.
+struct AsyncMailbox {
+    std::mutex mu;
+
+    bool auth_done = false;
+    HttpResponse auth_resp;
+
+    bool login_poll_done = false;
+    HttpResponse login_poll_resp;
+    bool login_auth_attempted = false;
+    HttpResponse login_auth_resp;
+
+    bool list_done = false;
+    uint64_t list_gen = 0;
+    BgApiResult list_result;
+
+    bool room_poll_done = false;
+    uint64_t room_gen = 0;
+    BgApiResult room_poll_result;
+
+    bool skin_done = false;
+    uint64_t skin_gen = 0;
+    BgApiResult skin_result;
+};
+
+AsyncMailbox& mailbox() {
+    static AsyncMailbox* instance = new AsyncMailbox();
+    return *instance;
+}
+
+AuthSnapshot snapshot_auth() {
+    return AuthSnapshot{api_base(), g.token, g.session_id, g.session_secret};
+}
+
+// Pure off-thread API request with 401 session-refresh retry. Never touches g.
+BgApiResult bg_api_request(AuthSnapshot auth, const std::string& method,
+                           const std::string& path, const std::string& body,
+                           long timeout_seconds = 10,
+                           const std::string& content_type = "application/json") {
+    BgApiResult out;
+    if (auth.token.empty() && !auth.session_id.empty() && !auth.session_secret.empty()) {
+        const std::string abody =
+            "{\"project\":" + quote(kProject) + ",\"session_id\":" +
+            quote(auth.session_id) + ",\"session_secret\":" + quote(auth.session_secret) + "}";
+        const HttpResponse ar = http_request("POST", auth.base + "/mf/auth", abody, {}, 8);
+        if (ar.status == 401) {
+            out.session_expired = true;
+            out.response = ar;
+            return out;
+        }
+        Value av;
+        std::string aerr;
+        if (ar.ok() && json::parse(ar.body, av, &aerr)) {
+            auth.token = av.str("token");
+            if (!auth.token.empty()) {
+                out.token_refreshed = true;
+                out.new_token = auth.token;
+                out.new_token_expires = av.integer("expires", 0);
+                out.new_account_name = av.str("name");
+                out.new_account_id = av.str("account_id");
+            }
+        }
+        if (auth.token.empty()) {
+            out.response = ar;
+            return out;
+        }
+    }
+    if (auth.token.empty()) {
+        out.response.status = 401;
+        out.response.error = "Sign in with uwucammie to play online";
+        return out;
+    }
+    out.response = http_request(method, auth.base + path, body, auth.token,
+                                timeout_seconds, SIZE_MAX, content_type);
+    if (out.response.status == 401 && !auth.session_id.empty() && !auth.session_secret.empty()) {
+        const std::string abody =
+            "{\"project\":" + quote(kProject) + ",\"session_id\":" +
+            quote(auth.session_id) + ",\"session_secret\":" + quote(auth.session_secret) + "}";
+        const HttpResponse ar = http_request("POST", auth.base + "/mf/auth", abody, {}, 8);
+        if (ar.status == 401) {
+            out.session_expired = true;
+            return out;
+        }
+        Value av;
+        std::string aerr;
+        if (ar.ok() && json::parse(ar.body, av, &aerr)) {
+            const std::string fresh = av.str("token");
+            if (!fresh.empty()) {
+                out.token_refreshed = true;
+                out.new_token = fresh;
+                out.new_token_expires = av.integer("expires", 0);
+                out.new_account_name = av.str("name");
+                out.new_account_id = av.str("account_id");
+                out.response = http_request(method, auth.base + path, body, fresh,
+                                            timeout_seconds, SIZE_MAX, content_type);
+            }
+        }
+    }
+    return out;
+}
 
 long long now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -568,13 +715,7 @@ void load_store() {
         g.account_state = RECOMP_LAUNCHER_ACCOUNT_WAITING;
 }
 
-bool authenticate_session() {
-    if (g.session_id.empty() || g.session_secret.empty()) return false;
-    const std::string body =
-        "{\"project\":" + quote(kProject) + ",\"session_id\":" +
-        quote(g.session_id) + ",\"session_secret\":" + quote(g.session_secret) + "}";
-    const HttpResponse r =
-        http_request("POST", api_base() + "/mf/auth", body, {});
+void apply_auth_response(const HttpResponse& r) {
     if (!r.ok()) {
         if (r.status == 401) {
             g.account_state = RECOMP_LAUNCHER_ACCOUNT_GUEST;
@@ -588,14 +729,14 @@ bool authenticate_session() {
             g.account_state = RECOMP_LAUNCHER_ACCOUNT_FAILED;
             g.account_error = error_from(r);
         }
-        return false;
+        return;
     }
     Value v;
     std::string err;
     if (!json::parse(r.body, v, &err)) {
         g.account_state = RECOMP_LAUNCHER_ACCOUNT_FAILED;
         g.account_error = "Bad response from uwucammie.com";
-        return false;
+        return;
     }
     g.token = v.str("token");
     g.token_expires = v.integer("expires", 0);
@@ -605,7 +746,55 @@ bool authenticate_session() {
                                       : RECOMP_LAUNCHER_ACCOUNT_SIGNED_IN;
     g.account_error.clear();
     save_store();
+}
+
+void apply_bg_token_refresh(const BgApiResult& res) {
+    if (res.session_expired) {
+        g.account_state = RECOMP_LAUNCHER_ACCOUNT_GUEST;
+        g.account_name.clear();
+        g.account_id.clear();
+        g.session_id.clear();
+        g.session_secret.clear();
+        g.token.clear();
+        g.token_expires = 0;
+        save_store();
+        return;
+    }
+    if (res.token_refreshed && !res.new_token.empty()) {
+        g.token = res.new_token;
+        g.token_expires = res.new_token_expires;
+        if (!res.new_account_name.empty()) g.account_name = res.new_account_name;
+        if (!res.new_account_id.empty()) g.account_id = res.new_account_id;
+        g.account_state = RECOMP_LAUNCHER_ACCOUNT_SIGNED_IN;
+        g.account_error.clear();
+        save_store();
+    }
+}
+
+bool authenticate_session() {
+    if (g.session_id.empty() || g.session_secret.empty()) return false;
+    const std::string body =
+        "{\"project\":" + quote(kProject) + ",\"session_id\":" +
+        quote(g.session_id) + ",\"session_secret\":" + quote(g.session_secret) + "}";
+    const HttpResponse r =
+        http_request("POST", api_base() + "/mf/auth", body, {}, 8);
+    apply_auth_response(r);
     return !g.token.empty();
+}
+
+void start_async_auth() {
+    if (g.auth_in_flight || g.session_id.empty() || g.session_secret.empty()) return;
+    g.auth_in_flight = true;
+    const std::string url = api_base() + "/mf/auth";
+    const std::string body =
+        "{\"project\":" + quote(kProject) + ",\"session_id\":" +
+        quote(g.session_id) + ",\"session_secret\":" + quote(g.session_secret) + "}";
+    std::thread([url, body] {
+        HttpResponse r = http_request("POST", url, body, {}, 8);
+        std::lock_guard<std::mutex> lock(mailbox().mu);
+        mailbox().auth_resp = std::move(r);
+        mailbox().auth_done = true;
+    }).detach();
 }
 
 bool ensure_token() {
@@ -668,14 +857,13 @@ void parse_members(const Value& v, bool is_host, int local_seat) {
         if (m.slot == local_seat) g.local_ready = m.ready;
 }
 
-bool poll_room() {
-    if (!g.in_room) return false;
-    std::string path = "/mf/lobby/room?code=" + g.code;
-    if (const int rtt = pinger().rtt(); rtt >= 0) path += "&rtt=" + std::to_string(rtt);
-    const HttpResponse r = mf_api_request("GET", path, {}, 8);
+bool apply_room_response(const HttpResponse& r) {
     if (!r.ok()) {
         g.last_error = error_from(r);
-        if (r.status == 404) g.in_room = false;
+        if (r.status == 404) {
+            g.in_room = false;
+            ++g.room_gen;
+        }
         return false;
     }
     Value v;
@@ -702,6 +890,41 @@ bool poll_room() {
     parse_members(v, g.host, g.seat);
     if (g.started) g.launch_pending = true;
     return true;
+}
+
+void start_async_room_poll() {
+    if (!g.in_room || g.started || g.room_poll_in_flight) return;
+    g.room_poll_in_flight = true;
+    const uint64_t gen = g.room_gen;
+    std::string path = "/mf/lobby/room?code=" + g.code;
+    if (const int rtt = pinger().rtt(); rtt >= 0) path += "&rtt=" + std::to_string(rtt);
+    const AuthSnapshot auth = snapshot_auth();
+    std::thread([gen, path, auth] {
+        BgApiResult res = bg_api_request(auth, "GET", path, {}, 8);
+        std::lock_guard<std::mutex> lock(mailbox().mu);
+        mailbox().room_gen = gen;
+        mailbox().room_poll_result = std::move(res);
+        mailbox().room_poll_done = true;
+    }).detach();
+}
+
+void start_async_skin_upload() {
+    if (!g.in_room || g.skin_upload_started) return;
+    const std::string& bytes = mf_local_skin_bytes();
+    if (bytes.empty()) return;
+    g.skin_upload_started = true;
+    const uint64_t gen = g.room_gen;
+    const std::string path = "/mf/lobby/ready?code=" + g.code;
+    std::string payload = bytes;
+    const AuthSnapshot auth = snapshot_auth();
+    std::thread([gen, path, payload = std::move(payload), auth] {
+        BgApiResult res = bg_api_request(auth, "POST", path, payload, 45,
+                                         "application/octet-stream");
+        std::lock_guard<std::mutex> lock(mailbox().mu);
+        mailbox().skin_gen = gen;
+        mailbox().skin_result = std::move(res);
+        mailbox().skin_done = true;
+    }).detach();
 }
 
 int cb_account_available(void*) { return 1; }
@@ -767,43 +990,40 @@ int cb_account_set_handle(void*, const char* handle) {
 }
 
 void pump_login() {
-    if (!g.login_pending) return;
+    if (!g.login_pending || g.login_poll_in_flight) return;
     const long long now = now_ms();
     if (now < g.poll_after) return;
     g.poll_after = now + g.poll_interval * 1000LL;
+    g.login_poll_in_flight = true;
+    const std::string base = api_base();
     const std::string body =
         "{\"device_id\":" + quote(g.device_id) + ",\"device_secret\":" +
         quote(g.device_secret) + "}";
-    const HttpResponse r = http_request("POST", api_base() + "/game-auth/poll", body, {}, 8);
-    if (r.status == 401) {
-        // Not approved yet is 200 {"status":"pending"}; 401 means the attempt
-        // expired or was already consumed.
-        g.login_pending = false;
-        g.account_state = RECOMP_LAUNCHER_ACCOUNT_FAILED;
-        g.account_error = error_from(r);
-        return;
-    }
-    if (!r.ok()) {
-        g.account_error = error_from(r);
-        return;
-    }
-    Value v;
-    std::string err;
-    if (!json::parse(r.body, v, &err)) return;
-    if (v.str("status") == "pending") return;
-    if (v.str("status") != "approved") return;
-    g.session_id = v.str("session_id");
-    g.session_secret = v.str("session_secret");
-    g.account_name = v.str("name", "Player");
-    g.account_id = v.str("account_id");
-    g.login_pending = false;
-    if (authenticate_session()) {
-        g.account_state = RECOMP_LAUNCHER_ACCOUNT_SIGNED_IN;
-        g.account_error.clear();
-    } else {
-        g.account_state = RECOMP_LAUNCHER_ACCOUNT_FAILED;
-        if (g.account_error.empty()) g.account_error = "Could not finish sign-in";
-    }
+    std::thread([base, body] {
+        HttpResponse r = http_request("POST", base + "/game-auth/poll", body, {}, 8);
+        bool auth_attempted = false;
+        HttpResponse ar;
+        if (r.ok()) {
+            Value v;
+            std::string err;
+            if (json::parse(r.body, v, &err) && v.str("status") == "approved") {
+                const std::string sid = v.str("session_id");
+                const std::string sec = v.str("session_secret");
+                if (!sid.empty() && !sec.empty()) {
+                    auth_attempted = true;
+                    const std::string abody =
+                        "{\"project\":" + quote(kProject) + ",\"session_id\":" +
+                        quote(sid) + ",\"session_secret\":" + quote(sec) + "}";
+                    ar = http_request("POST", base + "/mf/auth", abody, {}, 8);
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lock(mailbox().mu);
+        mailbox().login_poll_resp = std::move(r);
+        mailbox().login_auth_attempted = auth_attempted;
+        mailbox().login_auth_resp = std::move(ar);
+        mailbox().login_poll_done = true;
+    }).detach();
 }
 
 const char* cb_default_url(void*) { return g.lobby_url.c_str(); }
@@ -893,53 +1113,24 @@ int compat_of(Mismatch kind) {
          : kind == Mismatch::Rom ? RECOMP_LAUNCHER_COMPAT_ROM : RECOMP_LAUNCHER_COMPAT_SAME;
 }
 
-int cb_connect(void*) { return ensure_token() ? 0 : -1; }
+int cb_connect(void*) {
+    if (!g.token.empty() && g.token_expires > std::time(nullptr)) return 0;
+    if (!g.session_id.empty() && !g.session_secret.empty()) {
+        start_async_auth();
+        return 0;
+    }
+    g.last_error = "Sign in with uwucammie to play online";
+    return -1;
+}
 int cb_connected(void*) {
     return g.account_state == RECOMP_LAUNCHER_ACCOUNT_SIGNED_IN ? 1 : 0;
 }
-int cb_connecting(void*) { return 0; }
+int cb_connecting(void*) { return (g.auth_in_flight || g.login_pending) ? 1 : 0; }
 int cb_set_ready(void*, int ready);
+void cb_request_list(void*);
 
-void cb_pump(void*) {
-    // In a room, time the room's relay. While browsing, every room's relay
-    // runs on the same server, so the first one stands in for all of them.
-    pinger().set_target(!g.server_echoes_ping ? std::string()
-                        : g.in_room ? (g.started ? std::string() : g.relay)
-                        : g.rooms.empty() ? std::string() : g.rooms.front().relay);
-    pump_login();
-    if (g.account_state == RECOMP_LAUNCHER_ACCOUNT_WAITING && !g.login_pending &&
-        !g.session_id.empty()) {
-        authenticate_session();
-    }
-    if (g.in_room && now_ms() >= g.next_poll_ms) {
-        g.next_poll_ms = now_ms() + 1000;
-        if (poll_room() && !g.host && !g.started && !g.local_ready &&
-            !g.auto_ready_sent) {
-            if (cb_set_ready(nullptr, 1) == 0) g.auto_ready_sent = true;
-        }
-        const std::string mismatch = g.started ? std::string() : lobby_mismatch_message();
-        if (mismatch != g.mismatch_warned) {
-            g.mismatch_warned = mismatch;
-            if (!mismatch.empty()) g.last_error = mismatch;
-        }
-    }
-}
-
-void cb_set_player_name(void*, const char* name) {
-    if (name && *name) {
-        g.local_name = name;
-        save_store();
-    }
-}
-const char* cb_player_name(void*) {
-    if (g.account_state == RECOMP_LAUNCHER_ACCOUNT_SIGNED_IN && !g.account_name.empty())
-        return g.account_name.c_str();
-    return g.local_name.c_str();
-}
-
-void cb_request_list(void*) {
+void apply_list_response(const HttpResponse& r) {
     g.rooms.clear();
-    const HttpResponse r = mf_api_request("GET", "/mf/lobby/list", {}, 8);
     if (!r.ok()) {
         g.last_error = error_from(r);
         return;
@@ -966,6 +1157,174 @@ void cb_request_list(void*) {
         if ((!room.code.empty() || !room.id.empty()) && room.players < room.max_slots)
             g.rooms.push_back(std::move(room));
     }
+}
+
+void cb_pump(void*) {
+    // 1. Drain completed background HTTP results without ever blocking the UI.
+    bool auth_done = false;
+    HttpResponse auth_resp;
+    bool login_poll_done = false;
+    HttpResponse login_poll_resp;
+    bool login_auth_attempted = false;
+    HttpResponse login_auth_resp;
+    bool list_done = false;
+    uint64_t list_gen = 0;
+    BgApiResult list_result;
+    bool room_poll_done = false;
+    uint64_t room_gen = 0;
+    BgApiResult room_poll_result;
+    bool skin_done = false;
+    uint64_t skin_gen = 0;
+    BgApiResult skin_result;
+    {
+        std::lock_guard<std::mutex> lock(mailbox().mu);
+        if (mailbox().auth_done) {
+            auth_done = true;
+            auth_resp = std::move(mailbox().auth_resp);
+            mailbox().auth_done = false;
+        }
+        if (mailbox().login_poll_done) {
+            login_poll_done = true;
+            login_poll_resp = std::move(mailbox().login_poll_resp);
+            login_auth_attempted = mailbox().login_auth_attempted;
+            login_auth_resp = std::move(mailbox().login_auth_resp);
+            mailbox().login_poll_done = false;
+            mailbox().login_auth_attempted = false;
+        }
+        if (mailbox().list_done) {
+            list_done = true;
+            list_gen = mailbox().list_gen;
+            list_result = std::move(mailbox().list_result);
+            mailbox().list_done = false;
+        }
+        if (mailbox().room_poll_done) {
+            room_poll_done = true;
+            room_gen = mailbox().room_gen;
+            room_poll_result = std::move(mailbox().room_poll_result);
+            mailbox().room_poll_done = false;
+        }
+        if (mailbox().skin_done) {
+            skin_done = true;
+            skin_gen = mailbox().skin_gen;
+            skin_result = std::move(mailbox().skin_result);
+            mailbox().skin_done = false;
+        }
+    }
+
+    if (auth_done) {
+        g.auth_in_flight = false;
+        apply_auth_response(auth_resp);
+        if (g.list_wanted_after_auth) {
+            g.list_wanted_after_auth = false;
+            if (g.account_state == RECOMP_LAUNCHER_ACCOUNT_SIGNED_IN)
+                cb_request_list(nullptr);
+        }
+    }
+    if (login_poll_done) {
+        g.login_poll_in_flight = false;
+        if (login_poll_resp.status == 401) {
+            g.login_pending = false;
+            g.account_state = RECOMP_LAUNCHER_ACCOUNT_FAILED;
+            g.account_error = error_from(login_poll_resp);
+        } else if (!login_poll_resp.ok()) {
+            g.account_error = error_from(login_poll_resp);
+        } else {
+            Value v;
+            std::string err;
+            if (json::parse(login_poll_resp.body, v, &err) &&
+                v.str("status") == "approved") {
+                g.session_id = v.str("session_id");
+                g.session_secret = v.str("session_secret");
+                g.account_name = v.str("name", "Player");
+                g.account_id = v.str("account_id");
+                g.login_pending = false;
+                if (login_auth_attempted) {
+                    apply_auth_response(login_auth_resp);
+                    if (g.account_state != RECOMP_LAUNCHER_ACCOUNT_SIGNED_IN &&
+                        g.account_error.empty()) {
+                        g.account_state = RECOMP_LAUNCHER_ACCOUNT_FAILED;
+                        g.account_error = "Could not finish sign-in";
+                    }
+                } else {
+                    start_async_auth();
+                }
+            }
+        }
+    }
+    if (list_done) {
+        g.list_in_flight = false;
+        apply_bg_token_refresh(list_result);
+        if (list_gen == g.list_gen) apply_list_response(list_result.response);
+    }
+    if (room_poll_done) {
+        g.room_poll_in_flight = false;
+        apply_bg_token_refresh(room_poll_result);
+        if (room_gen == g.room_gen && g.in_room) {
+            g.next_poll_ms = now_ms() + 1000;
+            apply_room_response(room_poll_result.response);
+            const std::string mismatch = g.started ? std::string() : lobby_mismatch_message();
+            if (mismatch != g.mismatch_warned) {
+                g.mismatch_warned = mismatch;
+                if (!mismatch.empty()) g.last_error = mismatch;
+            }
+        }
+    }
+    if (skin_done) {
+        apply_bg_token_refresh(skin_result);
+        if (skin_gen == g.room_gen && g.in_room && !skin_result.response.ok()) {
+            std::fprintf(stderr, "[mf] background Samus skin upload skipped (%ld: %s)\n",
+                         skin_result.response.status,
+                         error_from(skin_result.response).c_str());
+        }
+    }
+
+    // 2. Schedule new background work as needed.
+    // In a room, time the room's relay. While browsing, every room's relay
+    // runs on the same server, so the first one stands in for all of them.
+    pinger().set_target(!g.server_echoes_ping ? std::string()
+                        : g.in_room ? (g.started ? std::string() : g.relay)
+                        : g.rooms.empty() ? std::string() : g.rooms.front().relay);
+    pump_login();
+    if (g.account_state == RECOMP_LAUNCHER_ACCOUNT_WAITING && !g.login_pending &&
+        !g.session_id.empty()) {
+        start_async_auth();
+    }
+    if (g.in_room && !g.started && !g.room_poll_in_flight && now_ms() >= g.next_poll_ms) {
+        start_async_room_poll();
+    }
+}
+
+void cb_set_player_name(void*, const char* name) {
+    if (name && *name) {
+        g.local_name = name;
+        save_store();
+    }
+}
+const char* cb_player_name(void*) {
+    if (g.account_state == RECOMP_LAUNCHER_ACCOUNT_SIGNED_IN && !g.account_name.empty())
+        return g.account_name.c_str();
+    return g.local_name.c_str();
+}
+
+void cb_request_list(void*) {
+    if (g.token.empty() || g.token_expires <= std::time(nullptr)) {
+        if (!g.session_id.empty() && !g.session_secret.empty()) {
+            g.list_wanted_after_auth = true;
+            start_async_auth();
+        }
+        return;
+    }
+    if (g.list_in_flight) return;
+    g.list_in_flight = true;
+    const uint64_t gen = ++g.list_gen;
+    const AuthSnapshot auth = snapshot_auth();
+    std::thread([gen, auth] {
+        BgApiResult res = bg_api_request(auth, "GET", "/mf/lobby/list", {}, 8);
+        std::lock_guard<std::mutex> lock(mailbox().mu);
+        mailbox().list_gen = gen;
+        mailbox().list_result = std::move(res);
+        mailbox().list_done = true;
+    }).detach();
 }
 int cb_list_count(void*) { return static_cast<int>(g.rooms.size()); }
 int cb_list_get(void*, int index, RecompLauncherCNetplayLobby* out) {
@@ -1047,18 +1406,22 @@ int cb_create(void*, const char* lobby_name, char* host_endpoint,
         g.room_game_options = opts;
     }
     g.in_room = true;
+    ++g.room_gen;
+    g.room_poll_in_flight = false;
     g.started = false;
     g.launch_pending = false;
-    g.local_ready = false;
-    g.auto_ready_sent = false;
-    g.members.clear();
+    g.local_ready = true;
+    g.skin_upload_started = false;
+    g.mismatch_warned.clear();
     g.bind_endpoint = kRelayBind;
-    g.next_poll_ms = 0;
+    g.next_poll_ms = now_ms() + 1000;
     if (g.code.empty() || g.relay.empty() || g.session == 0) {
         g.last_error = "The lobby returned an incomplete room";
         g.in_room = false;
         return -1;
     }
+    parse_members(v, g.host, g.seat);
+    start_async_skin_upload();
     if (host_endpoint) std::snprintf(host_endpoint, 64, "%s", g.relay.c_str());
     return 0;
 }
@@ -1129,35 +1492,45 @@ int cb_join(void*, const char* lobby_id, const char* password, char* guest_bind)
         g.room_game_options = opts;
     }
     g.in_room = true;
+    ++g.room_gen;
+    g.room_poll_in_flight = false;
     g.started = false;
     g.launch_pending = false;
-    g.local_ready = false;
-    g.auto_ready_sent = false;
-    g.members.clear();
+    g.local_ready = true;
+    g.skin_upload_started = false;
+    g.mismatch_warned.clear();
     g.bind_endpoint = kRelayBind;
-    g.next_poll_ms = 0;
+    g.next_poll_ms = now_ms() + 1000;
     if (g.code.empty() || g.relay.empty() || g.session == 0) {
         g.last_error = "The lobby returned an incomplete room";
         g.in_room = false;
         return -1;
     }
+    parse_members(v, g.host, g.seat);
+    start_async_skin_upload();
     if (guest_bind) std::snprintf(guest_bind, 64, "%s", kRelayBind);
     return 0;
 }
 
 int cb_leave(void*) {
-    if (g.in_room) {
+    if (g.in_room && !g.code.empty()) {
         const std::string body = "{\"code\":" + quote(g.code) + "}";
-        (void)mf_api_request("POST", "/mf/lobby/leave", body, 5);
+        const AuthSnapshot auth = snapshot_auth();
+        std::thread([auth, body] {
+            (void)bg_api_request(auth, "POST", "/mf/lobby/leave", body, 5);
+        }).detach();
     }
     g.in_room = false;
+    ++g.room_gen;
+    g.room_poll_in_flight = false;
     g.host = false;
     g.is_private = false;
     g.room_game_options = 0;
     g.started = false;
     g.launch_pending = false;
     g.local_ready = false;
-    g.auto_ready_sent = false;
+    g.skin_upload_started = false;
+    g.mismatch_warned.clear();
     g.members.clear();
     g.code.clear();
     g.room_name.clear();
@@ -1181,7 +1554,8 @@ int cb_member_get(void*, int index, RecompLauncherCNetplayMember* out) {
     // The lobby's ROM column (compat) says when this player's game differs.
     std::snprintf(out->display_name, sizeof(out->display_name), "%s", m.name.c_str());
     std::snprintf(out->account, sizeof(out->account), "%s", m.account.c_str());
-    out->ready = m.ready ? 1 : 0;
+    // Lobbies do not require a ready-up step: every seated player is ready.
+    out->ready = 1;
     out->is_host = m.host ? 1 : 0;
     out->is_local = m.slot == g.seat ? 1 : 0;
     out->latency_ms = out->is_local ? -1 : pair_latency(m.rtt);
@@ -1190,39 +1564,16 @@ int cb_member_get(void*, int index, RecompLauncherCNetplayMember* out) {
     return 1;
 }
 int cb_move_member(void*, int, int) { return -1; }
-int cb_local_ready(void*) { return g.local_ready ? 1 : 0; }
+int cb_local_ready(void*) { return g.in_room ? 1 : 0; }
 int cb_all_ready(void*) {
     if (g.members.size() < static_cast<std::size_t>(kMinPlayers)) return 0;
     if (g.members.size() > static_cast<std::size_t>(g.max_slots)) return 0;
-    for (const auto& m : g.members)
-        if (!m.ready) return 0;
     return 1;
 }
 int cb_set_ready(void*, int ready) {
-    if (!g.in_room || !ensure_token()) return -1;
-    std::string body =
-        "{\"code\":" + quote(g.code) + ",\"ready\":" +
-        (ready ? "true" : "false") + identity_fields();
-    if (ready && !mf_local_skin_bytes().empty()) {
-        constexpr char hex[] = "0123456789abcdef";
-        body += ",\"samus_skin\":\"";
-        body.reserve(body.size() + 2 * mf_local_skin_bytes().size() + 2);
-        for (unsigned char byte : mf_local_skin_bytes()) {
-            body.push_back(hex[byte >> 4]);
-            body.push_back(hex[byte & 15]);
-        }
-        body.push_back('"');
-    }
-    body.push_back('}');
-    const long timeout = mf_local_skin_bytes().size() > 65536 ? 20 : 8;
-    const HttpResponse r = mf_api_request("POST", "/mf/lobby/ready", body, timeout);
-    if (!r.ok()) {
-        g.last_error = error_from(r);
-        return -1;
-    }
+    if (!g.in_room) return -1;
     g.local_ready = ready != 0;
-    for (auto& m : g.members)
-        if (m.slot == g.seat) m.ready = g.local_ready;
+    if (g.local_ready && !g.skin_upload_started) start_async_skin_upload();
     return 0;
 }
 int cb_request_start(void*, const RecompLauncherCSettings*) {
