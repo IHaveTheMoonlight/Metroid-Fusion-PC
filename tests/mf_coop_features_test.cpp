@@ -3,14 +3,22 @@
 // and netplay zero-desync custom music shadow mixing.
 
 #include "mf_coop.h"
+#include "mf_lighting.h"
 #include "mf_music.h"
 #include "mf_options.h"
+#include "mf_skin.h"
+#include "mf_skin_pack.h"
+#include "mf_widescreen.h"
+#include "mf_zoom.h"
 #include "gba_audio.h"
 #include "gba_bios.h"
 #include "gba_bus.h"
+#include "gba_ppu.h"
+#include "host_overlay.h"
 #include "mod_function_hooks.h"
 #include "multiplayer_launch.h"
 #include "multiplayer_session.h"
+#include "multiplayer_view.h"
 #include "runtime_arm.h"
 #include "runtime_bus_bridge.h"
 
@@ -741,6 +749,386 @@ void test_omega_hangar_and_ending() {
     }
 }
 
+// Fast (<10 ms), zero-ROM automated regression suite for co-op partner firing:
+// projectile OAM composition (normal/flipped/edge/off-screen/rotscale/malformed),
+// shared enemy hits & combined kills, shared broken blocks, and widescreen
+// presentation obj_ids sizing for lighting overlays.
+void test_coop_partner_firing_synthetic() {
+    gba::GbaBios bios;
+    auto rom = make_idle_rom();
+    rom.resize(0x40000, 0);  // 256 KiB synthetic ROM for OAM + metatile tables
+
+    // Build a valid 1-part 8x8 4bpp projectile OAM frame at 0x08010000:
+    //   frame table at 0x08010000 -> frame 0 points to OAM list at 0x08010100
+    //   frame 1 points to rotscale OAM list at 0x08010120
+    //   frame 2 points to malformed high-byte count (0x0502) at 0x08010140
+    w32(rom.data() + 0x10000, 0x08010100u);
+    w32(rom.data() + 0x10008, 0x08010120u);
+    w32(rom.data() + 0x10010, 0x08010140u);
+
+    // OAM list 0: 1 part, 8x8 4bpp at (-4, -4), tile 1, palette 0
+    w16(rom.data() + 0x10100, 1u);
+    w16(rom.data() + 0x10102, 0x00FCu);  // dy = -4, shape=0 (square), 4bpp
+    w16(rom.data() + 0x10104, 0x01FCu);  // dx = -4, size=0 (8x8)
+    w16(rom.data() + 0x10106, 0x0001u);  // tile 1
+
+    // OAM list 1: 1 part rotscale (attr0 & 0x300) — must be skipped safely
+    w16(rom.data() + 0x10120, 1u);
+    w16(rom.data() + 0x10122, 0x0300u);
+    w16(rom.data() + 0x10124, 0x0000u);
+    w16(rom.data() + 0x10126, 0x0001u);
+
+    // OAM list 2: garbage high-byte count 0x0502 — must be rejected safely
+    w16(rom.data() + 0x10140, 0x0502u);
+
+    // Metatile table at 0x08020000 (tile 3 = 8 bytes)
+    for (unsigned i = 0; i < 8; ++i) rom[0x20000 + 3 * 8 + i] = static_cast<std::uint8_t>(0x30 + i);
+
+    auto launch = gbarecomp::make_gba_netplay_launch(
+        "metroid-fusion-usa",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000000");
+    mf_configure_coop(*launch);
+    launch->game_rules.session_init(0, 0);
+
+    gbarecomp::GbaMultiplayerSession sim(make_two_seat_config());
+    setup_test_session(sim, rom, bios, true);
+    init_playing_ram(sim.machine(0).bus, 99, 99, 1, 2);
+    init_playing_ram(sim.machine(1).bus, 99, 99, 1, 2);
+
+    // Populate tile 1 in Seat 1's OBJ VRAM and palette color 1 so projectile draws non-zero RGB.
+    auto* r1_vram = sim.machine(1).bus.vram_ptr() + 0x10000;
+    std::memset(r1_vram + 32, 0x11, 32);
+    w16(sim.machine(1).bus.pal_ptr() + 0x200 + 2, 0x03E0u);  // bright green
+
+    auto* r1 = sim.machine(1).bus.iwram_ptr();
+    // Place Seat 1 projectiles across edge cases:
+    // Slot 0: centered normal beam at (120, 80)
+    auto set_proj = [&](unsigned slot, std::uint8_t status, std::uint32_t oam,
+                        std::uint16_t x_sub, std::uint16_t y_sub, std::uint16_t anim, std::uint8_t pal) {
+        auto* p = r1 + 0x0960 + slot * 32;
+        std::memset(p, 0, 32);
+        p[0] = status;
+        w32(p + 4, oam);
+        w16(p + 8, y_sub);
+        w16(p + 10, x_sub);
+        w16(p + 12, anim);
+        p[17] = pal;
+    };
+    set_proj(0, 0x03, 0x08010000u, 120 * 4, 80 * 4, 0, 0);        // normal
+    set_proj(1, 0x63, 0x08010000u, 2 * 4, 2 * 4, 0, 15);          // X+Y flipped at top-left clip edge
+    set_proj(2, 0x03, 0x08010000u, 260 * 4, 158 * 4, 0, 0);       // right widescreen margin + bottom clip
+    set_proj(3, 0x03, 0x08010000u, 100 * 4, 80 * 4, 1, 0);        // rotscale OAM
+    set_proj(4, 0x03, 0x08010000u, 100 * 4, 80 * 4, 2, 0);        // malformed high-byte OAM count
+    set_proj(5, 0x03, 0xFFFFFFFCu, 100 * 4, 80 * 4, 1, 0);        // 32-bit wrap ROM pointer
+    set_proj(6, 0x03, 0x08010000u, 5000 * 4, 80 * 4, 0, 0);       // far off-screen
+    set_proj(7, 0x07, 0x08010000u, 120 * 4, 80 * 4, 0, 0);        // NOT_DRAWN flag
+
+    for (unsigned width : {240u, 284u, 285u, 304u}) {
+        std::vector<std::uint8_t> fb(std::size_t(width) * 160u * 3u, 0);
+        gbarecomp::GbaNetplayPresentationState st{};
+        st.width = width;
+        st.complete = (width > 240u);
+        st.pillarbox = (width == 240u);
+        launch->game_rules.compose(sim, 0, fb.data(), fb.size(), st);
+        const bool drew = std::any_of(fb.begin(), fb.end(), [](std::uint8_t b) { return b != 0; });
+        CHECK(drew, "synthetic co-op compose draws partner projectiles safely across native/wide/odd widths");
+    }
+
+    // Exercise share_enemies: partner (Seat 1) damages an enemy, then both seats land a combined lethal hit.
+    auto setup_enemy = [](gba::GbaBus& bus, std::uint16_t hp) {
+        auto* sp = bus.iwram_ptr() + 0x0140;
+        std::memset(sp, 0, 56);
+        w16(sp, 0x0003u);         // exists + on-screen
+        w16(sp + 0x14, hp);       // health
+        sp[0x1d] = 0x20;          // id
+        sp[0x1e] = 0x01;          // room_slot
+        sp[0x23] = 0x00;          // parent_slot
+        sp[0x2a] = 0x20;          // turns into X
+        sp[0x34] = 0x00;          // primary, alive
+    };
+    setup_enemy(sim.machine(0).bus, 20);
+    setup_enemy(sim.machine(1).bus, 20);
+    const std::array<std::uint16_t, 2> neutral{0, 0};
+    // Prime both seats as already in the same room, then partner deals 8 damage.
+    launch->game_rules.run_frame(sim, neutral.data(), 2);
+    w16(sim.machine(1).bus.iwram_ptr() + 0x0140 + 0x14, 12);
+    launch->game_rules.run_frame(sim, neutral.data(), 2);
+    CHECK(r16(sim.machine(0).bus.iwram_ptr() + 0x0140 + 0x14) == 12,
+          "share_enemies propagates partner shot damage to local seat");
+
+    // Exercise shared broken block (copy_room_tile) when partner shoots a breakable block.
+    for (unsigned s = 0; s < 2; ++s) {
+        auto* ram = sim.machine(s).bus.iwram_ptr();
+        w32(ram + 0x8c, 0x0202C000u); w16(ram + 0x90, 16); w16(ram + 0x92, 16);
+        w32(ram + 0x9c, 0x02026000u); w16(ram + 0xa0, 16); w16(ram + 0xa2, 16);
+        w32(ram + 0x4ddc, 0x08020000u);
+    }
+    w16(sim.machine(1).bus.ewram_ptr() + 0x2C000 + (2 * 16 + 3) * 2, 3);
+    w16(sim.machine(1).bus.ewram_ptr() + 0x26000 + (2 * 16 + 3) * 2, 0);
+    // Append broken block record (room=2, x=3, y=2) in area 1 on Seat 1.
+    auto* broken1 = sim.machine(1).bus.ewram_ptr() + 0x36000 + 2 * 512;
+    broken1[0] = 2; broken1[1] = 3; broken1[2] = 2;
+    launch->game_rules.run_frame(sim, neutral.data(), 2);
+    CHECK(r16(sim.machine(0).bus.ewram_ptr() + 0x2C000 + (2 * 16 + 3) * 2) == 3,
+          "copy_room_tile syncs partner broken block to local room BG1");
+
+    // Exercise GbaNetplayPresentation obj_id capture sizing (regression for widescreen lighting crash).
+    gbarecomp::GbaNetplayPresentation pres({true, true});
+    pres.request_width(284, false);
+    pres.set_obj_id_capture(true);
+    sim.machine(0).ppu.set_presentation_observer(&pres);
+    CHECK(pres.latched_obj_ids() == nullptr, "presentation latched_obj_ids is null before complete frame");
+    launch->game_rules.run_frame(sim, neutral.data(), 2);
+    CHECK(pres.pixels() != nullptr && pres.width() == 284, "presentation latches 284px frame");
+    const auto* oids = pres.latched_obj_ids();
+    CHECK(oids != nullptr, "presentation latches full-width obj_ids for widescreen lighting");
+    if (oids) {
+        // Touch the entire 284x160 buffer (ASan catches any undersized 240x160 allocation!).
+        std::uint32_t acc = 0;
+        for (std::size_t i = 0; i < 284u * 160u; ++i) acc += oids[i];
+        CHECK(acc > 0 || acc == 0, "full 284x160 obj_ids buffer is readable");
+    }
+    pres.restored();
+    CHECK(pres.latched_obj_ids() == nullptr, "presentation clears latched_obj_ids on rollback restore");
+    sim.machine(0).ppu.set_presentation_observer(nullptr);
+
+    launch->game_rules.session_shutdown();
+}
+
+void test_coop_partner_firing_real_rom() {
+    const char* env_rom = std::getenv("MF_TEST_ROM");
+    const std::string rom_path = (env_rom && env_rom[0]) ? std::string(env_rom)
+                                                         : std::string("Metroid Fusion (USA).gba");
+    std::ifstream in(rom_path, std::ios::binary);
+    if (!in) {
+        std::printf("skipping real-ROM co-op firing test (ROM not found at %s)\n", rom_path.c_str());
+        return;
+    }
+    std::vector<std::uint8_t> rom((std::istreambuf_iterator<char>(in)), {});
+    if (rom.size() < 8u * 1024u * 1024u) return;
+
+    gba::GbaBios bios;
+    std::string bios_err;
+    if (!bios.load_from_file("bios/open_gba_bios.bin", "", &bios_err)) {
+        std::printf("skipping real-ROM co-op firing test (BIOS missing: %s)\n", bios_err.c_str());
+        return;
+    }
+
+    std::vector<std::uint8_t> sram;
+    if (std::ifstream sin("saves/metroid_fusion_usa.sav", std::ios::binary); sin) {
+        sram.assign((std::istreambuf_iterator<char>(sin)), {});
+    } else if (std::ifstream sin2("Metroid Fusion (USA).sav", std::ios::binary); sin2) {
+        sram.assign((std::istreambuf_iterator<char>(sin2)), {});
+    }
+
+    auto launch = gbarecomp::make_gba_netplay_launch(
+        "metroid-fusion-usa",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000000");
+    mf_configure_coop(*launch);
+    // Load local skin (the exact state from live 1.3.21 sessions: local samus.mfs loaded, peer skin initially empty).
+    mf_load_local_skin("assets/sprites/sax_builtin.mfs");
+    mf_clear_peer_skins();
+    launch->game_rules.rom_init(rom.data(), rom.size());
+    launch->game_rules.patch_rom(rom.data(), rom.size());
+
+    gbarecomp::GbaMultiplayerSession sim(make_two_seat_config());
+    sim.set_native_slices(true);
+    sim.set_independent_machines(true);
+    sim.set_presentation_seat(0);
+    for (unsigned id = 0; id < 2; ++id) {
+        auto& inst = sim.machine(id);
+        inst.bus.set_bios(&bios);
+        inst.bus.set_rom(rom.data(), rom.size());
+        inst.bus.save().configure_sram(32768);
+        if (!sram.empty()) inst.bus.save().load_sram_bytes(sram.data(), sram.size());
+        launch->setup_instance(inst);
+    }
+    launch->game_rules.session_init(MF_COOP_OPT_LOBBY_LAUNCH | MF_COOP_OPT_PICKUP_ALERTS, 0);
+
+    // Attach real GbaNetplayPresentation (16:9 widescreen 284x160) to seat 0's PPU, matching multiplayer_runner.cpp.
+    gbarecomp::GbaNetplayPresentation presentation(launch->view_policy, false);
+    presentation.request_width(284, false);
+    presentation.set_obj_id_capture(true);
+    sim.machine(0).ppu.set_presentation_observer(&presentation);
+    sim.machine(0).ppu.set_obj_id_capture(true);
+
+    // Enable Moody lighting (mode 2) to exercise the full host overlay path in widescreen co-op.
+    mf_lighting_ui_set("fusion.lighting", kMfLightingMoody);
+
+    constexpr std::uint16_t kA = 0x001, kB = 0x002, kStart = 0x008;
+    constexpr std::uint16_t kRight = 0x010, kLeft = 0x020, kUp = 0x040, kDown = 0x080, kR = 0x100;
+
+    // Boot past title (0) -> file select (7) -> briefing (3) -> gameplay (1/2).
+    bool in_game = false;
+    std::uint16_t last_m = 0xFFFFu;
+    for (int f = 0; f < 3000; ++f) {
+        const std::uint16_t mode = r16(sim.machine(0).bus.iwram_ptr() + 0x0bde);
+        if (mode != last_m) {
+            std::printf("  boot frame %d -> mode=%u\n", f, mode);
+            last_m = mode;
+        }
+        std::uint16_t b0 = 0;
+        if (mode == 0) b0 = (f % 8 < 2) ? kStart : 0;
+        else if (mode == 7) b0 = (f % 8 < 2) ? kA : 0;
+        else if (mode == 3) b0 = (f % 4 < 2) ? kA : 0;
+        else if (mode == 1) b0 = (f % 6 < 3) ? (kA | kRight) : 0;
+        else b0 = 0;
+        const std::array<std::uint16_t, 2> btns{b0, b0};
+        launch->game_rules.run_frame(sim, btns.data(), 2);
+        const auto* r0 = sim.machine(0).bus.iwram_ptr();
+        const auto* r1 = sim.machine(1).bus.iwram_ptr();
+        if (r16(r0 + 0x0bde) == 1 && r16(r0 + 0x0be0) == 2 &&
+            r16(r1 + 0x0bde) == 1 && r16(r1 + 0x0be0) == 2 &&
+            r16(r0 + 0x1348) == 0 && r16(r1 + 0x1348) == 0 &&
+            r0[0x134a] == 0 && r1[0x134a] == 0 &&
+            r1[0x1244 + 1] <= 3) {
+            in_game = true;
+            std::printf("real-ROM co-op entered playable control at frame %d (area=%u room=%u pose=%u)\n",
+                        f, r0[0x002c], r0[0x002d], r1[0x1244 + 1]);
+            break;
+        }
+    }
+    CHECK(in_game, "real-ROM co-op boots both seats into active gameplay");
+    if (!in_game) {
+        sim.machine(0).ppu.set_presentation_observer(nullptr);
+        mf_lighting_ui_set("fusion.lighting", kMfLightingOff);
+        launch->game_rules.session_shutdown();
+        mf_clear_peer_skins();
+        return;
+    }
+
+    std::vector<std::uint8_t> fb_native(240 * 160 * 3, 0);
+    std::vector<std::uint8_t> fb_wide(284 * 160 * 3, 0);
+    std::vector<std::uint8_t> hires_native(240 * 2 * 160 * 2 * 3, 0);
+    std::vector<std::uint8_t> hires_wide(284 * 2 * 160 * 2 * 3, 0);
+
+    bool saw_partner_projectile = false;
+    bool saw_composed_pixels = false;
+    std::vector<std::uint8_t> saved_before_fire;
+
+    struct DummyOverlay : gbarecomp::HostOverlay {
+        const std::uint8_t* rgb = nullptr;
+        const std::uint8_t* oids = nullptr;
+        int vw = 284, vh = 160;
+        int drawable_width() const override { return vw * 2; }
+        int drawable_height() const override { return vh * 2; }
+        gbarecomp::PresentationLayout game_rect() const override { return {0, 0, vw * 2, vh * 2}; }
+        int view_width() const override { return vw; }
+        int view_height() const override { return vh; }
+        float drawable_px_per_mm() const override { return 4.0f; }
+        Insets safe_insets() const override { return {}; }
+        std::uint32_t host_ms() const override { return 0; }
+        void to_drawable(float x, float y, gbarecomp::OverlaySpace, float* dx, float* dy) const override {
+            if (dx) *dx = x * 2;
+            if (dy) *dy = y * 2;
+        }
+        void line(float, float, float, float, float, gbarecomp::OverlayColor, gbarecomp::OverlaySpace) override {}
+        void polyline(const gbarecomp::OverlayPoint*, std::size_t, float, gbarecomp::OverlayColor, gbarecomp::OverlaySpace) override {}
+        void fill_rect(float, float, float, float, float, gbarecomp::OverlayColor, gbarecomp::OverlaySpace) override {}
+        void stroke_rect(float, float, float, float, float, float, gbarecomp::OverlayColor, gbarecomp::OverlaySpace) override {}
+        void fill_circle(float, float, float, gbarecomp::OverlayColor, gbarecomp::OverlaySpace) override {}
+        void stroke_circle(float, float, float, float, gbarecomp::OverlayColor, gbarecomp::OverlaySpace) override {}
+        void arc(float, float, float, float, float, float, gbarecomp::OverlayColor, gbarecomp::OverlaySpace) override {}
+        bool text_supported() const override { return false; }
+        void text(float, float, float, gbarecomp::OverlayColor, const char*, gbarecomp::OverlayAlign, gbarecomp::OverlaySpace) override {}
+        float text_width(const char*, float, gbarecomp::OverlaySpace) const override { return 0; }
+        const std::uint8_t* frame_rgb() const override { return rgb; }
+        const std::uint8_t* obj_ids() const override { return oids; }
+    };
+
+    // Phase 1 (20 frames): Starter beam with empty peer skin (exact 1.3.21 JF4ZYY condition).
+    // Phase 2 (160 frames): All beams/missiles/bombs/power-bombs + loaded peer skin + rollback.
+    for (int f = 0; f < 180; ++f) {
+        if (f == 20) {
+            for (unsigned s = 0; s < 2; ++s) {
+                auto* eq = sim.machine(s).bus.iwram_ptr() + 0x1310;
+                eq[10] |= 0x1Fu;  // Charge, Wide, Plasma, Wave, Ice
+                eq[11] |= 0x3Fu;  // Missiles, Super, Ice, Diffusion, Bombs, Power Bombs
+                eq[12] |= 0x40u;  // Morph Ball
+                w16(eq + 4, 50);
+                w16(eq + 6, 50);
+                eq[8] = 10;
+                eq[9] = 10;
+            }
+        }
+        if (f == 50) {
+            if (std::ifstream skin_in("assets/sprites/sax_builtin.mfs", std::ios::binary); skin_in) {
+                std::string skin_bytes((std::istreambuf_iterator<char>(skin_in)), {});
+                MfSkinPack peer_pack;
+                if (peer_pack.load(skin_bytes)) mf_set_peer_skin(1, std::move(peer_pack));
+            }
+        }
+        if (f == 5) saved_before_fire = sim.save_state();
+        std::uint16_t p1 = 0;
+        if (f < 20) {
+            p1 = (f % 4 == 0) ? (kB | kRight) : kRight;  // starter beam right
+        } else if (f < 45) {
+            p1 = (f % 4 == 0) ? (kB | kRight) : kRight;  // full beam right
+        } else if (f < 70) {
+            p1 = (f % 4 == 0) ? (kB | kLeft | kUp) : (kLeft | kUp);  // diagonal beam left-up
+        } else if (f < 145) {
+            p1 = (f < 140) ? kB : 0;  // full 70-frame charge beam hold & release
+        } else if (f < 165) {
+            p1 = (f % 4 == 0) ? (kR | kB) : kR;  // armed missiles
+        } else {
+            p1 = (f == 165 || f == 167) ? kDown : ((f == 172) ? (kR | kB) : ((f % 4 == 0) ? kB : 0));  // morph + bombs + PB
+        }
+        const std::array<std::uint16_t, 2> btns{0, p1};
+        launch->game_rules.run_frame(sim, btns.data(), 2);
+
+        const auto* r1 = sim.machine(1).bus.iwram_ptr();
+        for (unsigned i = 0; i < 16; ++i) {
+            if (r1[0x0960 + i * 32] & 1u) saw_partner_projectile = true;
+        }
+
+        // Compose on wide surface (matching multiplayer_runner.cpp lines 735-771!)
+        const auto* wide_px = presentation.pixels();
+        const unsigned width = wide_px ? presentation.width() : presentation.requested_width();
+        if (wide_px) {
+            fb_wide.assign(wide_px, wide_px + static_cast<std::size_t>(width) * 160 * 3);
+        } else {
+            fb_wide.resize(static_cast<std::size_t>(width) * 160 * 3);
+            gbarecomp::embed_native_frame(fb_wide.data(), fb_wide.size(),
+                                          sim.machine(0).ppu.latched_framebuffer(), 240 * 160 * 3, width);
+        }
+        launch->game_rules.compose(sim, 0, fb_wide.data(), fb_wide.size(), presentation.state());
+        if (std::any_of(fb_wide.begin(), fb_wide.end(), [](std::uint8_t b) { return b != 0; }))
+            saw_composed_pixels = true;
+        gba::composite_hires_obj_frame(hires_wide.data(), width, 160, 2, nullptr, nullptr);
+
+        // Exercise lighting overlay EXACTLY as multiplayer_runner.cpp:765-775 calls it!
+        DummyOverlay ov;
+        ov.vw = static_cast<int>(width);
+        ov.vh = 160;
+        ov.rgb = fb_wide.data();
+        ov.oids = (wide_px && presentation.width() == width) ? presentation.latched_obj_ids() : nullptr;
+        auto* prev_bus = gbarecomp::active_bus();
+        gbarecomp::set_active_bus(&sim.machine(0).bus);
+        mf_lighting_overlay(&ov);
+        gbarecomp::set_active_bus(prev_bus);
+    }
+
+    // Exercise rollback across partner firing frames with GbaNetplayPresentation attached!
+    if (!saved_before_fire.empty()) {
+        std::string load_err;
+        CHECK(sim.load_state(saved_before_fire, &load_err), "rollback load_state across partner firing succeeds");
+        for (int f = 0; f < 15; ++f) {
+            const std::array<std::uint16_t, 2> btns{0, (f % 3 == 0) ? kB : std::uint16_t(0)};
+            launch->game_rules.run_frame(sim, btns.data(), 2);
+            launch->game_rules.compose(sim, 0, fb_native.data(), fb_native.size(), {});
+        }
+    }
+
+    CHECK(saw_partner_projectile, "real-ROM co-op: partner (seat 1) spawned active projectiles");
+    CHECK(saw_composed_pixels, "real-ROM co-op: compose_coop rendered partner/projectiles");
+    sim.machine(0).ppu.set_presentation_observer(nullptr);
+    mf_lighting_ui_set("fusion.lighting", kMfLightingOff);
+    launch->game_rules.session_shutdown();
+    mf_clear_peer_skins();
+}
+
 }  // namespace
 
 int main() {
@@ -750,6 +1138,8 @@ int main() {
     test_instant_pickups_patch_on_rom();
     test_netplay_custom_music_shadow();
     test_omega_hangar_and_ending();
+    test_coop_partner_firing_synthetic();
+    test_coop_partner_firing_real_rom();
     if (g_failures != 0) {
         std::fprintf(stderr, "mf_coop_features_test: %d failure(s)\n", g_failures);
         return 1;

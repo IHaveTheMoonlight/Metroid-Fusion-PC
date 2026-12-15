@@ -25,11 +25,11 @@
       <h1>Metroid Fusion PC</h1>
       <p>Play your Metroid Fusion ROM on Windows, solo or in online co-op with up to four players.</p>
       <div class="page-actions">
-        <a class="button primary" href="/metroid-fusion/downloads/MetroidFusionPC-windows-x64-v1.3.21.zip" download>Download for Windows</a>
+        <a class="button primary" href="/metroid-fusion/downloads/MetroidFusionPC-windows-x64-v1.3.22.zip" download>Download for Windows</a>
         <a class="button" href="#changelog">Changelog</a>
         <a class="button" href="https://discord.gg/PE5XAfsuud">Discord</a>
       </div>
-      <p class="release-meta">Windows 10 or 11, 64-bit · Version 1.3.21 · ZIP</p>
+      <p class="release-meta">Windows 10 or 11, 64-bit · Version 1.3.22 · ZIP</p>
     </header>
 
     <section class="release-section">
@@ -49,7 +49,7 @@
           <li>Open <code>MetroidFusionPC.exe</code> and select <strong>Play</strong>.</li>
         </ol>
         <p>Version 1.1.0 and later can update through the launcher. To update version 1.0.0, download the ZIP.</p>
-        <p>Version 1.3.21 ZIP SHA-256 <code>c28f321c35cf4590e6bc9ad808b82e99d6f29b86acb1e38cd9498187fbc29a4c</code></p>
+        <p>Version 1.3.22 ZIP SHA-256 <code>1ada76dac945631f336f2ec5a14bc9119d5f224bcc15c46218c1045da7a6c6a3</code></p>
       </div>
     </section>
 
@@ -98,6 +98,14 @@
       <h2>Changelog</h2>
       <div class="release-body">
         <div class="release-log">
+          <div>
+            <h3>1.3.22 <time datetime="2026-12-15">2026-12-15</time></h3>
+            <ul>
+              <li><strong>Fixed co-op crash in widescreen with Lighting enabled &amp; hardened partner projectile composition.</strong> Fixed a 7–10 KiB heap buffer overread where widescreen co-op passed the native 240×160 OBJ-ID buffer into <code>mf_lighting_overlay</code> for 284×160 / 304×160 frames (Subtle, Moody, and Retro lighting modes). <code>GbaNetplayPresentation</code> now captures full-width OBJ-IDs matching the widescreen surface, preserves capture state across rollbacks, and co-op projectile/OAM/tile composition validates full 16-bit OAM counts and 64-bit ROM bounds.</li>
+              <li><strong>Fixed custom <code>samus.mfs</code> skin sharing in online lobbies.</strong> Allowed binary <code>application/octet-stream</code> uploads on <code>/api/mf/lobby/ready</code> so players with custom sprite packs no longer hit HTTP 415.</li>
+              <li><strong>Added lightweight automated co-op partner-firing tests.</strong> Added fast zero-ROM unit tests and a real-ROM co-op partner-firing integration test covering beams, charged shots, missiles, bombs, enemy hits, breakable blocks, local/peer skins, widescreen presentation, lighting overlays, and rollback.</li>
+            </ul>
+          </div>
           <div>
             <h3>1.3.21 <time datetime="2026-12-15">2026-12-15</time></h3>
             <ul>

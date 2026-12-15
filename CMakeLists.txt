@@ -244,12 +244,13 @@ if(GBARECOMP_NETPLAY)
         src/mf_widescreen.cpp src/mf_solo.cpp src/mf_sax.cpp src/mf_fast_load.cpp
         src/mf_tracker.cpp src/mf_audio_levels.cpp src/mf_replay.cpp src/mf_extras.cpp src/mf_radar.cpp
         src/mf_infection.cpp src/mf_difficulty.cpp src/mf_difficulty_select.cpp src/mf_language.cpp
-        src/mf_qol.cpp src/mf_lighting.cpp "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
+        src/mf_qol.cpp src/mf_lighting.cpp src/mf_zoom.cpp "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
     target_include_directories(mf_coop_features_test PRIVATE src
         "${GBARECOMP_ROOT}/src/runtime" "${GBARECOMP_ROOT}/src/armv4t"
         "${RECOMP_UI_ROOT}/src")
     # gbarecomp_netplay calls back into the runtime UI (in-game menu), so it
     # goes inside the runtime stack's link group with the launcher UI.
     target_link_gbarecomp_runtime_stack(mf_coop_features_test game_launcher_ui gbarecomp_netplay)
-    add_test(NAME mf_coop_features_test COMMAND mf_coop_features_test)
+    add_test(NAME mf_coop_features_test COMMAND mf_coop_features_test
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 endif()

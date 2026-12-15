@@ -577,8 +577,10 @@ void copy_room_tile(GbaBus& destination, const GbaBus& source, unsigned x, unsig
     const auto tilemap=read32(ram+0x4ddc);
     const auto index=y*read16(ram+layers[0]+4)+x;
     const auto tile=read16(destination.ewram_ptr()+maps[0]+index*2);
-    if (tilemap<0x08000000 || tilemap-0x08000000+tile*8u+8>destination.rom_size()) return;
-    const auto* metatile=destination.rom_ptr()+tilemap-0x08000000+tile*8u;
+    if (tilemap<0x08000000) return;
+    const std::uint64_t tile_off = std::uint64_t(tilemap - 0x08000000u) + std::uint64_t(tile) * 8u;
+    if (tile_off + 8u > destination.rom_size()) return;
+    const auto* metatile=destination.rom_ptr()+tile_off;
     auto* target=destination.vram_ptr()+0x1000+(x&16)*0x80+(y&15)*128+(x&15)*4;
     std::copy_n(metatile,4,target);
     std::copy_n(metatile+4,4,target+64);
@@ -1561,11 +1563,12 @@ void draw_oam(std::span<Byte> output, const GbaBus& remote, std::uint32_t addres
               const Byte* samus_sheet=nullptr, const Byte* samus_pal=nullptr,
               unsigned samus_pal_colors=0, int clip_left=0, int clip_right=240) {
     const auto* header=rom_region(remote,address,2);
-    if (!header || header[0]>32) return;
-    const auto* data=rom_region(remote,address+2,header[0]*6);
+    const unsigned count = header ? read16(header) : 0u;
+    if (!count || count>32) return;
+    const auto* data=rom_region(remote,address+2,count*6);
     if (!data) return;
     // In GBA OAM, the lower index is in front when priorities coincide.
-    for (unsigned i=header[0]; i>0; --i) {
+    for (unsigned i=count; i>0; --i) {
         const auto* part=data+(i-1)*6;
         draw_object(output,remote,read16(part),read16(part+2),read16(part+4),x,y,
             flip_x,flip_y,palette,hue_shift_deg,samus_sheet,samus_pal,samus_pal_colors,
@@ -1750,12 +1753,13 @@ void enqueue_hires_oam(unsigned view_width, int view_offset, const GbaBus& remot
                        const Byte* samus_pal, unsigned samus_pal_colors,
                        int clip_left, int clip_right, unsigned default_prio = 2u) {
     const auto* header = rom_region(remote, address, 2);
-    if (!header || header[0] > 32) return;
-    const auto* data = rom_region(remote, address + 2, header[0] * 6);
+    const unsigned count = header ? read16(header) : 0u;
+    if (!count || count > 32) return;
+    const auto* data = rom_region(remote, address + 2, count * 6);
     if (!data) return;
     const auto* colors = remote.pal_ptr() + 0x200;
     const bool obj_1d = (remote.io().raw()[0] & 0x40) != 0;
-    for (unsigned i = header[0]; i > 0; --i) {
+    for (unsigned i = count; i > 0; --i) {
         const auto* part = data + (i - 1) * 6;
         const Word attr0 = read16(part);
         const Word attr1 = read16(part + 2);
@@ -1829,7 +1833,11 @@ void compose_coop(GbaMultiplayerSession& session, unsigned seat, Byte* pixels, s
             const int y=read16(p+8)/4-camera_y;
             if (x < clip_left-64 || x >= clip_right+64 ||
                 y < -64 || y >= int(screen_height)+64) continue;
-            const auto frame=rom_region(remote,read32(p+4)+std::uint32_t(read16(p+12))*8,4);
+            const std::uint64_t oam_entry_addr =
+                std::uint64_t(read32(p+4)) + std::uint64_t(read16(p+12)) * 8u;
+            const auto frame = oam_entry_addr <= 0xFFFFFFFFu
+                ? rom_region(remote, static_cast<std::uint32_t>(oam_entry_addr), 4)
+                : nullptr;
             if (frame) draw_oam(output,remote,read32(frame),x,y,p[0]&0x40,p[0]&0x20,p[17],
                                 0,nullptr,nullptr,0,clip_left,clip_right);
         }

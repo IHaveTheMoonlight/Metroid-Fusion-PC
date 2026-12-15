@@ -840,6 +840,9 @@ index ed4b6f7..5fe7ba0 100644
      std::size_t ring_head_ = 0;
      std::size_t ring_tail_ = 0;
      uint64_t    samples_generated_ = 0;
+-
+-    // Always-on capture ring (see CapSample / query_capture above). Indexed
+-    // by (absolute sample index % kCapRingSize). Allocated lazily on reset.
 +    bool playback_enabled_ = true;
 +    bool playback_suppressed_ = false;
 +    // Host-only shadow DirectSound FIFOs (never serialized).
@@ -848,9 +851,7 @@ index ed4b6f7..5fe7ba0 100644
 +    bool host_fifo_a_valid_ = false;
 +    bool host_fifo_b_valid_ = false;
 +    void host_fifo_timer_step(DirectFifo& fifo, uint32_t start, uint32_t slots);
- 
--    // Always-on capture ring (see CapSample / query_capture above). Indexed
--    // by (absolute sample index % kCapRingSize). Allocated lazily on reset.
++
 +    // Optional diagnostic ring indexed by absolute sample index % kCapRingSize.
      std::vector<CapSample> cap_ring_;
      void cap_push(const CapSample& s);
@@ -1475,7 +1476,7 @@ index 6dfb874..2ca0ffd 100644
  // ─────────────────────────────────────────────────────────────────────
  // MemoryBus — the bus interface generated code talks to.
 diff --git a/src/gba/gba_ppu.cpp b/src/gba/gba_ppu.cpp
-index 2b220c9..0cbce73 100644
+index 2b220c9..026df70 100644
 --- a/src/gba/gba_ppu.cpp
 +++ b/src/gba/gba_ppu.cpp
 @@ -3,15 +3,470 @@
@@ -2200,11 +2201,8 @@ index 2b220c9..0cbce73 100644
 -    out[0] = static_cast<uint8_t>((r << 3) | (r >> 2));
 -    out[1] = static_cast<uint8_t>((g << 3) | (g >> 2));
 -    out[2] = static_cast<uint8_t>((b << 3) | (b >> 2));
-+    out[0] = kExpandedChannel[c & 31u];
-+    out[1] = kExpandedChannel[(c >> 5) & 31u];
-+    out[2] = kExpandedChannel[(c >> 10) & 31u];
- }
- 
+-}
+-
 -inline uint16_t blend_alpha_gba555(uint16_t top,
 -                                   uint16_t bottom,
 -                                   uint32_t eva,
@@ -2212,16 +2210,27 @@ index 2b220c9..0cbce73 100644
 -    if (eva > 16) eva = 16;
 -    if (evb > 16) evb = 16;
 -    const uint32_t tr = top & 31u;
--    const uint32_t tg = ((top >> 4) & 62u) | (top >> 15);
--    const uint32_t tb = (top >> 10) & 31u;
--    const uint32_t br = bottom & 31u;
--    const uint32_t bg = ((bottom >> 4) & 62u) | (bottom >> 15);
--    const uint32_t bb = (bottom >> 10) & 31u;
++    out[0] = kExpandedChannel[c & 31u];
++    out[1] = kExpandedChannel[(c >> 5) & 31u];
++    out[2] = kExpandedChannel[(c >> 10) & 31u];
++}
++
 +// Red and blue already start ten bits apart in a native color. Each
 +// weighted sum fits in its lane even with both coefficients at 16.
 +constexpr uint32_t kRedBlue = 0x7c1fu;
 +constexpr uint32_t kRoundRedBlue = (8u << 10) | 8u;
- 
++
++inline uint16_t blend_alpha_gba555(uint16_t top, uint16_t bottom,
++                                   uint32_t eva, uint32_t evb) {
++    eva = std::min(eva, 16u);
++    evb = std::min(evb, 16u);
++    const uint32_t rb = (top & kRedBlue) * eva + (bottom & kRedBlue) * evb + kRoundRedBlue;
+     const uint32_t tg = ((top >> 4) & 62u) | (top >> 15);
+-    const uint32_t tb = (top >> 10) & 31u;
+-    const uint32_t br = bottom & 31u;
+     const uint32_t bg = ((bottom >> 4) & 62u) | (bottom >> 15);
+-    const uint32_t bb = (bottom >> 10) & 31u;
+-
 -    // The GBA blends in its native color domain, rounds to nearest (+8 before
 -    // the 4-bit division), and carries a sixth green precision bit in palette
 -    // bit 15. Only after blending is green reduced to the displayed 5 bits.
@@ -2230,13 +2239,6 @@ index 2b220c9..0cbce73 100644
 -    const uint32_t g6 = std::min(63u, (tg * eva + bg * evb + 8u) >> 4);
 -    const uint32_t b = std::min(31u, (tb * eva + bb * evb + 8u) >> 4);
 -    return static_cast<uint16_t>((b << 10) | ((g6 >> 1) << 5) | r);
-+inline uint16_t blend_alpha_gba555(uint16_t top, uint16_t bottom,
-+                                   uint32_t eva, uint32_t evb) {
-+    eva = std::min(eva, 16u);
-+    evb = std::min(evb, 16u);
-+    const uint32_t rb = (top & kRedBlue) * eva + (bottom & kRedBlue) * evb + kRoundRedBlue;
-+    const uint32_t tg = ((top >> 4) & 62u) | (top >> 15);
-+    const uint32_t bg = ((bottom >> 4) & 62u) | (bottom >> 15);
 +    const uint32_t rounded = rb >> 4;
 +    // Bit 5 in each rounded lane signals saturation. Spread each flag across
 +    // that channel's five output bits before masking out the gap.
@@ -2568,7 +2570,7 @@ index 2b220c9..0cbce73 100644
 +    static constexpr uint32_t kTarget1 = 1u << 17;
 +    static constexpr uint32_t kTarget2 = 1u << 18;
 +    static constexpr uint32_t kValid = 1u << 19;
- 
++
 +    uint32_t value_;
 +};
 +
@@ -2581,7 +2583,7 @@ index 2b220c9..0cbce73 100644
 +namespace {
 +
 +constexpr PixelCandidate kEmptyPixel{kEmptyPixelKey, 0, false, false, false, false};
-+
+ 
 +// Keep the frontmost OBJ pixel that is drawn at 1x (not by a hi-res draw):
 +// the tile-pack BG compositor stacks it with the BG layers.
 +inline void pack_note_obj(uint32_t& slot, int key, uint16_t color, bool t1, bool t2) {
@@ -3378,6 +3380,33 @@ index 2b220c9..0cbce73 100644
              bool obj_target2 = (second_targets & (1u << 4)) != 0;
 -            auto emit_obj = [&](int tex_x, int tex_y, int screen_x) {
 -                if (screen_x < 0 || screen_x >= static_cast<int>(kScreenWidth)) return;
+-                if (!layer_enabled(static_cast<uint32_t>(screen_x), 4)) return;
+-                int tile_x_in_sprite = tex_x >> 3;
+-                int tile_y_in_sprite = tex_y >> 3;
+-                int px_in_tile = tex_x & 7;
+-                int py_in_tile = tex_y & 7;
+-                uint32_t this_tile;
+-                if (obj_1d_mapping) {
+-                    this_tile = tile_num + (tile_y_in_sprite * tiles_w + tile_x_in_sprite) *
+-                                            (color256 ? 2u : 1u);
+-                } else {
+-                    this_tile = tile_num + (tile_y_in_sprite * 32u) +
+-                                tile_x_in_sprite * (color256 ? 2u : 1u);
+-                }
+-                uint32_t tile_off = obj_tile_base + this_tile * 32u;
+-                uint8_t pal_index;
+-                if (color256) {
+-                    uint32_t off = tile_off + py_in_tile * 8 + px_in_tile;
+-                    if (off + 1 > 96u * 1024u) return;
+-                    pal_index = vram[off];
+-                    if (pal_index == 0) return;
+-                } else {
+-                    uint32_t off = tile_off + py_in_tile * 4 + (px_in_tile / 2);
+-                    if (off + 1 > 96u * 1024u) return;
+-                    uint8_t b = vram[off];
+-                    pal_index = (px_in_tile & 1) ? (b >> 4) : (b & 0x0F);
+-                    if (pal_index == 0) return;
+-                    pal_index = static_cast<uint8_t>(pal_index | (palette_bank << 4));
 +            const bool is_hires_obj = hires_active && !color256 && tile_num * 32u < custom.tile_bytes;
 +            if (is_hires_obj) {
 +                HiresObjDraw d{};
@@ -3406,7 +3435,8 @@ index 2b220c9..0cbce73 100644
 +                    d.pb = read_s16(ag, 0x0E);
 +                    d.pc = read_s16(ag, 0x16);
 +                    d.pd = read_s16(ag, 0x1E);
-+                }
+                 }
+-                const uint16_t color = load_u16_le(&obj_pal[pal_index * 2]);
 +                d.mosaic_w = static_cast<uint8_t>(mosaic.width);
 +                d.mosaic_h = static_cast<uint8_t>(mosaic.height);
 +                d.tile_snap_idx = tile_snap_idx;
@@ -3422,35 +3452,7 @@ index 2b220c9..0cbce73 100644
 +            const bool hires_draw = is_hires_obj || is_pack_obj;
 +            [[maybe_unused]] int source_width = sw, source_height = sh;
 +            const auto emit_sample = [&](int screen_x, auto sample_index) {
-                 if (!layer_enabled(static_cast<uint32_t>(screen_x), 4)) return;
--                int tile_x_in_sprite = tex_x >> 3;
--                int tile_y_in_sprite = tex_y >> 3;
--                int px_in_tile = tex_x & 7;
--                int py_in_tile = tex_y & 7;
--                uint32_t this_tile;
--                if (obj_1d_mapping) {
--                    this_tile = tile_num + (tile_y_in_sprite * tiles_w + tile_x_in_sprite) *
--                                            (color256 ? 2u : 1u);
--                } else {
--                    this_tile = tile_num + (tile_y_in_sprite * 32u) +
--                                tile_x_in_sprite * (color256 ? 2u : 1u);
--                }
--                uint32_t tile_off = obj_tile_base + this_tile * 32u;
--                uint8_t pal_index;
--                if (color256) {
--                    uint32_t off = tile_off + py_in_tile * 8 + px_in_tile;
--                    if (off + 1 > 96u * 1024u) return;
--                    pal_index = vram[off];
--                    if (pal_index == 0) return;
--                } else {
--                    uint32_t off = tile_off + py_in_tile * 4 + (px_in_tile / 2);
--                    if (off + 1 > 96u * 1024u) return;
--                    uint8_t b = vram[off];
--                    pal_index = (px_in_tile & 1) ? (b >> 4) : (b & 0x0F);
--                    if (pal_index == 0) return;
--                    pal_index = static_cast<uint8_t>(pal_index | (palette_bank << 4));
--                }
--                const uint16_t color = load_u16_le(&obj_pal[pal_index * 2]);
++                if (!layer_enabled(static_cast<uint32_t>(screen_x), 4)) return;
 +                const auto index = sample_index();
 +                if (!index) return;
 +                const uint16_t color = load_u16_le(palette + index * 2);
@@ -3655,7 +3657,7 @@ index 2b220c9..0cbce73 100644
      for (uint32_t x = 0; x < kScreenWidth; ++x) {
          uint8_t* dst = row + x * 3;
          // Alpha blend top (1st target) with the layer below (2nd target). Per
-@@ -1285,29 +2506,69 @@ void render_scanline_internal(uint8_t* rgb,
+@@ -1285,27 +2506,67 @@ void render_scanline_internal(uint8_t* rgb,
          // EVA=0/EVB=16 is a valid blend (1st target fully fades into the 2nd) —
          // the Oak-intro character fade endpoint that previously snapped back to
          // opaque, leaving body/feet (BG2 + semi-transparent OBJ) out of sync.
@@ -3687,9 +3689,10 @@ index 2b220c9..0cbce73 100644
 +            to_rgb888(top[x].color(), dst);
          }
      }
-     return;
- }
- 
+-    return;
++    return;
++}
++
 +void render_scanline_internal(uint8_t* rgb,
 +                              uint32_t y,
 +                              uint16_t dispcnt,
@@ -3730,11 +3733,9 @@ index 2b220c9..0cbce73 100644
 +                                             kScreenWidth, kScreenHeight, nullptr, hires_slot,
 +                                             obj_id_row);
 +    }
-+}
-+
+ }
+ 
  // ── Wide (view-expanded) scanline compositor ────────────────────────────────
- // Renders output scanline `y` into an `out_w`-pixel row, where output column x
- // maps to hardware column hx = x - ox (ox = left margin). This path is ONLY
 @@ -1322,55 +2583,52 @@ void render_scanline_internal(uint8_t* rgb,
  // (left) and x>=240 sprites (right) both appear in the margins. Signed `y`
  // addresses authored vertical rows, where raw OAM/affine/bitmap extrapolation
@@ -3959,7 +3960,7 @@ index 2b220c9..0cbce73 100644
 +        if constexpr (TrackSecond) std::copy_n(native_text->second, kVanW, second + ox);
 +    } else {
 +        init_span(0, out_w);
-     }
++    }
 +    // Tile pack (see render_scanline_internal_impl). A reused native center
 +    // carries no per-layer samples, so it disables capture.
 +    const bool pack_touch = hires_slot && tile_pack_touch() &&
@@ -3986,7 +3987,7 @@ index 2b220c9..0cbce73 100644
 +        cap_line->second_targets = static_cast<uint8_t>(second_targets);
 +        cap_line->backdrop = backdrop_color;
 +        cap_line->pal_snap = pack_frame->snapshot_bg_pal(pal);
-+    }
+     }
 +    const auto pack_layer_row = [&](uint32_t layer, int key) -> uint32_t* {
 +        if (!pack_capture) return nullptr;
 +        uint32_t* refs = pack_frame->bg_ref.data() +
@@ -4142,6 +4143,17 @@ index 2b220c9..0cbce73 100644
 -                pal_idx = (px & 1u) ? (packed >> 4) : (packed & 0x0Fu);
 -                pal_idx = static_cast<uint8_t>(
 -                    pal_idx | static_cast<uint8_t>(palette_bank << 4));
+-            }
+-            if ((pal_idx & (color256 ? 0xFFu : 0x0Fu)) == 0) continue;
+-            const uint16_t color = load_u16_le(&pal[pal_idx * 2]);
+-            const bool sample_blend = xy_remapped
+-                ? (window_control_at_xy(sample_hx, sample_y) & 0x20) != 0
+-                : blend_enabled(x);
+-            submit(x, color,
+-                   static_cast<int>(bg_priority * 256u + 128u + layer),
+-                   static_cast<uint8_t>(layer),
+-                   sample_blend && ((first_targets & (1u << layer)) != 0),
+-                   (second_targets & (1u << layer)) != 0);
 +            const uint32_t flip_x = (entry & 0x0400u) ? 7u : 0u;
 +            const uint32_t py = (tex_y & 7u) ^ ((entry & 0x0800u) ? 7u : 0u);
 +            const uint32_t tile_row = char_base + ((entry & 0x03ffu) * 8u + py) * row_bytes;
@@ -4202,17 +4214,7 @@ index 2b220c9..0cbce73 100644
 +                opaque &= opaque - 1u;
 +                if (!layer_masked || layer_enabled(x, layer))
 +                    paint(x, sample_index(x));
-             }
--            if ((pal_idx & (color256 ? 0xFFu : 0x0Fu)) == 0) continue;
--            const uint16_t color = load_u16_le(&pal[pal_idx * 2]);
--            const bool sample_blend = xy_remapped
--                ? (window_control_at_xy(sample_hx, sample_y) & 0x20) != 0
--                : blend_enabled(x);
--            submit(x, color,
--                   static_cast<int>(bg_priority * 256u + 128u + layer),
--                   static_cast<uint8_t>(layer),
--                   sample_blend && ((first_targets & (1u << layer)) != 0),
--                   (second_targets & (1u << layer)) != 0);
++            }
          }
      };
      auto render_affine_bg = [&](uint32_t layer, uint32_t cnt_off,
@@ -4848,7 +4850,7 @@ index 2b220c9..0cbce73 100644
 +                to_rgb888(clean555, &hf.clean_bg_rgb[(row_base + x) * 3u]);
 +            }
 +            hf.pixel_flags[row_base + x] = flags;
-         }
++        }
 +    }
 +    if (obj_id_row) {
 +        for (uint32_t x = first; x < end; ++x)
@@ -4859,7 +4861,7 @@ index 2b220c9..0cbce73 100644
 +            for (uint32_t x = first; x < end; ++x)
 +                to_rgb888(top[x].color(), row + x * 3);
 +            return;
-+        }
+         }
 +    }
 +    for (uint32_t x = first; x < end; ++x) {
 +        uint8_t* dst = row + x * 3;
@@ -5051,7 +5053,7 @@ index 2b220c9..0cbce73 100644
  }
  
  void GbaPpu::note_affine_reference_write(unsigned bg, bool y_axis) {
-@@ -2393,7 +4165,15 @@ void GbaPpu::note_affine_reference_write(unsigned bg, bool y_axis) {
+@@ -2393,7 +4165,20 @@ void GbaPpu::note_affine_reference_write(unsigned bg, bool y_axis) {
  void GbaPpu::render_presentation_scanline(const GbaPpu& source, uint32_t y,
                                            uint16_t dispcnt, const uint8_t* io,
                                            const uint8_t* vram, const uint8_t* oam,
@@ -5061,14 +5063,19 @@ index 2b220c9..0cbce73 100644
 +        HiresObjSlot* slot = (g_obj_presentation_provider || tile_pack_touch() || hires_slot_)
 +            ? ensure_hires_slot() : nullptr;
 +        if (y == 0) tile_pack_begin_frame(slot);
++        const uint32_t rw = render_width();
++        const uint32_t rh = render_height();
++        uint8_t* const oid_base = obj_id_capture_ && work_obj_id_.size() >= static_cast<std::size_t>(rw) * rh
++            ? work_obj_id_.data() : nullptr;
 +        render_scanline_wide(work_fb_.data(), y, dispcnt, io, vram, oam, pal,
-+                             render_width(), extra_left_, 0, native_text, slot);
++                             rw, extra_left_, 0, native_text, slot, rh,
++                             oid_base ? oid_base + static_cast<std::size_t>(y) * rw : nullptr);
 +        return;
 +    }
      affine_line_ = source.affine_line_;
      render_scanline(y, dispcnt, io, vram, oam, pal);
  }
-@@ -2408,9 +4188,850 @@ void GbaPpu::latch_framebuffer(uint16_t dispcnt,
+@@ -2408,9 +4193,850 @@ void GbaPpu::latch_framebuffer(uint16_t dispcnt,
  }
  
  void GbaPpu::mark_framebuffer_latched() {
@@ -7504,7 +7511,7 @@ index 22ca157..0024617 100644
  #if SDL_VERSION_ATLEAST(2, 0, 14)
      if (SDL_GameControllerHasSensor(controller, SDL_SENSOR_GYRO) &&
          SDL_GameControllerSetSensorEnabled(
-@@ -558,21 +872,87 @@ bool open_game_controller(Backend* b, int device_index) {
+@@ -558,23 +872,89 @@ bool open_game_controller(Backend* b, int device_index) {
          b->controller_gyro = true;
      }
  #endif
@@ -7558,15 +7565,15 @@ index 22ca157..0024617 100644
 +            make_primary_controller(b, next);
 +        }
 +        return;
-     }
++    }
 +    for (auto it = b->extra_pads.begin(); it != b->extra_pads.end(); ++it) {
 +        if (pad_instance_id(*it) != id) continue;
 +        SDL_GameControllerClose(*it);
 +        b->extra_pads.erase(it);
 +        return;
-+    }
-+}
-+
+     }
+ }
+ 
 +// One gamepad.ini binding code (assist_pad encoding) on one pad. Sticks use a
 +// deadzone sized for a worn analog stick; triggers fire at a light pull.
 +bool pad_code_down(SDL_GameController* pad, int code, Sint16 stick_deadzone) {
@@ -7595,9 +7602,11 @@ index 22ca157..0024617 100644
 +        fn(b->controller);
 +    for (SDL_GameController* pad : b->extra_pads)
 +        if (SDL_GameControllerGetAttached(pad)) fn(pad);
- }
- 
++}
++
  void open_device_gyro(Backend* b) {
+     if (!b || b->device_gyro) return;
+ #if SDL_VERSION_ATLEAST(2, 0, 9)
 @@ -782,6 +1162,8 @@ void clear_touches(Backend* b) {
      for (auto& touch : b->touches) touch = {};
  }
@@ -9299,21 +9308,51 @@ index 22ca157..0024617 100644
  void publish_touch_presentation(Backend* b) {
      TouchPresentation p;
      p.drawable_width = b->last_drawable_w;
-@@ -1514,6 +3525,9 @@ void publish_touch_presentation(Backend* b) {
+@@ -1514,31 +3525,301 @@ void publish_touch_presentation(Backend* b) {
      TouchHub::instance().set_presentation(p);
  }
  
+-#if defined(GBARECOMP_RUNTIME_UI)
+-// Open the runtime settings menu from a touch gesture and make sure the
+-// fingers that triggered it cannot click the freshly opened menu.
+-void open_runtime_menu_from_touch(Backend* b) {
+-    if (!b->runtime_ui || recomp_runtime_ui_is_open(b->runtime_ui)) return;
+-    int active_fingers = 0;
+-    for (const auto& t : b->touches)
+-        if (t.active) ++active_fingers;
+-    recomp_runtime_ui_open(b->runtime_ui);
+-    b->runtime_ui_suppressed_touch_releases = active_fingers;
+-    b->runtime_ui_suppress_touch_until =
+-        active_fingers ? 0 : SDL_GetTicks() + 250;
+-    if (b->runtime_imgui_ready) {
+-        ImGui::SetCurrentContext(b->runtime_imgui_context);
+-        ImGui::GetIO().ClearInputMouse();
 +// Keys held by GBARECOMP_TEST_UI_SCRIPT keydown=/keyup= (hidden test runs).
 +bool g_test_held_keys[SDL_NUM_SCANCODES] = {};
 +
- #if defined(GBARECOMP_RUNTIME_UI)
- // Open the runtime settings menu from a touch gesture and make sure the
- // fingers that triggered it cannot click the freshly opened menu.
-@@ -1537,8 +3551,275 @@ void open_runtime_menu_from_touch(Backend* b) {
- 
- #if defined(GBARECOMP_RUNTIME_UI)
- 
--bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
++#if defined(GBARECOMP_RUNTIME_UI)
++// Open the runtime settings menu from a touch gesture and make sure the
++// fingers that triggered it cannot click the freshly opened menu.
++void open_runtime_menu_from_touch(Backend* b) {
++    if (!b->runtime_ui || recomp_runtime_ui_is_open(b->runtime_ui)) return;
++    int active_fingers = 0;
++    for (const auto& t : b->touches)
++        if (t.active) ++active_fingers;
++    recomp_runtime_ui_open(b->runtime_ui);
++    b->runtime_ui_suppressed_touch_releases = active_fingers;
++    b->runtime_ui_suppress_touch_until =
++        active_fingers ? 0 : SDL_GetTicks() + 250;
++    if (b->runtime_imgui_ready) {
++        ImGui::SetCurrentContext(b->runtime_imgui_context);
++        ImGui::GetIO().ClearInputMouse();
++    }
++    TouchHub::instance().cancel_all(touch_clock_ms());
++    clear_touches(b);
++}
++#endif
++
++#if defined(GBARECOMP_RUNTIME_UI)
++
 +bool pad_code_in(const int codes[Backend::kPadBindSlots], int code) {
 +    for (int slot = 0; slot < Backend::kPadBindSlots; ++slot)
 +        if (codes[slot] == code) return true;
@@ -9472,10 +9511,14 @@ index 22ca157..0024617 100644
 +            std::fprintf(stderr, "test-ui: saved %s (%dx%d)\n", b->test_ui_shot.c_str(), w, h);
 +        }
 +        if (s) SDL_FreeSurface(s);
-+    }
+     }
+-    TouchHub::instance().cancel_all(touch_clock_ms());
+-    clear_touches(b);
 +    b->test_ui_shot.clear();
-+}
-+
+ }
+-#endif
+ 
+-#if defined(GBARECOMP_RUNTIME_UI)
 +// A held d-pad / stick direction repeats in the open menu (keyboard arrows
 +// already repeat through SDL's key repeat): 380 ms, then every 75 ms.
 +void runtime_ui_repeat(Backend* b) {
@@ -9564,7 +9607,8 @@ index 22ca157..0024617 100644
 +    }
 +}
 +#endif
-+
+ 
+-bool runtime_ui_event(RecompRuntimeUi* ui, const SDL_Event& e) {
 +bool runtime_ui_event(Backend* b, RecompRuntimeUi* ui, const SDL_Event& e) {
      if (!ui) return false;
 +#if defined(RECOMP_RUNTIME_UI_HAS_BINDINGS)
@@ -10869,7 +10913,7 @@ index 22ca157..0024617 100644
 +                    break;
 +                }
 +            }
-         }
++        }
 +        // Host-side A/B autofire bindings (bits 10/11 in gamepad.ini).
 +        for (int t = 0; t < 2; ++t) {
 +            for (int slot = 0; slot < Backend::kPadBindSlots; ++slot) {
@@ -10879,7 +10923,7 @@ index 22ca157..0024617 100644
 +                    break;
 +                }
 +            }
-+        }
+         }
 +    });
 +    // Two frames pressed, two released at 60 Hz = 15 presses/second.
 +    if (b->autofire_phase & 2u) {
@@ -13632,7 +13676,7 @@ index ab94268..95d8a1d 100644
      bool tried_timer_ = false;
  };
 diff --git a/src/runtime/multiplayer_runner.cpp b/src/runtime/multiplayer_runner.cpp
-index 7bc6a4a..2f3a011 100644
+index 7bc6a4a..61a3a2c 100644
 --- a/src/runtime/multiplayer_runner.cpp
 +++ b/src/runtime/multiplayer_runner.cpp
 @@ -2,16 +2,184 @@
@@ -14331,7 +14375,7 @@ index 7bc6a4a..2f3a011 100644
              const auto until=GbaNetplayPacer::Clock::now()+std::chrono::seconds(1);
              while (GbaNetplayPacer::Clock::now()<until) {
                  if (launch.pump_lobby) launch.pump_lobby();
-@@ -171,26 +709,115 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
+@@ -171,26 +709,123 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
              return 0;
          }
          const auto connection=match.connection();
@@ -14403,11 +14447,19 @@ index 7bc6a4a..2f3a011 100644
 +                                          presentation_state);
 +            }
 +            const auto present_started=GbaNetplayPacer::Clock::now();
++            const bool want_obj_ids = window.obj_id_capture_requested();
 +            auto& local_machine = simulation.input_machine(launch.local_seat);
-+            local_machine.ppu.set_obj_id_capture(window.obj_id_capture_requested());
++            if (presentation)
++                presentation->set_obj_id_capture(want_obj_ids && width > gba::GbaPpu::kScreenWidth);
++            local_machine.ppu.set_obj_id_capture(want_obj_ids && width == gba::GbaPpu::kScreenWidth);
++            const std::uint8_t* obj_ids = nullptr;
++            if (wide_pixels && presentation && presentation->width() == width)
++                obj_ids = presentation->latched_obj_ids();
++            else if (!wide_pixels && width == gba::GbaPpu::kScreenWidth)
++                obj_ids = local_machine.ppu.latched_obj_ids();
 +            gba::GbaBus* const prev_bus = active_bus();
 +            set_active_bus(&local_machine.bus);
-+            window.set_light_obj_ids(local_machine.ppu.latched_obj_ids());
++            window.set_light_obj_ids(obj_ids);
 +            window.present(last_frame.data());
 +            set_active_bus(prev_bus);
 +            last_present_time=GbaNetplayPacer::Clock::now();
@@ -14425,8 +14477,7 @@ index 7bc6a4a..2f3a011 100644
              window.push_audio_samples(output.audio.data(),output.audio.size());
 +            has_presented=true;
 +            presented=true;
-         }
--        if (step==GbaNetplayMatch::Step::Idle) pacer.idle();
++        }
 +#if defined(GBARECOMP_RUNTIME_UI)
 +        const bool ui_open = ui_ctx.ui && recomp_runtime_ui_is_open(ui_ctx.ui);
 +        if (!presented && ui_open) {
@@ -14458,13 +14509,14 @@ index 7bc6a4a..2f3a011 100644
 +                last_present_time=GbaNetplayPacer::Clock::now();
 +                present_cost=last_present_time-interp_now;
 +            }
-+        }
+         }
+-        if (step==GbaNetplayMatch::Step::Idle) pacer.idle();
 +        if (step==GbaNetplayMatch::Step::Idle) pacer.idle(!frame_due);
      }
  }
  }
 diff --git a/src/runtime/multiplayer_session.cpp b/src/runtime/multiplayer_session.cpp
-index 967db7a..6438854 100644
+index 967db7a..a246671 100644
 --- a/src/runtime/multiplayer_session.cpp
 +++ b/src/runtime/multiplayer_session.cpp
 @@ -1,9 +1,12 @@
@@ -14802,7 +14854,7 @@ index 967db7a..6438854 100644
          }
          if (next == cycle_) {
              // An IRQ entry/return consumed no emulated cycles; the next
-@@ -196,36 +412,63 @@ void GbaMultiplayerSession::run_until(std::uint64_t target) {
+@@ -196,36 +412,64 @@ void GbaMultiplayerSession::run_until(std::uint64_t target) {
          }
          zero_cycle_passes = 0;
          if (next < cycle_) throw std::logic_error("GBA session lost cycle debt");
@@ -14837,10 +14889,7 @@ index 967db7a..6438854 100644
 -        auto bytes = gba::save_device_state(m.bus,m.ppu);
 -        a.vector(bytes,4*1024*1024);
 +        gba::write_device_state(a,m.bus,m.ppu,!presentation_machine_);
-     }
--    auto link = link_state();
--    a.vector(link,1024*1024);
--    return a.take();
++    }
 +    write_link_state(a);
 +    auto out = a.take();
 +    last_state_size_ = out.size();
@@ -14859,11 +14908,15 @@ index 967db7a..6438854 100644
 +        auto& previous=*other.machines_[i];
 +        auto& current=*machines_[i];
 +        current.bus.audio().copy_playback_policy(previous.bus.audio());
++        current.ppu.set_obj_id_capture(previous.ppu.obj_id_capture_enabled());
 +        auto* observer=previous.ppu.presentation_observer();
 +        previous.ppu.set_presentation_observer(nullptr);
 +        current.ppu.set_presentation_observer(observer);
 +        if (observer && restoring) observer->restored();
-+    }
+     }
+-    auto link = link_state();
+-    a.vector(link,1024*1024);
+-    return a.take();
 +}
 +void GbaMultiplayerSession::exchange_retained_timeline() {
 +    if (!retained_in_use_ || runtime_has_resumable_context())
@@ -14881,7 +14934,7 @@ index 967db7a..6438854 100644
      if (runtime_has_resumable_context()) {
          if (error) *error = "snapshot load inside native dispatch";
          return false;
-@@ -233,40 +476,37 @@ bool GbaMultiplayerSession::load_state(std::span<const std::uint8_t> bytes, std:
+@@ -233,40 +477,37 @@ bool GbaMultiplayerSession::load_state(std::span<const std::uint8_t> bytes, std:
      try {
          gba::SimulationArchive<true> a(bytes);
          manifest(a,config_);
@@ -14942,7 +14995,7 @@ index 967db7a..6438854 100644
          }
          return true;
      } catch (const std::exception& e) {
-@@ -275,17 +515,9 @@ bool GbaMultiplayerSession::load_state(std::span<const std::uint8_t> bytes, std:
+@@ -275,17 +516,9 @@ bool GbaMultiplayerSession::load_state(std::span<const std::uint8_t> bytes, std:
      }
  }
  std::uint32_t GbaMultiplayerSession::state_hash() const {
@@ -14961,7 +15014,7 @@ index 967db7a..6438854 100644
      std::array<std::uint32_t,3> parts{};
      gba::SimulationArchive<false> first, rest, link;
      for (std::size_t i = 0; i < machines_.size(); ++i) {
-@@ -293,15 +525,19 @@ std::array<std::uint32_t,3> GbaMultiplayerSession::state_hash_parts() const {
+@@ -293,15 +526,19 @@ std::array<std::uint32_t,3> GbaMultiplayerSession::state_hash_parts() const {
          const auto& m = *machines_[i];
          execution_state(a,m.execution);
          a(m.timing.cycles,m.timing.vblank_starts);
@@ -15252,8 +15305,8 @@ index d67be8a..9bb1245 100644
 -    default: return false;
 +        return SliceKind::Pure;
 +    default: return SliceKind::Reject;
-     }
- }
++    }
++}
 +
 +struct CachedInstruction {
 +    bool valid = false;
@@ -15308,7 +15361,7 @@ index d67be8a..9bb1245 100644
 +        if (!alternate.valid) return decode_cache_miss(alternate, pc, thumb, word);
 +        const auto& previous = primary.instruction;
 +        cache.displaced[overflow_slot(previous.pc, previous.thumb, previous.raw)] = primary;
-+    }
+     }
 +    return decode_cache_miss(primary, pc, thumb, word);
 +}
 +
@@ -15375,7 +15428,7 @@ index d67be8a..9bb1245 100644
 +    // Compile the safety-only check separately so it can omit reuse checks.
 +    if (checked_instruction) return slice_safe<true>(bus, cpu, checked_instruction);
 +    return slice_safe<false>(bus, cpu, nullptr);
-+}
+ }
  }
 diff --git a/src/runtime/multiplayer_slice.h b/src/runtime/multiplayer_slice.h
 index 97ce71f..258ec97 100644
@@ -15875,7 +15928,7 @@ index e7d65e0..292d01b 100644
  };
  }
 diff --git a/src/runtime/multiplayer_view.cpp b/src/runtime/multiplayer_view.cpp
-index b316dc4..84fda5f 100644
+index b316dc4..c86e0a1 100644
 --- a/src/runtime/multiplayer_view.cpp
 +++ b/src/runtime/multiplayer_view.cpp
 @@ -4,7 +4,7 @@
@@ -15994,7 +16047,7 @@ index b316dc4..84fda5f 100644
      explicit Impl(GbaNetplayViewPolicy p, bool filter) : policy(p) {
          GlobalScope scope(globals);
          gba::g_ws_bg_x_provider_layers = gba::g_ws_bg_xy_provider_layers = 0xF;
-@@ -87,16 +154,33 @@ GbaNetplayPresentation::~GbaNetplayPresentation() {
+@@ -87,16 +154,40 @@ GbaNetplayPresentation::~GbaNetplayPresentation() {
      GlobalScope scope(impl_->globals);
      if (impl_->initialized && impl_->policy.reset) impl_->policy.reset();
  }
@@ -16023,13 +16076,20 @@ index b316dc4..84fda5f 100644
      return impl_->complete ? impl_->mirror.latched_framebuffer() : nullptr;
  }
  unsigned GbaNetplayPresentation::width() const { return impl_->latched_width; }
++void GbaNetplayPresentation::set_obj_id_capture(bool on) {
++    impl_->mirror.set_obj_id_capture(on);
++}
++const std::uint8_t* GbaNetplayPresentation::latched_obj_ids() const {
++    return impl_->complete && impl_->mirror.render_width() == impl_->latched_width
++        ? impl_->mirror.latched_obj_ids() : nullptr;
++}
 +bool GbaNetplayPresentation::shares_native_text_background() const {
 +    return impl_->policy.share_native_text_background;
 +}
  void GbaNetplayPresentation::restored() noexcept {
      ++impl_->epoch;
      impl_->reset_pending = true;
-@@ -105,7 +189,8 @@ void GbaNetplayPresentation::restored() noexcept {
+@@ -105,7 +196,8 @@ void GbaNetplayPresentation::restored() noexcept {
  }
  void GbaNetplayPresentation::scanline(const gba::GbaPpu& source, std::uint32_t y,
      std::uint16_t dispcnt, const std::uint8_t* io, const std::uint8_t* vram,
@@ -16039,7 +16099,7 @@ index b316dc4..84fda5f 100644
      auto& s = *impl_;
      // A restored snapshot may start mid-frame. Wait for a complete raster.
      if (y != 0 && y != s.next_line) return;
-@@ -122,6 +207,7 @@ void GbaNetplayPresentation::scanline(const gba::GbaPpu& source, std::uint32_t y
+@@ -122,6 +214,7 @@ void GbaNetplayPresentation::scanline(const gba::GbaPpu& source, std::uint32_t y
          g_ws_extra = extra / 2;
          g_ws_extra_left = extra / 2; g_ws_extra_right = extra - extra / 2;
          g_ws_view_width = s.requested;
@@ -16047,7 +16107,7 @@ index b316dc4..84fda5f 100644
          if (extra && !s.initialized) {
              if (s.policy.init) s.policy.init(g_ws_extra_left, g_ws_extra_right);
              s.initialized = true;
-@@ -134,8 +220,11 @@ void GbaNetplayPresentation::scanline(const gba::GbaPpu& source, std::uint32_t y
+@@ -134,8 +227,11 @@ void GbaNetplayPresentation::scanline(const gba::GbaPpu& source, std::uint32_t y
              frame.io = io; frame.io_size = 0x400;
              s.policy.frame(&frame);
          }
@@ -16061,7 +16121,7 @@ index b316dc4..84fda5f 100644
  }
  void GbaNetplayPresentation::frame_ready() {
 diff --git a/src/runtime/multiplayer_view.h b/src/runtime/multiplayer_view.h
-index 80c85bd..aa4ed6a 100644
+index 80c85bd..337d88d 100644
 --- a/src/runtime/multiplayer_view.h
 +++ b/src/runtime/multiplayer_view.h
 @@ -1,5 +1,6 @@
@@ -16113,7 +16173,7 @@ index 80c85bd..aa4ed6a 100644
  
  // One host display for the local seat. The canonical PPUs stay native-sized;
  // neither this surface nor the window geometry enters a session snapshot/hash.
-@@ -28,12 +57,18 @@ class GbaNetplayPresentation final : public gba::GbaPpu::PresentationObserver {
+@@ -28,12 +57,20 @@ class GbaNetplayPresentation final : public gba::GbaPpu::PresentationObserver {
  public:
      explicit GbaNetplayPresentation(GbaNetplayViewPolicy, bool affine_filter = false);
      ~GbaNetplayPresentation();
@@ -16125,6 +16185,8 @@ index 80c85bd..aa4ed6a 100644
 +    GbaNetplayPresentationState state() const;
      const std::uint8_t* pixels() const;
      unsigned width() const;
++    void set_obj_id_capture(bool on);
++    const std::uint8_t* latched_obj_ids() const;
 +    bool shares_native_text_background() const override;
      void scanline(const gba::GbaPpu&, std::uint32_t, std::uint16_t,
                    const std::uint8_t*, const std::uint8_t*,
@@ -20966,7 +21028,7 @@ index 804a2ed..5ef86bd 100644
                      self.peak = max(self.peak,len(pending))
          except Exception as exc:
 diff --git a/tests/link/view_test.cpp b/tests/link/view_test.cpp
-index 61d3b54..35f0cdc 100644
+index 61d3b54..e788a1c 100644
 --- a/tests/link/view_test.cpp
 +++ b/tests/link/view_test.cpp
 @@ -4,6 +4,7 @@
@@ -20987,7 +21049,7 @@ index 61d3b54..35f0cdc 100644
      GbaNetplayPresentation mirror({true,true});
      observed->set_presentation_observer(&mirror);
      // Affine BG2, a wrapped colorful tilemap. Writes below emulate changing
-@@ -29,32 +33,116 @@ void raster() {
+@@ -29,32 +33,121 @@ void raster() {
          mirror.request_width(width);
          const auto extra=width-240;
          reference->set_view_margins(extra/2,extra-extra/2,0,0);
@@ -21073,6 +21135,8 @@ index 61d3b54..35f0cdc 100644
 +        GbaNetplayPresentation reference(policy);
 +        policy.share_native_text_background = true;
 +        GbaNetplayPresentation candidate(policy);
++        reference.set_obj_id_capture(true);
++        candidate.set_obj_id_capture(true);
 +        ordinary->set_presentation_observer(&reference);
 +        sharing->set_presentation_observer(&candidate);
 +        ordinary->reset();
@@ -21096,6 +21160,9 @@ index 61d3b54..35f0cdc 100644
 +            for (auto* ppu : {ordinary.get(), sharing.get()}) ppu->mark_framebuffer_latched();
 +            CHECK(reference.pixels() && candidate.pixels());
 +            CHECK(std::memcmp(reference.pixels(), candidate.pixels(), width * 160u * 3u) == 0);
++            CHECK(reference.latched_obj_ids() && candidate.latched_obj_ids());
++            CHECK(std::memcmp(reference.latched_obj_ids(), candidate.latched_obj_ids(),
++                              width * 160u) == 0);
 +            CHECK(std::memcmp(ordinary->latched_framebuffer(), sharing->latched_framebuffer(),
 +                              gba::GbaPpu::kFramebufferBytes) == 0);
 +            CHECK(gba::save_device_state(*bus, *ordinary) == gba::save_device_state(*bus, *sharing));
@@ -21107,7 +21174,25 @@ index 61d3b54..35f0cdc 100644
  void restores() {
      GbaSessionConfig c;
      c.machines={{0,"fixture",std::string(40,'a')},{1,"fixture",std::string(40,'a')}};
-@@ -84,7 +172,22 @@ int main() {
+@@ -63,14 +156,17 @@ void restores() {
+     GbaNetplayPresentation mirror({true,true});
+     auto& ppu=session.machine(1).ppu;
+     ppu.set_presentation_observer(&mirror);
++    ppu.set_obj_id_capture(true);
+     const auto snapshot=session.save_state();
+     std::string error;
+     auto broken=snapshot; broken.pop_back();
+     CHECK(!session.load_state(broken,&error));
+     CHECK(&ppu==&session.machine(1).ppu);
+     CHECK(session.machine(1).ppu.presentation_observer()==&mirror);
++    CHECK(session.machine(1).ppu.obj_id_capture_enabled());
+     CHECK(session.load_state(snapshot,&error));
+     CHECK(session.machine(1).ppu.presentation_observer()==&mirror);
++    CHECK(session.machine(1).ppu.obj_id_capture_enabled());
+     CHECK(!session.machine(0).ppu.presentation_observer());
+     CHECK(session.save_state()==snapshot);
+     session.machine(1).ppu.set_presentation_observer(nullptr);
+@@ -84,7 +180,22 @@ int main() {
      CHECK(rejected);
      validate_gba_netplay_view(GbaNetplayView::Wide32x9,policy);
      policy.adaptive_supported=true;
@@ -21130,7 +21215,7 @@ index 61d3b54..35f0cdc 100644
      CHECK(gba_netplay_view_width(GbaNetplayView::Adaptive,1920,1080)==284);
      CHECK(gba_netplay_view_width(GbaNetplayView::Adaptive,3440,1440)==382);
      CHECK(gba_netplay_view_width(GbaNetplayView::Adaptive,5120,1440)==569);
-@@ -95,6 +198,6 @@ int main() {
+@@ -95,6 +206,6 @@ int main() {
      parse_gba_netplay_arguments(args,launch);
      CHECK(!launch.enabled && launch.view==GbaNetplayView::Adaptive && launch.view_explicit);
      CHECK((args==std::vector<std::string>{"game","--launcher"}));

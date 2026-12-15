@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.22 — 2026-12-15
+
+- **Fixed co-op crash in widescreen with Lighting enabled & hardened partner projectile composition.** In widescreen co-op (`16:9` / `Stretch to window`), the netplay runner passed the native `240×160` PPU's OBJ-ID capture buffer into `mf_lighting_overlay` for `284×160` / `304×160` frames, causing a 7–10 KiB heap buffer overread when lighting was enabled (Subtle, Moody, or Retro). `GbaNetplayPresentation` now captures and exposes full-width OBJ-IDs matching the widescreen surface, `activate_timeline` preserves capture state across rollbacks, and co-op projectile/OAM/tile readers use 64-bit ROM bounds and full 16-bit OAM counts.
+- **Fixed custom `samus.mfs` skin upload in online lobbies.** Updated the lobby server middleware to accept binary `application/octet-stream` payloads on `/api/mf/lobby/ready` instead of returning HTTP 415.
+- **Added lightweight, fast automated co-op partner-firing tests.** Added zero-ROM synthetic unit tests (`test_coop_partner_firing_synthetic` + `multiplayer_view_tests` OBJ-ID parity) and a real-ROM co-op partner-firing integration test (`test_coop_partner_firing_real_rom`) covering beams, charged shots, missiles, bombs, power bombs, enemy hits, breakable blocks, local/peer skins, widescreen presentation, lighting overlays, and rollback.
+
 ## 1.3.21 — 2026-12-15
 
 - **Fixed Netplay launcher freezes and removed the lobby ready-up requirement.** Lobby authentication, login polling, lobby list refreshes, room status polling, leaving a room, and custom `samus.mfs` skin uploads now run asynchronously off the UI thread so the launcher never freezes when entering Netplay, joining a lobby, or pressing Start. Custom Samus skins are uploaded as raw binary in 64 KiB chunks (halving upload size and avoiding timeouts on large full-body packs), and both client and server no longer require players to ready up before the host can start the match.
