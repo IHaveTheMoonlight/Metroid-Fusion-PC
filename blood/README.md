@@ -11,7 +11,7 @@ flag-day swap.
 
 ## Current status
 
-Ported and tested (164 tests, `blood check` and `blood lint` clean):
+Ported and tested (222 tests, `blood check` and `blood lint` clean):
 
 | Module | Source of truth | Notes |
 | --- | --- | --- |
@@ -36,6 +36,11 @@ Ported and tested (164 tests, `blood check` and `blood lint` clean):
 | `mf.core` / `arm_decode.blood` | `arm-recomp-core` (profiles/armv4t_gba) | ARM-state decoder: data processing, branches, BX, LDR/STR, halfword/signed transfers, LDM/STM, MUL/MLA/long multiplies, SWP, MRS/MSR, SWI, undefined space |
 | `mf.core` / `thumb_decode.blood` | `arm-recomp-core` (profiles/armv4t_gba) | THUMB decoder: all 19 formats including NEG, shift-by-register, high-register ops, PUSH/POP list synthesis, Bcc/SWI, BL halves |
 | `mf.core` / `cpu_state.blood` | `arm-recomp-core` (profiles/armv4t_gba) | CPSR bit fields, ARM7TDMI register banking (R13/R14 per mode, FIQ R8-R12), mode switching, pipeline PC reads, STM PC value, IRQ/SWI entry |
+| `mf.core` / `arm_cycles.blood` | `arm_ir.cpp` | Fixed per-op cycle costs and multiplier wait cycles |
+| `mf.core` / `cpu_priv.blood` | `interpreter.cpp` | Privilege test, user-bank register view, exception return (SPSR -> CPSR, bank swap) |
+| `mf.core` / `arm_misc_exec.blood` | `interpreter.cpp` | MUL/MLA, long multiplies (signed/unsigned, accumulate, N/Z), SWP/SWPB, MRS, MSR (byte masks, mode banking) |
+| `mf.core` / `arm_block_exec.blood` | `interpreter.cpp` | LDM/STM: addressing modes, empty lists, base-in-list rules, S-bit user bank, exception return, memory cycles |
+| `mf.core` / `interp.blood` | `interpreter.cpp` | Full `interp_step`: conditions, 16 data-processing ops, branches/BX/BL halves, single transfers with misalignment rules, SWI/undefined results, cycle totals |
 
 Cross-checked against real files outside the test suite (not committed):
 
@@ -48,6 +53,7 @@ Cross-checked against real files outside the test suite (not committed):
 - Retail header: title `METROID4USA`, game `AMTE`, maker `01`, version 0, fixed byte and header checksum valid.
 - Retail entry point (0x080000C0): the Blood decoder yields `mov msr ldr mov msr ldr ldr add str ldr mov bx`, matching LLVM's disassembly of the same words.
 - Thumb function at 0x08000230: decoder yields `stm bl bl! b bl bl! bl bl! ldr ldrb add strb ldr ldrh add strh`, matching LLVM's Thumb disassembly (BL shown as its two halves).
+- Retail ROM boot in the Blood interpreter (System mode, SP 0x03007F00, PC 0x08000000): 684,955 instructions execute (ARM entry, THUMB init, a byte-copy loop) before the first `SWI 0x0B` (CpuFastSet) with LR 0x0800316A.
 
 
 Regenerate the catalog after the C++ table changes:
@@ -114,8 +120,11 @@ below keep the C++ build shippable the whole time.
    bus, DMA, timers, IRQ, PPU (BG/OBJ/affine/windows/mosaic), PSG and DMA
    audio, BIOS HLE, cartridge/GPIO/RTC. The cartridge header, the memory map,
    the memory bus, the timers, DMA, the interrupt controller, the ARM
-   condition/shifter/flag core, both instruction decoders (ARM and THUMB)
-   and the CPU state (CPSR, banking, exception entry) are ported; exit
+   condition/shifter/flag core, both instruction decoders (ARM and THUMB),
+   the CPU state (CPSR, banking, exception entry) and the interpreter are
+   ported. Running the retail ROM from 0x08000000 executes 684,955
+   instructions and reaches its first `SWI 0x0B` (CpuFastSet); BIOS HLE,
+   display/IRQ timing and the rest of the IO devices come next. Exit
    criteria: same frame hashes and audio hashes as the C++ core across a
    scripted test ROM set.
 3. **Execution strategy** - decide between a Blood recompiler and a fast

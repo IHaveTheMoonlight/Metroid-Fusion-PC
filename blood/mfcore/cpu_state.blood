@@ -216,6 +216,53 @@ pub fn Cpu.enter_swi(mut c: Cpu, return_address: u32) {
     c.r[15] = SWI_VECTOR_ADDR
 }
 
+
+pub fn Cpu.set_banked_sp(mut c: Cpu, bank: u64, value: u32) {
+    c.banked_sp[bank] = value
+}
+
+pub fn Cpu.set_banked_lr(mut c: Cpu, bank: u64, value: u32) {
+    c.banked_lr[bank] = value
+}
+
+pub fn Cpu.set_banked_spsr(mut c: Cpu, bank: u64, value: u32) {
+    c.banked_spsr[bank] = value
+}
+
+pub fn Cpu.r8_12_user(c: Cpu, index: u64) -> u32 { c.r8_12_user[index] }
+pub fn Cpu.r8_12_fiq(c: Cpu, index: u64) -> u32 { c.r8_12_fiq[index] }
+
+pub fn Cpu.set_r8_12_user(mut c: Cpu, index: u64, value: u32) {
+    c.r8_12_user[index] = value
+}
+
+pub fn Cpu.set_r8_12_fiq(mut c: Cpu, index: u64, value: u32) {
+    c.r8_12_fiq[index] = value
+}
+
+// Swap R8..R12 between the normal and FIQ banks on a mode change, matching
+// the runtime's bank_out/bank_in (interpreter.cpp swap_r8_12_banks): the
+// outgoing mode's live R8..R12 are saved into r8_12_fiq (leaving FIQ) or
+// r8_12_user (otherwise), then the incoming mode's are loaded.
+pub fn Cpu.swap_r8_12(mut c: Cpu, old_mode: u8, new_mode: u8) {
+    let old_fiq = old_mode == MODE_FIQ
+    let new_fiq = new_mode == MODE_FIQ
+    for i in 0..5 {
+        if old_fiq {
+            c.r8_12_fiq[i] = c.r[8 + i]
+        } else {
+            c.r8_12_user[i] = c.r[8 + i]
+        }
+    }
+    for i in 0..5 {
+        if new_fiq {
+            c.r[8 + i] = c.r8_12_fiq[i]
+        } else {
+            c.r[8 + i] = c.r8_12_user[i]
+        }
+    }
+}
+
 fn cpu_vec_u32(n: u64) -> Vec<u32> {
     let v = Vec.new<u32>()
     for _ in 0..n {

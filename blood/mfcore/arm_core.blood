@@ -161,6 +161,12 @@ pub fn ShiftInput.registers(carry_in: bool) -> ShiftInput {
     ShiftInput { zero_in_encoding: false, carry_in }
 }
 
+// An immediate-form shift whose count field was literally zero (LSR #0 and
+// ASR #0 mean #32; LSL #0 is no shift with carry unchanged).
+pub fn ShiftInput.encoded(carry_in: bool) -> ShiftInput {
+    ShiftInput { zero_in_encoding: true, carry_in }
+}
+
 // Shifter operand value and carry-out. `input.zero_in_encoding` says the
 // count field was literally 0 in an immediate-form shift, where LSR #0 and
 // ASR #0 mean #32; register-form #0 means "no shift".
