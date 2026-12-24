@@ -18,17 +18,17 @@ pub const KIND_DEBUG: u8 = 2
 pub const KIND_USA_LAYOUT: u8 = 3
 pub const KIND_USA_HACK: u8 = 4
 
-struct Region {
+struct RomRegion {
     first: u64,
     end: u64,
     digest: str,
 }
 
-const REGIONS: Vec<Region> = [
-    Region { first: 0, end: 160, digest: "0314f33ffa0b05fa65086ce8efa2065a8c2c4254" },
-    Region { first: 172, end: 189, digest: "5dcb88be2fb7f7320d8c3b628e2d5c9538d17bbc" },
-    Region { first: 190, end: 485934, digest: "af459f83611ed00bb26b55501772214476b01ee8" },
-    Region { first: 485935, end: 8388608, digest: "91d07cb8d1c91c38c9e5a462c6fc9eaae68bd657" },
+const REGIONS: Vec<RomRegion> = [
+    RomRegion { first: 0, end: 160, digest: "0314f33ffa0b05fa65086ce8efa2065a8c2c4254" },
+    RomRegion { first: 172, end: 189, digest: "5dcb88be2fb7f7320d8c3b628e2d5c9538d17bbc" },
+    RomRegion { first: 190, end: 485934, digest: "af459f83611ed00bb26b55501772214476b01ee8" },
+    RomRegion { first: 485935, end: 8388608, digest: "91d07cb8d1c91c38c9e5a462c6fc9eaae68bd657" },
 ]
 
 // The retail USA game code, a Debug-patched image, or a dump padded to a

@@ -11,7 +11,7 @@ flag-day swap.
 
 ## Current status
 
-Ported and tested (78 tests, `blood check` and `blood lint` clean):
+Ported and tested (82 tests, `blood check` and `blood lint` clean):
 
 | Module | Source of truth | Notes |
 | --- | --- | --- |
@@ -27,6 +27,7 @@ Ported and tested (78 tests, `blood check` and `blood lint` clean):
 | `mf.core` / `usa_layout.blood` | `src/mf_solo.cpp`, `src/mf_coop.cpp` | Retail USA layout by region SHA-1s, debug byte, padded dumps, and the co-op ROM kind (MARS / Debug / USA layout / romhack) |
 | `mf.core` / `save_marker.blood` | `src/mf_difficulty.cpp` | Save-slot header text, difficulty/SA-X-kill marker byte, slot scanning |
 | `mf.core` / `gba_header.blood` | GBA header layout | Cartridge title, game/maker codes, version, fixed byte and header checksum (Phase 2 start) |
+| `mf.core` / `gba_memory.blood` | `gbarecomp/src/gba/gba_memory.h` | Region bases and sizes, `classify`, `resolve_offset` mirroring (ROM waitstate slots, VRAM/EWRAM/IWRAM mirrors), region names |
 
 Cross-checked against real files outside the test suite (not committed):
 
@@ -101,9 +102,9 @@ below keep the C++ build shippable the whole time.
    packs and HD pack.
 2. **Emulation core (started)** - ARMv4T/Thumb decoder and interpreter, GBA
    bus, DMA, timers, IRQ, PPU (BG/OBJ/affine/windows/mosaic), PSG and DMA
-   audio, BIOS HLE, cartridge/GPIO/RTC. The cartridge header and checksum are
-   ported; exit criteria: same frame hashes and audio hashes as the C++ core
-   across a scripted test ROM set.
+   audio, BIOS HLE, cartridge/GPIO/RTC. The cartridge header and the memory
+   map are ported; exit criteria: same frame hashes and audio hashes as the
+   C++ core across a scripted test ROM set.
 3. **Execution strategy** - decide between a Blood recompiler and a fast
    interpreter. The C++ hybrid (arm-recomp-core + rbengine) is the largest
    single dependency; a Blood interpreter must meet the same frame budget
