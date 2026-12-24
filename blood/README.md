@@ -11,7 +11,7 @@ flag-day swap.
 
 ## Current status
 
-Ported and tested (74 tests, `blood check` and `blood lint` clean):
+Ported and tested (78 tests, `blood check` and `blood lint` clean):
 
 | Module | Source of truth | Notes |
 | --- | --- | --- |
@@ -26,6 +26,7 @@ Ported and tested (74 tests, `blood check` and `blood lint` clean):
 | `mf.core` / `hd_pack.blood` | `src/mf_hd_pack.cpp` | HD tile pack manifest: FNV-1a 64 tile hash, 16-hex names, `pack.ini` scale rule, directory scan with de-duplication |
 | `mf.core` / `usa_layout.blood` | `src/mf_solo.cpp`, `src/mf_coop.cpp` | Retail USA layout by region SHA-1s, debug byte, padded dumps, and the co-op ROM kind (MARS / Debug / USA layout / romhack) |
 | `mf.core` / `save_marker.blood` | `src/mf_difficulty.cpp` | Save-slot header text, difficulty/SA-X-kill marker byte, slot scanning |
+| `mf.core` / `gba_header.blood` | GBA header layout | Cartridge title, game/maker codes, version, fixed byte and header checksum (Phase 2 start) |
 
 Cross-checked against real files outside the test suite (not committed):
 
@@ -35,6 +36,7 @@ Cross-checked against real files outside the test suite (not committed):
 - HD pack `starter`: `pack.ini` scale 4, **54,554** distinct tile PNGs — the same count as the files on disk.
 - Retail ROM classification: USA layout detected, not Debug, co-op kind **3** (USA layout), matching `verify_alternate_rom`.
 - Installed save `metroid_fusion_usa.sav`: 4 slot headers found; difficulties **Normal, Normal, Hard, Hard**, 0 SA-X kills.
+- Retail header: title `METROID4USA`, game `AMTE`, maker `01`, version 0, fixed byte and header checksum valid.
 
 
 Regenerate the catalog after the C++ table changes:
@@ -59,8 +61,8 @@ blood check         # finish gate
 blood lint          # finish gate
 ```
 
-`blood test` runs `mfcore/music_store_tests.blood` against an in-memory file
-system; nothing outside this folder is touched.
+`blood test` runs the `mf.core` tests in `mfcore/*_tests.blood` against
+in-memory file systems and synthetic data; nothing outside this folder is touched.
 
 ## What "everything" means here
 
@@ -92,14 +94,16 @@ below keep the C++ build shippable the whole time.
 
 0. **Foundation (done)** - install Blood, pin the toolchain, add this
    workspace, port the first module with tests.
-1. **Core data** - `config.ini`/options, audio levels, sound catalog and
-   categories, save-file and ROM header parsing, `samus.mfs`/`sax.mfs` packs,
-   `music.ini` (done), replay files, HD pack manifests. All platform-free and
-   unit-testable; each port lands with golden files produced by the C++ build.
-2. **Emulation core** - ARMv4T/Thumb decoder and interpreter, GBA bus, DMA,
-   timers, IRQ, PPU (BG/OBJ/affine/windows/mosaic), PSG and DMA audio, BIOS
-   HLE, cartridge/GPIO/RTC. Exit criteria: same frame hashes and audio hashes
-   as the C++ core across a scripted test ROM set.
+1. **Core data (done)** - `music.ini`, `config.ini`/options, sound catalog and
+   categories, `samus.mfs`/`sax.mfs` packs, replay checkpoints, HD pack
+   manifests, ROM identity, retail USA layout, save-slot markers. All
+   platform-free and unit-tested, and checked against the real ROM, save,
+   packs and HD pack.
+2. **Emulation core (started)** - ARMv4T/Thumb decoder and interpreter, GBA
+   bus, DMA, timers, IRQ, PPU (BG/OBJ/affine/windows/mosaic), PSG and DMA
+   audio, BIOS HLE, cartridge/GPIO/RTC. The cartridge header and checksum are
+   ported; exit criteria: same frame hashes and audio hashes as the C++ core
+   across a scripted test ROM set.
 3. **Execution strategy** - decide between a Blood recompiler and a fast
    interpreter. The C++ hybrid (arm-recomp-core + rbengine) is the largest
    single dependency; a Blood interpreter must meet the same frame budget
