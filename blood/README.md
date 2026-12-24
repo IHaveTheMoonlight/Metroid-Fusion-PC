@@ -11,7 +11,7 @@ flag-day swap.
 
 ## Current status
 
-Ported and tested (101 tests, `blood check` and `blood lint` clean):
+Ported and tested (111 tests, `blood check` and `blood lint` clean):
 
 | Module | Source of truth | Notes |
 | --- | --- | --- |
@@ -30,6 +30,7 @@ Ported and tested (101 tests, `blood check` and `blood lint` clean):
 | `mf.core` / `gba_memory.blood` | `gbarecomp/src/gba/gba_memory.h` | Region bases and sizes, `classify`, `resolve_offset` mirroring (ROM waitstate slots, VRAM/EWRAM/IWRAM mirrors), region names |
 | `mf.core` / `gba_bus.blood` | `gbarecomp/src/gba/gba_bus.cpp` | Backing storage for every region, 8/16/32-bit LE access, read-only BIOS/ROM, save RAM, power-of-two ROM mirroring (IO devices and open bus still to come) |
 | `mf.core` / `gba_timers.blood` | `gbarecomp/src/gba/gba_io.cpp` | Four timers: prescalers 1/64/256/1024, cascade, enable-time reload, overflow IRQ bits, next-event deadline |
+| `mf.core` / `gba_dma.blood` | `gbarecomp/src/gba/gba_io.cpp` | Four DMA channels: registers, alignment, count defaults, stepping, immediate and VBlank/HBlank triggers, repeat with dest-reload, sound FIFO bursts, completion IRQs, bus cost table |
 
 Cross-checked against real files outside the test suite (not committed):
 
@@ -105,8 +106,8 @@ below keep the C++ build shippable the whole time.
 2. **Emulation core (started)** - ARMv4T/Thumb decoder and interpreter, GBA
    bus, DMA, timers, IRQ, PPU (BG/OBJ/affine/windows/mosaic), PSG and DMA
    audio, BIOS HLE, cartridge/GPIO/RTC. The cartridge header, the memory map,
-   the memory bus and the timers are ported; exit criteria: same frame hashes
-   and audio hashes as the C++ core across a scripted test ROM set.
+   the memory bus, the timers and DMA are ported; exit criteria: same frame
+   hashes and audio hashes as the C++ core across a scripted test ROM set.
 3. **Execution strategy** - decide between a Blood recompiler and a fast
    interpreter. The C++ hybrid (arm-recomp-core + rbengine) is the largest
    single dependency; a Blood interpreter must meet the same frame budget
