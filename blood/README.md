@@ -11,7 +11,7 @@ flag-day swap.
 
 ## Current status
 
-Ported and tested (67 tests, `blood check` and `blood lint` clean):
+Ported and tested (74 tests, `blood check` and `blood lint` clean):
 
 | Module | Source of truth | Notes |
 | --- | --- | --- |
@@ -24,6 +24,8 @@ Ported and tested (67 tests, `blood check` and `blood lint` clean):
 | `mf.core` / `rom_identity.blood` | `src/mf_options.cpp`, `src/mf_coop.cpp` | Title, retail USA / Japan labels, USA romhack layout, MARS randomizer signature |
 | `mf.core` / `replay_format.blood` | `src/mf_replay.cpp` | `MFR1` replay checkpoints: v1/v2 header, sample/map/item records, `B` beaten flag, raw IEEE-754 bit patterns, limits, byte-exact encode/decode |
 | `mf.core` / `hd_pack.blood` | `src/mf_hd_pack.cpp` | HD tile pack manifest: FNV-1a 64 tile hash, 16-hex names, `pack.ini` scale rule, directory scan with de-duplication |
+| `mf.core` / `usa_layout.blood` | `src/mf_solo.cpp`, `src/mf_coop.cpp` | Retail USA layout by region SHA-1s, debug byte, padded dumps, and the co-op ROM kind (MARS / Debug / USA layout / romhack) |
+| `mf.core` / `save_marker.blood` | `src/mf_difficulty.cpp` | Save-slot header text, difficulty/SA-X-kill marker byte, slot scanning |
 
 Cross-checked against real files outside the test suite (not committed):
 
@@ -31,6 +33,8 @@ Cross-checked against real files outside the test suite (not committed):
 - `assets/sprites/sax_builtin.mfs`: MFS4, scale 2, 645 sprites, 764 bindings, 46 records.
 - Samus base kit packs: MFS4 scale 2 (280/370/208) and 1x (scale 1, 280/370/208); a non-pack file is rejected.
 - HD pack `starter`: `pack.ini` scale 4, **54,554** distinct tile PNGs — the same count as the files on disk.
+- Retail ROM classification: USA layout detected, not Debug, co-op kind **3** (USA layout), matching `verify_alternate_rom`.
+- Installed save `metroid_fusion_usa.sav`: 4 slot headers found; difficulties **Normal, Normal, Hard, Hard**, 0 SA-X kills.
 
 
 Regenerate the catalog after the C++ table changes:
