@@ -68,6 +68,26 @@ pub fn Flags.to_cpsr(f: Flags) -> u32 {
     bits
 }
 
+// The raw 4-bit encoding of a condition.
+pub fn cond_code(c: Cond) -> u32 {
+    if c is .EQ { return 0 }
+    if c is .NE { return 1 }
+    if c is .CS { return 2 }
+    if c is .CC { return 3 }
+    if c is .MI { return 4 }
+    if c is .PL { return 5 }
+    if c is .VS { return 6 }
+    if c is .VC { return 7 }
+    if c is .HI { return 8 }
+    if c is .LS { return 9 }
+    if c is .GE { return 10 }
+    if c is .LT { return 11 }
+    if c is .GT { return 12 }
+    if c is .LE { return 13 }
+    if c is .AL { return 14 }
+    15
+}
+
 // Does the condition hold for these flags? NV never holds on ARMv4T.
 pub fn cond_holds(cond: Cond, f: Flags) -> bool {
     if cond is .EQ { return f.z }
