@@ -11,7 +11,7 @@ flag-day swap.
 
 ## Current status
 
-Ported and tested (142 tests, `blood check` and `blood lint` clean):
+Ported and tested (155 tests, `blood check` and `blood lint` clean):
 
 | Module | Source of truth | Notes |
 | --- | --- | --- |
@@ -34,6 +34,7 @@ Ported and tested (142 tests, `blood check` and `blood lint` clean):
 | `mf.core` / `gba_irq.blood` | GBATEK + GbaIo | IE/IF/IME, write-1-to-clear IF, IRQ line assertion, lowest-pending dispatch, HALT/STOP and the 7-cycle wake delay |
 | `mf.core` / `arm_core.blood` | `arm-recomp-core` (profiles/armv4t_gba) | Condition codes, CPSR flag packing, barrel shifter (LSL/LSR/ASR/ROR/RRX with carry), add/sub-with-carry flags, sign extension |
 | `mf.core` / `arm_decode.blood` | `arm-recomp-core` (profiles/armv4t_gba) | ARM-state decoder: data processing, branches, BX, LDR/STR, halfword/signed transfers, LDM/STM, MUL/MLA/long multiplies, SWP, MRS/MSR, SWI, undefined space |
+| `mf.core` / `thumb_decode.blood` | `arm-recomp-core` (profiles/armv4t_gba) | THUMB decoder: all 19 formats including NEG, shift-by-register, high-register ops, PUSH/POP list synthesis, Bcc/SWI, BL halves |
 
 Cross-checked against real files outside the test suite (not committed):
 
@@ -45,6 +46,7 @@ Cross-checked against real files outside the test suite (not committed):
 - Installed save `metroid_fusion_usa.sav`: 4 slot headers found; difficulties **Normal, Normal, Hard, Hard**, 0 SA-X kills.
 - Retail header: title `METROID4USA`, game `AMTE`, maker `01`, version 0, fixed byte and header checksum valid.
 - Retail entry point (0x080000C0): the Blood decoder yields `mov msr ldr mov msr ldr ldr add str ldr mov bx`, matching LLVM's disassembly of the same words.
+- Thumb function at 0x08000230: decoder yields `stm bl bl! b bl bl! bl bl! ldr ldrb add strb ldr ldrh add strh`, matching LLVM's Thumb disassembly (BL shown as its two halves).
 
 
 Regenerate the catalog after the C++ table changes:
@@ -111,9 +113,9 @@ below keep the C++ build shippable the whole time.
    bus, DMA, timers, IRQ, PPU (BG/OBJ/affine/windows/mosaic), PSG and DMA
    audio, BIOS HLE, cartridge/GPIO/RTC. The cartridge header, the memory map,
    the memory bus, the timers, DMA, the interrupt controller, the ARM
-   condition/shifter/flag core and the ARM-state decoder are ported; exit
-   criteria: same frame hashes and audio hashes as the C++ core across a
-   scripted test ROM set.
+   condition/shifter/flag core and both instruction decoders (ARM and THUMB)
+   are ported; exit criteria: same frame hashes and audio hashes as the C++
+   core across a scripted test ROM set.
 3. **Execution strategy** - decide between a Blood recompiler and a fast
    interpreter. The C++ hybrid (arm-recomp-core + rbengine) is the largest
    single dependency; a Blood interpreter must meet the same frame budget

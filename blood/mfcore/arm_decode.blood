@@ -17,6 +17,7 @@ pub enum Op {
     Mul, Mla, Umull, Umlal, Smull, Smlal,
     Mrs, Msr,
     Swi,
+    BlPrefix, BlSuffix,
     Undefined,
 }
 
@@ -138,6 +139,8 @@ pub struct Instr {
     pc_writing: bool,
     indirect: bool,
     undefined: bool,
+    thumb: bool,
+    imm: u32,
     raw: u32,
     pc: u32,
 }
@@ -160,6 +163,8 @@ pub fn Instr.is_return(i: Instr) -> bool { i.ret }
 pub fn Instr.is_pc_writing(i: Instr) -> bool { i.pc_writing }
 pub fn Instr.is_indirect(i: Instr) -> bool { i.indirect }
 pub fn Instr.is_undefined(i: Instr) -> bool { i.undefined }
+pub fn Instr.is_thumb(i: Instr) -> bool { i.thumb }
+pub fn Instr.imm(i: Instr) -> u32 { i.imm }
 pub fn Instr.raw(i: Instr) -> u32 { i.raw }
 pub fn Instr.pc(i: Instr) -> u32 { i.pc }
 
@@ -206,6 +211,8 @@ pub fn op_name(o: Op) -> str {
     if o is .Mrs { return "mrs" }
     if o is .Msr { return "msr" }
     if o is .Swi { return "swi" }
+    if o is .BlPrefix { return "bl" }
+    if o is .BlSuffix { return "bl!" }
     "undefined"
 }
 
@@ -226,7 +233,7 @@ fn zero_instr(word: u32, pc: u32) -> Instr {
         psr: Psr { spsr: false, mask: 0 },
         target: 0,
         branch: false, call: false, ret: false, pc_writing: false, indirect: false,
-        undefined: false, raw: word, pc,
+        undefined: false, thumb: false, imm: 0, raw: word, pc,
     }
 }
 
@@ -502,7 +509,8 @@ fn decode_psr_transfer(word: u32, pc: u32) -> Instr {
 fn decode_software_interrupt(word: u32, pc: u32) -> Instr {
     let i = zero_instr(word, pc)
     i.op = .Swi
-    i.target = field(word, 23, 0)
+    i.imm = field(word, 23, 0)
+    i.target = i.imm
     i
 }
 
