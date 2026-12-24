@@ -11,7 +11,7 @@ flag-day swap.
 
 ## Current status
 
-Ported and tested (222 tests, `blood check` and `blood lint` clean):
+Ported and tested (263 tests, `blood check` and `blood lint` clean):
 
 | Module | Source of truth | Notes |
 | --- | --- | --- |
@@ -41,6 +41,9 @@ Ported and tested (222 tests, `blood check` and `blood lint` clean):
 | `mf.core` / `arm_misc_exec.blood` | `interpreter.cpp` | MUL/MLA, long multiplies (signed/unsigned, accumulate, N/Z), SWP/SWPB, MRS, MSR (byte masks, mode banking) |
 | `mf.core` / `arm_block_exec.blood` | `interpreter.cpp` | LDM/STM: addressing modes, empty lists, base-in-list rules, S-bit user bank, exception return, memory cycles |
 | `mf.core` / `interp.blood` | `interpreter.cpp` | Full `interp_step`: conditions, 16 data-processing ops, branches/BX/BL halves, single transfers with misalignment rules, SWI/undefined results, cycle totals |
+| `mf.core` / `bios_hle.blood` | `runtime/bios_hle.cpp` | BIOS SWI HLE: Div/DivArm, Sqrt, ArcTan/ArcTan2, BgAffineSet/ObjAffineSet, MidiKey2Freq, GetBiosChecksum, SoundBias, dispatcher and SWI-return helper |
+| `mf.core` / `bios_decompress.blood` | `runtime/bios_hle.cpp` | BIOS memory SWIs: CpuSet, CpuFastSet, LZ77 (WRAM/VRAM), RL, Huffman, Diff filters, BitUnPack |
+| `mf.core` / `math_ext.blood` | (new, pure Blood) | sin/cos (quadrant reduction + Taylor, ~1e-16) and exp2 (f64 exponent split) for affine SWIs and MIDI |
 
 Cross-checked against real files outside the test suite (not committed):
 
@@ -53,7 +56,7 @@ Cross-checked against real files outside the test suite (not committed):
 - Retail header: title `METROID4USA`, game `AMTE`, maker `01`, version 0, fixed byte and header checksum valid.
 - Retail entry point (0x080000C0): the Blood decoder yields `mov msr ldr mov msr ldr ldr add str ldr mov bx`, matching LLVM's disassembly of the same words.
 - Thumb function at 0x08000230: decoder yields `stm bl bl! b bl bl! bl bl! ldr ldrb add strb ldr ldrh add strh`, matching LLVM's Thumb disassembly (BL shown as its two halves).
-- Retail ROM boot in the Blood interpreter (System mode, SP 0x03007F00, PC 0x08000000): 684,955 instructions execute (ARM entry, THUMB init, a byte-copy loop) before the first `SWI 0x0B` (CpuFastSet) with LR 0x0800316A.
+- Retail ROM boot in the Blood interpreter (System mode, SP 0x03007F00, PC 0x08000000): 684,955 instructions execute (ARM entry, THUMB init, a byte-copy loop) before the first `SWI 0x0B` (CpuSet) with LR 0x0800316A; with HLE it continues to 1,139,314 instructions and stops at `SWI 0x02` (Halt) at PC 0x0800015A.
 
 
 Regenerate the catalog after the C++ table changes:
@@ -123,10 +126,11 @@ below keep the C++ build shippable the whole time.
    condition/shifter/flag core, both instruction decoders (ARM and THUMB),
    the CPU state (CPSR, banking, exception entry) and the interpreter are
    ported. Running the retail ROM from 0x08000000 executes 684,955
-   instructions and reaches its first `SWI 0x0B` (CpuFastSet); BIOS HLE,
-   display/IRQ timing and the rest of the IO devices come next. Exit
-   criteria: same frame hashes and audio hashes as the C++ core across a
-   scripted test ROM set.
+   instructions to its first `SWI 0x0B` (CpuSet); with BIOS HLE servicing
+   it, the run reaches 1,139,314 instructions and stops at `SWI 0x02`
+   (Halt), which needs VBlank/IRQ timing. Display/IRQ timing and the rest
+   of the IO devices come next. Exit criteria: same frame hashes and audio
+   hashes as the C++ core across a scripted test ROM set.
 3. **Execution strategy** - decide between a Blood recompiler and a fast
    interpreter. The C++ hybrid (arm-recomp-core + rbengine) is the largest
    single dependency; a Blood interpreter must meet the same frame budget
