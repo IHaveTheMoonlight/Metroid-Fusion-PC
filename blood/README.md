@@ -11,7 +11,7 @@ flag-day swap.
 
 ## Current status
 
-Ported and tested (53 tests, `blood check` and `blood lint` clean):
+Ported and tested (60 tests, `blood check` and `blood lint` clean):
 
 | Module | Source of truth | Notes |
 | --- | --- | --- |
@@ -22,6 +22,7 @@ Ported and tested (53 tests, `blood check` and `blood lint` clean):
 | `mf.core` / `skin_pack.blood` | `src/mf_skin_pack.cpp` | `MFS1`-`MFS4` validation: header, sprites, bindings, tile/palette keys, ordering, truncation, size limits |
 | `mf.core` / `sha1.blood` | `gba::sha1` (gbarecomp) | SHA-1 with known-answer tests, used for ROM identity |
 | `mf.core` / `rom_identity.blood` | `src/mf_options.cpp`, `src/mf_coop.cpp` | Title, retail USA / Japan labels, USA romhack layout, MARS randomizer signature |
+| `mf.core` / `replay_format.blood` | `src/mf_replay.cpp` | `MFR1` replay checkpoints: v1/v2 header, sample/map/item records, `B` beaten flag, raw IEEE-754 bit patterns, limits, byte-exact encode/decode |
 
 Cross-checked against real files outside the test suite (not committed):
 
