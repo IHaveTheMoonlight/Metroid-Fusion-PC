@@ -11,7 +11,7 @@ flag-day swap.
 
 ## Current status
 
-Ported and tested (119 tests, `blood check` and `blood lint` clean):
+Ported and tested (130 tests, `blood check` and `blood lint` clean):
 
 | Module | Source of truth | Notes |
 | --- | --- | --- |
@@ -32,6 +32,7 @@ Ported and tested (119 tests, `blood check` and `blood lint` clean):
 | `mf.core` / `gba_timers.blood` | `gbarecomp/src/gba/gba_io.cpp` | Four timers: prescalers 1/64/256/1024, cascade, enable-time reload, overflow IRQ bits, next-event deadline |
 | `mf.core` / `gba_dma.blood` | `gbarecomp/src/gba/gba_io.cpp` | Four DMA channels: registers, alignment, count defaults, stepping, immediate and VBlank/HBlank triggers, repeat with dest-reload, sound FIFO bursts, completion IRQs, bus cost table |
 | `mf.core` / `gba_irq.blood` | GBATEK + GbaIo | IE/IF/IME, write-1-to-clear IF, IRQ line assertion, lowest-pending dispatch, HALT/STOP and the 7-cycle wake delay |
+| `mf.core` / `arm_core.blood` | `arm-recomp-core` (profiles/armv4t_gba) | Condition codes, CPSR flag packing, barrel shifter (LSL/LSR/ASR/ROR/RRX with carry), add/sub-with-carry flags, sign extension |
 
 Cross-checked against real files outside the test suite (not committed):
 
@@ -107,9 +108,9 @@ below keep the C++ build shippable the whole time.
 2. **Emulation core (started)** - ARMv4T/Thumb decoder and interpreter, GBA
    bus, DMA, timers, IRQ, PPU (BG/OBJ/affine/windows/mosaic), PSG and DMA
    audio, BIOS HLE, cartridge/GPIO/RTC. The cartridge header, the memory map,
-   the memory bus, the timers, DMA and the interrupt controller are ported;
-   exit criteria: same frame hashes and audio hashes as the C++ core across a
-   scripted test ROM set.
+   the memory bus, the timers, DMA, the interrupt controller and the ARM
+   condition/shifter/flag core are ported; exit criteria: same frame hashes
+   and audio hashes as the C++ core across a scripted test ROM set.
 3. **Execution strategy** - decide between a Blood recompiler and a fast
    interpreter. The C++ hybrid (arm-recomp-core + rbengine) is the largest
    single dependency; a Blood interpreter must meet the same frame budget
